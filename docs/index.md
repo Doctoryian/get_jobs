@@ -4,40 +4,40 @@ layout: home
 
 hero:
   name: "Get Jobs"
-  text: "让 AI 替你海投简历"
-  tagline: "把时间留给面试准备 · 全平台自动化投递<br>AI 智能定制打招呼语 · 精准企业黑名单过滤"
+  text: "个人求职工作台与本地求职助手"
+  tagline: "先决定是否值得投，再有节奏地投递与跟进<br>Windows 桌面独立版 · 同司同类拒投过滤 · 多渠道统一通知"
   actions:
     - theme: brand
-      text: 🚀 5分钟快速上手
-      link: /guide/quick-start
+      text: 📦 下载 Windows 桌面版
+      link: https://github.com/Doctoryian/get_jobs/releases
     - theme: alt
-      text: ⭐ GitHub 点赞支持
-      link: https://github.com/loks666/get_jobs
+      text: ⭐ GitHub 仓库
+      link: https://github.com/Doctoryian/get_jobs
 
 features:
-  - icon: 🌐
-    title: 全平台覆盖
-    details: 覆盖 Boss直聘、猎聘等招聘平台；当前主要维护 Boss 与猎聘，其他平台已停止维护。
-  - icon: 🤖
-    title: AI 智能打招呼
-    details: 接入兼容 OpenAI 格式的大模型，基于个人求职简历与岗位 JD 动态撰写打招呼语，目前仅限 Boss直聘。
+  - icon: 💼
+    title: 个人求职工作台
+    details: 离线可用「体验示例」，覆盖今日必跟进、岗位雷达、PDF/图片简历识别导入、人工投递留痕与近 7 天复盘，不自动投递。
+  - icon: 🚫
+    title: 同司同类拒投自动跳过
+    details: 工作台与后端四平台双端联动，某公司某类岗位被拒后自动跳过同公司同类型其他岗位，避免重复投递与无效沟通。
+  - icon: 📢
+    title: 统一多渠道消息通知
+    details: 支持微信 ClawBot（iLink 扫码 / 网关）、飞书应用机器人、飞书群机器人与企业微信群机器人，支持 AI 汇总改写与降级原文发送。
   - icon: 🛡️
-    title: 黑名单与精准过滤
-    details: 智能跳过不活跃 HR、猎头岗位、外包公司，自动将沟通不顺企业加入黑名单，拒绝无效沟通。
-  - icon: 📱
-    title: 实时消息推送
-    details: 支持企业微信 Webhook 实时通知，投递状态、沟通反馈随时掌握，不在电脑前也能洞察全局。
+    title: 安全分层与保守护栏
+    details: 本机回环绑定、本地访问码、SSRF 白名单、SQL 全量下沉 Mapper 与自动化防注入守卫，遇验证码自动暂停通知人工接管。
+  - icon: 🖥️
+    title: Windows x64 独立桌面包
+    details: 内置 JDK 21 运行时与系统托盘常驻，支持公开查更提醒（不传求职资料、不自动安装），数据独立保存在本机目录。
   - icon: 💾
-    title: 本地数据持久化
-    details: 基于轻量级 SQLite 存储配置与投递日志，配置与投递记录保留在本机，方便追踪投递进度。
-  - icon: ⚡
-    title: 优雅开箱即用
-    details: 配套直观的前端 Web GUI 管理面板，开箱即用，无需繁琐调试即可轻松开启批量投递。
+    title: 本机数据持久化
+    details: 基于 SQLite WAL 模式存储配置、简历确认版与投递记录，所有求职资料保留在本机，支持 JSON 备份迁移。
 ---
 
 <div style="text-align: center; margin-top: 2rem;">
 
-### 📊 社区实时动态
+### 📊 项目状态与技术栈
 
 <div class="readme-badges">
 
@@ -51,60 +51,30 @@ features:
 
 ## 🖥️ 看得见的求职工作台
 
-从配置到岗位分析，再到投递日志，在网页端完成日常操作。
+从岗位筛选、简历核对、人工留痕到平台分析，全部在本机网页端完成。
 
 ![Get Jobs 运行日志](/images/运行日志.png)
 
 [浏览全部界面截图 →](/guide/screenshots) · [了解完整功能 →](/guide/introduction)
 
 ::: warning 使用前先了解
-当前主要维护 **Boss直聘、猎聘**；智联招聘、前程无忧和拉勾已停止维护。README 建议 Boss 仍以手动投递为主，本项目用于 PC 端辅助。非商业使用免费，AI 接口费用由所选服务商收取。
+Windows 桌面版专注个人求职工作台，不包含自动投递。源码完整版保留 BOSS 直聘、猎聘、前程无忧、智联招聘本地辅助配置与安全频控护栏，建议以手动投递为主、PC 工具作辅助。本项目基于 [loks666/get_jobs](https://github.com/loks666/get_jobs) 维护，沿用 `PolyForm Noncommercial 1.0.0` 协议，仅限免费非商业使用。
 :::
 
-## ⚡ 三步极简启动
+## ⚡ 快速启动（源码版）
 
-仅需 3 步，即可在本地启动 AI 自动求职引擎：
-
-```bash
-# 1. 克隆项目仓库
-git clone https://github.com/loks666/get_jobs.git
+```powershell
+# 1. 克隆仓库
+git clone https://github.com/Doctoryian/get_jobs.git
 cd get_jobs
 
-# 2. 放置空数据库文件（从 Release 下载 getjobs.db.template 重命名为 getjobs.db）
-mkdir -p db
-# 将下载的 getjobs.db 放入 db/ 目录
+# 2. 放置数据库模板至 db/getjobs.db，并设置本地访问码（32-128 位可见 ASCII）
+$env:GETJOBS_LOCAL_ACCESS_CODE = '请替换为32到128位随机可见ASCII访问码'
 
-# 3. 启动项目后端
-./gradlew bootRun
+# 3. 启动本地服务（默认 http://127.0.0.1:9527）
+.\start-local.ps1
 ```
 
 ::: tip 💡 提示
-启动后访问本地管理面板，配置好个人城市、期望薪资及 AI Key，即可开启全自动投递体验。详细步骤请查看 [5分钟快速上手教程](/guide/quick-start)。
+如果只需要个人求职工作台，推荐直接从 [Doctoryian/get_jobs Releases](https://github.com/Doctoryian/get_jobs/releases) 下载 Windows x64 安装包或便携包，开箱即用。
 :::
-
----
-
-## 📈 Star 增长趋势
-
-感谢广大开发者与打工人们的支持与喜爱，黑暗无论多么长，光明迟早总是会来的：
-
-<p align="center" style="margin-top: 1.5rem;">
-  <a href="https://star-history.com/#loks666/get_jobs&Date" target="_blank">
-    <img src="https://api.star-history.com/svg?repos=loks666/get_jobs&type=Date" alt="Get Jobs Star History" style="max-width: 100%; border-radius: 8px;" />
-  </a>
-</p>
-
-<div style="text-align: center; margin-top: 2rem; color: var(--vp-c-text-2);">
-  <em>"每一个伟大，都有一个平凡的开始。黎明破晓之时，苦难都将化作勋章。"</em>
-</div>
-
-## 💬 与社区一起前进
-
-欢迎交流求职经验、技术问题与使用心得。
-
-- [加入 QQ 交流群](https://qm.qq.com/q/qJwmIrqPU)
-- [社区、贡献流程与赞赏支持](/guide/community)
-- [作者的其他开源项目](/guide/resources)
-- [查看更新日志](/guide/changelog)
-
-<a href="https://trendshift.io/repositories/9608"><img src="https://trendshift.io/api/badge/trendshift/repositories/9608/daily?language=Java" alt="#1 Java Repository Of The Day" height="55" /></a>

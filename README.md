@@ -1,338 +1,216 @@
-<!-- Project overview and usage guide. -->
-<h1 align="center">🍀 Get Jobs【工作无忧】</h1>
+<!-- Project overview and usage guide for Doctoryian/get_jobs. -->
+<h1 align="center">🍀 Get Jobs · 个人求职工作台与本地求职助手</h1>
+
 <div align="center">
 
-[![Stars](https://img.shields.io/github/stars/loks666/get_jobs?style=flat&label=🌟stars&labelColor=ff4f4f&color=ff8383)](https://github.com/loks666/get_jobs)
-[![QQ交流群](https://img.shields.io/badge/🐧QQ交流群-get_jobs-0FB5EB?labelColor=235389&logoColor=white&style=flat)][qq-link]
-[![License](https://img.shields.io/badge/📑license-PolyForm-34D058?labelColor=22863A&style=flat)](https://github.com/loks666/get_jobs/blob/main/LICENSE)
-![🤏🏻closed](https://img.shields.io/github/issues-search?query=repo%3Aloks666/get_jobs+is%3Aclosed&label=🤏🏻%20closed&labelColor=008B8B&color=00CCCC)
-[![Forks](https://img.shields.io/github/forks/loks666/get_jobs?style=flat&label=🏅%20forks&labelColor=800080&color=912CEE)](https://github.com/loks666/get_jobs/forks)
-[![Release](https://img.shields.io/github/v/release/loks666/get_jobs?style=flat&label=📦release&labelColor=B8860B&color=DAA520)](https://github.com/loks666/get_jobs/releases)
-[![updated](https://img.shields.io/github/last-commit/loks666/get_jobs/main?style=flat&label=🕒%20updated&labelColor=4B0082&color=7B68EE)](https://github.com/loks666/get_jobs/commits/main)
+[![Release](https://img.shields.io/github/v/release/Doctoryian/get_jobs?include_prereleases&style=flat&label=📦release&labelColor=B8860B&color=DAA520)](https://github.com/Doctoryian/get_jobs/releases)
+[![License](https://img.shields.io/badge/📑license-PolyForm%20Noncommercial%201.0.0-34D058?labelColor=22863A&style=flat)](https://github.com/Doctoryian/get_jobs/blob/main/LICENSE)
+[![Stars](https://img.shields.io/github/stars/Doctoryian/get_jobs?style=flat&label=🌟stars&labelColor=ff4f4f&color=ff8383)](https://github.com/Doctoryian/get_jobs)
+[![Issues](https://img.shields.io/github/issues/Doctoryian/get_jobs?style=flat&label=💬issues&labelColor=008B8B&color=00CCCC)](https://github.com/Doctoryian/get_jobs/issues)
+[![Last Commit](https://img.shields.io/github/last-commit/Doctoryian/get_jobs?style=flat&label=🕒updated&labelColor=4B0082&color=7B68EE)](https://github.com/Doctoryian/get_jobs/commits)
 
 [![JDK](https://img.shields.io/badge/☕JDK-21-FF8C00?labelColor=C04000&style=flat)](https://adoptium.net/temurin/releases/?version=21)
 [![Spring Boot](https://img.shields.io/badge/🍃Spring%20Boot-3.5-6DB33F?labelColor=2E7D32&style=flat)](https://spring.io/projects/spring-boot)
 [![Gradle](https://img.shields.io/badge/🐘Gradle-9.7-26A69A?labelColor=00695C&style=flat)](https://gradle.org/)
-[![Playwright](https://img.shields.io/badge/🎭Patchright-1.62-E2574C?labelColor=A93226&style=flat)](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)
+[![Patchright](https://img.shields.io/badge/🎭Patchright-1.62-E2574C?labelColor=A93226&style=flat)](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)
 [![SQLite](https://img.shields.io/badge/🗃️SQLite-3-4FC3F7?labelColor=0277BD&style=flat)](https://www.sqlite.org/)
 [![Next.js](https://img.shields.io/badge/⚡Next.js-16-B39DDB?labelColor=5E35B1&style=flat)](https://nextjs.org/)
 [![React](https://img.shields.io/badge/⚛️React-19-61DAFB?labelColor=1E88E5&style=flat)](https://react.dev/)
 
 </div>
-<div align="center">
-<h2 align="center">黑暗无论多么长，光明迟早总是会来的</h2>
-<p><strong>我知道你心中有煎熬，有焦虑，像一柄长剑悬在头顶，随时可能落下。</strong><br>
-<strong>黎明破晓之时，苦难都将化作勋章</strong></p>
-<strong>🪅GUI盛大登场</strong>
 
 <p align="center">
-  <a href="https://trendshift.io/repositories/9608">
-    <img src="https://trendshift.io/api/badge/trendshift/repositories/9608/daily?language=Java" alt="#1 Java Repository Of The Day" height="55">
-  </a>
+  <strong>先决定是否值得投，再有节奏地投递与跟进。</strong><br>
+  本地优先的个人求职工作台 + Windows 桌面独立版 + 多平台求职辅助工具
 </p>
 
-</div>
+> 本仓库为 [Doctoryian/get_jobs](https://github.com/Doctoryian/get_jobs)，基于上游开源项目 [loks666/get_jobs](https://github.com/loks666/get_jobs) 持续维护与演进，沿用 **`PolyForm Noncommercial 1.0.0`** 协议：**允许个人免费非商业使用，禁止任何商业用途**。
 
-- 🔔 *重要更新*
-    - boss，猎聘已更新，目前两平台都可正常使用
-    - boss仍然建议手动在boss端投递，使用本项目在PC兜底使用。
-    - 本项目采用`PolyForm Noncommercial 1.0.0`协议，允许免费非商业使用，禁止任何商业使用,授权请联系作者
-    - 前端编译版本发布在release页面，如不想启动前端，可将dist文件夹放到resources文件夹下直接启动后端使用
-    - [【重要】跳转到文末更新日志](#-更新日志)
+---
 
-### 🌴源码地址
+## 📌 项目定位与两种使用方式
 
-- Github (国外访问)：https://github.com/loks666/get_jobs
-- Gitee·码云 (中国大陆)：https://gitee.com/lok666/get_jobs
+Get Jobs 同时提供面向日常求职整理的 **Windows 桌面版**，以及包含多平台辅助能力的 **源码本机完整版**：
 
-### 📢 广告位招租
+| 使用方式 | 适合人群 | 核心能力 | 数据与网络边界 |
+| --- | --- | --- | --- |
+| **Windows x64 桌面版**（推荐） | 专注岗位筛选、简历版本管理、人工投递留痕与面试跟进 | 独立运行（内置 JDK 21，免配环境）、个人求职工作台、PDF/图片简历本机导入、系统托盘与公开更新提醒 | 仅监听 `127.0.0.1`，数据存于 `%LOCALAPPDATA%\GetJob\workspace.db` 与浏览器本地；**不包含自动投递，不外传求职资料** |
+| **源码本机完整版** | 需要使用工作台 + BOSS 直聘 / 猎聘 / 前程无忧 / 智联招聘本地辅助配置与多渠道通知 | 完整个人求职工作台 + 四平台本地辅助配置与岗位分析 + 统一多渠道通知 + 保守安全频控护栏 | 仅监听 `127.0.0.1`，SQLite 保存在 `db/getjobs.db`，受本地访问码与 SSRF 白名单保护 |
 
-- 本项目月均访问量可观，Star 9.1k+，QQ 交流群活跃，欢迎与求职、AI、开发工具相关的产品洽谈合作
-- 合作邮箱：`super_xiang@126.com`，或通过 QQ 群联系
+---
 
-## 🌟 特色功能
+## 🌟 核心特性
 
-- **个人求职工作台**：首页可试用虚构示例，也可收录、筛选和对比岗位，准备简历、跟进投递。整理资料无需登录招聘平台，工作台不会自动投递。见[工作台使用指南](doc/workspace.md)。
-- **🖥️ 图形化界面**：直观的网页管理界面，方便配置与运行，降低上手成本。
-- **💥 AI 智能匹配**：AI检测岗位匹配度，并根据JD自动撰写个性化的打招呼语（仅限 Boss 直聘）。
-- **📷️ 图片简历**：BOSS 直聘可在发送打招呼语后自动发送图片简历，无须等待HR索要简历，有效提高回复率。
-- **🔎 智能过滤**：自动过滤 **不活跃 HR**、 **猎头岗位**、 **目标薪资**，让你的简历投递更精准。
-- **📢 实时通知**：支持飞书群机器人、飞书应用机器人、企业微信群机器人与微信 ClawBot 推送，实时掌握简历投递情况，不错过任何机会。
-- **🚫 黑名单功能**：自动更新黑名单企业，避免重复投递不合适的公司，提高投递效率。
-- **💬 可选重复沟通**：通过管理页拨片控制是否向已沟通 Boss 再次发送消息，默认关闭，按需开启。
-- **🛠️ 易于配置**：集中化配置，只需修改配置文件即可自定义筛选条件，轻松上手。
-- **🔄 持久登录**：支持超长 Cookie 登录，大部分平台每周仅需扫码一次，减少重复操作。
+### 1. 个人求职工作台（离线可用，不自动投递）
+- **零门槛试用**：首页内置「体验示例」，无需账号、数据库或 AI 密钥即可体验完整求职流程；退出示例即丢弃临时编辑。
+- **全流程跟进**：覆盖 **今日必跟进 → 岗位雷达 → 简历材料 → 求职进度 → 人工投递留痕与日报 → 近 7 天求职复盘 → 本机试跑与按岗位重排简历建议**。详见 [工作台使用指南](doc/workspace.md)。
+- **跨来源收录与对比**：支持手动录入、从 JD 文本自动提取空白字段，或按需从本机四平台分析记录分页导入并去重，支持最多 3 个岗位同屏对比。
 
-### 🔞️ 注意事项
+### 2. 同公司同类型岗位被拒自动跳过（工作台 + 后端双端联动）
+- **工作台联动**：在岗位进度中新增「已拒绝」状态；一旦某公司的某类岗位（如「后端开发 / 算法 / 测试」等标准化岗位族）被标记为已拒绝，系统会自动将其及同公司同类型兄弟岗位移出「今日必跟进」与「待投递清单」，并在岗位雷达与进度视图中给出风险提示，支持 **一键归档并跳过同司同类岗位**。
+- **后端联动**：内置 `RoleFamilyNormalizer` 岗位族标准化器与 `company_role` 黑名单类型；BOSS 直聘在聊天中识别到被拒信号后自动记录「公司 + 岗位族」黑名单，并在 **BOSS 直聘、猎聘、前程无忧、智联招聘** 四个平台统一过滤，避免对同一公司的同类岗位重复投递和浪费精力。
 
-- ❌必须要关闭墙外代理，由于主要针对的国内平台，墙外代理会导致页面加载缓慢
-- 💪🏻如你有“折腾精神”希望自己配置，QQ群内提供免费答疑，如你不想麻烦，可进入群聊查看群公告
-- 📰由于不同系统的页面不一样，导致可能不兼容，文末会给出文档，尽可能让大家能自定义修改
-- 🚩如您不方便访问github，可使用码云镜像 (中国大陆)版本：[gitee/getjobs](https://gitee.com/lok666/get_jobs)
+### 3. PDF / 图片简历本机导入与核对版管理
+- 支持上传 ≤ 8 MB、最多 8 页的 PDF 以及 PNG / JPG / JPEG 简历。
+- 文字型 PDF 优先本机提取文本，图片与扫描页调用 **Windows OCR**（默认 `zh-Hans`）识别，全流程在本机完成、无需连接外部 AI 服务。
+- 对照原件人工核对后保存为「确认版本」，再按需复制文本副本至工作台使用，原件与确认版本持久化在本机数据库。
 
-> 已经有人在交流群里 **发广告** 等与本项目无关的信息
-> 如果带着不同目的或者没想清楚就进群的
-> 一经发现群主会对您的家人及朋友进行亲切 (**没有素质**)的问候
-> 并将您请出群聊，请珍惜交流的机会，谢谢！
+### 4. 统一多渠道通知推送
+在「渠道与通知 → AI 与通知」中统一配置任务开始、阶段进度与任务结束通知，支持 **AI 汇总改写**（AI 不可用时自动降级发送原文）：
+- **微信 ClawBot**：支持官方 iLink 扫码登录授权（推荐）及自建网关 Webhook 两种模式。
+- **飞书应用机器人**：支持自建应用 `App ID` + `App Secret` 定向发送至个人或群聊。
+- **飞书群机器人**：自定义机器人 Webhook。
+- **企业微信 / 微信互通群机器人**：群机器人 Webhook。
 
-## 🚀 如何使用？
+### 5. 安全与工程架构规范
+- **本地安全边界**：默认仅绑定回环地址 `127.0.0.1`；受保护接口（简历导入、本机试跑、应用设置等）强制校验会话访问码；通知与 AI 外部请求统一经过 SSRF 主机白名单与重定向拦截校验。
+- **SQL 严格分层与防注入守卫**：所有数据库读写均下沉至 MyBatis Mapper（参数化 `#{}`）或独立 Repository，禁止在 Service / Controller 中拼接或直连执行 SQL，并由自动化架构守卫测试 `testArchitectureGuard` 持续回归校验。
+- **保守频控与遇验证人工接管护栏**：四个平台辅助任务接入统一的 `DeliverySafetyGuard`，支持单次上限、每小时上限、随机间隔与连续异常熔断；遇到登录失效、滑块/图形验证码或站点风控提示时，**自动暂停并通过统一通知提醒人工在浏览器中接管**，绝不绕过任何验证码或反爬校验。
 
-### 1️⃣ 使用git拉取代码
+---
 
-```
-git clone https://github.com/loks666/get_jobs.git
+## 📦 方式一：下载 Windows x64 桌面安装包（推荐）
+
+前往 [Releases 页面](https://github.com/Doctoryian/get_jobs/releases) 下载最新 Windows x64 预发行安装包（当前公开版本为 `v2.0.5-trial`，下一版本 `2.0.6` 准备中）：
+
+1. 下载 `GetJob-<version>-windows-x64-trial.msi`（或便携包 ZIP）并核对发行说明中的 SHA-256 校验值。
+2. 安装后启动 **Get Job**（无需单独安装 Java 或 Node.js），启动窗口会显示本机访问地址与当次访问码。
+3. 浏览器自动打开工作台后，可在右上角进入 **应用设置**（输入访问码解锁）：
+   - **通用**：配置关闭窗口时退出或最小化到系统托盘。
+   - **更新**：支持手动检查或开启每 6 小时静默提醒（默认关闭）。仅向 `Doctoryian/get_jobs` GitHub Releases 公开接口查询新版本，不发送任何个人资料，也不会自动下载或静默安装。
+4. 个人原件与确认版本存于 `%LOCALAPPDATA%\GetJob\workspace.db`，卸载升级不会覆盖用户资料目录；升级前建议通过工作台导出 JSON 备份。
+
+> ⚠️ 当前桌面试用版为未签名的非商业预发行版，Windows SmartScreen 可能会提示未知发布者，请先核对 Release 页提供的 SHA-256 校验值后再安装。更多细节见 [doc/workspace.md](doc/workspace.md)。
+
+---
+
+## 🛠️ 方式二：从源码本机运行（完整版）
+
+### 环境要求
+- **JDK 21**（推荐 Eclipse Temurin 21）
+- **SQLite 数据库模板** `db/getjobs.db`
+- **Node.js 20+ / pnpm**（仅在需要重新编译前端 `front/` 时需要）
+- **Python 3.11+（含 `pypdfium2`、`Pillow`）**（仅在需要解析 PDF 简历时可选）
+
+### 第 1 步：克隆仓库
+
+```bash
+git clone https://github.com/Doctoryian/get_jobs.git
 cd get_jobs
 ```
 
-### 2️⃣ 环境配置:Gradle、JDK21
+### 第 2 步：准备空数据库文件（新用户必做）
 
-- 运行平台自动化时，构建任务会自动准备 Patchright / Playwright 驱动并调用本机浏览器（使用个人求职工作台无需启动浏览器驱动）。
+仓库不包含个人数据库文件。请准备带有基础表结构和下拉字典的 `db/getjobs.db`（可从 Release 下载 `getjobs.db.template` 并重命名为 `db/getjobs.db` 放入项目根目录 `db/` 下）。
 
-更多环境配置详情请点击：📚 [环境配置](https://github.com/loks666/get_jobs/wiki/环境配置)
+- 首次启动且四平台配置、AI 内容与黑名单均为空时，程序会自动从 `src/main/resources/defaults/page-config.json` 初始化默认模板（不含任何 API 密钥、Cookie、个人简历或投递记录）。
+- **老用户升级切勿覆盖已有的 `db/getjobs.db`**，以免丢失已有配置、登录态与历史记录。
 
-### 3️⃣ 下载数据库文件（新用户必做）
+### 第 3 步：设置环境变量并启动
 
-首次启动需要带平台基础表和字典的 `db/getjobs.db`。仓库不包含数据库文件，请从 release 页面下载空库模板：
+在 PowerShell 中设置本地访问码（32–128 位不含空格的可见 ASCII 字符，切勿提交到仓库或泄露给他人）：
 
-1. 到 [最新 release](https://github.com/loks666/get_jobs/releases/latest) 下载 `getjobs.db.template`
-2. **把它重命名为 `getjobs.db`**
-3. 放到项目根目录的 `db/` 文件夹下，最终路径为 `db/getjobs.db`
+```powershell
+$env:GETJOBS_LOCAL_ACCESS_CODE = '请替换为32到128位随机可见ASCII访问码'
+```
 
-这个空库已经带好了各平台表结构和下拉框的字典数据。首次启动时，如果四个平台配置、AI 内容和 Boss 黑名单均为空，程序会从 `src/main/resources/defaults/page-config.json` 自动加载项目默认配置，包括四个平台的搜索条件、打招呼设置、AI 技能介绍与提示词，以及 Boss 黑名单。
-
-默认配置是项目维护者当前页面设置的快照（包含上海、Java/Python/Golang/大模型等求职方向，以及维护者的技能介绍），新用户投递前请按自己的真实经历修改。Boss 默认开启 AI 打招呼和图片简历，需要自行配置 API 和上传自己的简历图片；项目不会附带 API 密钥、登录 Cookie、简历文件或投递记录。
-
-已有任何页面配置的数据库会保持原样；初始化只执行一次，后续启动不会覆盖用户修改或补回用户删除的黑名单。维护默认值时编辑上述 JSON 文件，变更仅影响后续全新安装。
-
-> ⚠️ 老用户升级时不要覆盖自己已有的 `db/getjobs.db`，否则配置和登录态会全部丢失。
-
-### 4️⃣ 启动本机工作台
-
-Windows 下先准备 JDK 21 和数据库。在启动程序的环境中设置 `GETJOBS_LOCAL_ACCESS_CODE`：使用自己生成的 32–128 位可见 ASCII 字符（不含空格），不要提交到仓库或分享给别人。不设置时，受保护的本机接口（包括简历导入）不会开放。
-
-需要导入 PDF 时，优先用已准备好 `pypdfium2` 和 `Pillow` 的独立 Python 环境，
-不必修改系统 `PATH`。在同一个 PowerShell 窗口先检查，再启动：
+如需本机解析 PDF 简历，可在同一终端指定已安装 `pypdfium2` 与 `Pillow` 的独立 Python 解释器（未设置时默认回退到 `PATH` 中的 `python`）：
 
 ```powershell
 $pdfPython = 'C:\你的虚拟环境\Scripts\python.exe'
-& $pdfPython -I -B -X utf8 -c @'
-from pypdfium2 import PdfDocument, raw
-from PIL import Image
-print('PDF_READY')
-'@
+& $pdfPython -I -B -X utf8 -c "from pypdfium2 import PdfDocument, raw; from PIL import Image; print('PDF_READY')"
 if ($LASTEXITCODE -eq 0) { $env:GETJOBS_RESUME_PYTHON = $pdfPython }
 ```
 
-未配置时使用 `PATH` 中的 `python`。如果没有可用解析器，导入页可改选 PNG/JPG
-或前往简历材料手工新建版本。图片和扫描页的自动识别依赖 Windows OCR
-（默认 `zh-Hans`），识别不到的字段可以手填。
+在项目根目录运行启动脚本，然后访问 [http://127.0.0.1:9527](http://127.0.0.1:9527)：
 
-在项目根目录运行 `.\start-local.ps1`，打开 [本机工作台](http://127.0.0.1:9527)。如果升级后仍看到旧页面，先退出旧实例，再在已准备好前端依赖的终端运行 `.\start-local.ps1 -PrebuildFrontend`。
+```powershell
+# 直接启动（使用已内置的前端静态产物）
+.\start-local.ps1
 
-打开「简历材料 → 导入 PDF／图片简历」，在本机页面输入访问码后上传、核对识别结果并确认。这个入口不会投递简历。正常启动可能初始化原招聘平台工具；只想离线了解求职流程时，按[工作台指南](doc/workspace.md)使用静态前端的「体验示例」。
+# 修改前端代码或升级后需要重新构建前端时
+.\start-local.ps1 -PrebuildFrontend
+```
 
-### 5️⃣ 网页端配置求职渠道
-
-- 在「渠道与通知 → AI 与通知」中配置 AI 服务和通知渠道，按需启用；以自己的真实经历修改目标地区、岗位和打招呼内容。
-
-- boss直聘 ([Boss.java](src/main/java/com/getjobs/worker/boss/Boss.java))【喜大普奔，目前Boss打招呼上限已修改为每日150次】
-
-  > 管理页「Boss直聘 → 投递行为」提供「向已沟通 Boss 再次发送消息」开关，默认关闭。
-  > 关闭时跳过按钮为「继续沟通」的岗位；开启时进入聊天，从用户编辑的消息列表中随机选一条发送。每行一条，可在页面自由编辑；空行会忽略，全部清空时跳过。
-  > 修改后请保存配置，并在下次启动投递时生效；「立即沟通」及其他过滤条件保持原有规则，图片简历仍由独立开关控制。
-
-  > 注意：设置配置文件的sayHi为你的打招呼语，否则会投递失败
-  > 投递结束后会自动更新黑名单企业，发送过不合适等消息的HR的公司会加入黑名单，不会在投递该公司
-  > 现在找工作是很难，但也别做舔狗，打工人不是牛马！
-
-- BOSS 图片附件
-
-  > 如需给原 BOSS 工具配置附件，在「BOSS 直聘 → 投递行为 → 图片简历」上传 PNG、JPG、JPEG 或 GIF（不超过 10 MB），再按需开启「自动发送图片简历」。
-  > 这是独立的渠道设置，不与工作台导入的版本自动同步。不要把个人简历放入源码资源目录。
-
-- 猎聘 ([Liepin.java](src/main/java/com/getjobs/worker/liepin/Liepin.java))【默认打招呼无上限，主动发消息有上限，成功率不高，好在量大，较为推荐】
-
-  > 注意：需要在猎聘App最新版设置打招呼语 (默或者自定义皆可)，即可自动发送消息，不会被限制
-  > 只可微信扫码，请绑定微信账号
-  > 需要使用最新版猎聘手机app设置打招呼文本，只要不主动发消息，可以无限制对猎头打招呼，程序默认为该配置。
-
-- 51job ([Job51.java](src/main/java/com/getjobs/worker/job51/Job51.java))【投递有上限，且限制搜索到的岗位数量，没什么活人】
-
-  > 51job现在已经烂掉了，不建议使用
-  > 现在投递一段时间后会出现投递上限
-  > 目前的解决方式是投一页暂停10秒，先这么着吧
-
-- 智联招聘 ([ZhiLian.java](src/main/java/com/getjobs/worker/zhilian/ZhiLian.java))【投递上限100左右，烂掉了，不要用】
-
-  > 智联招聘需要指定默认投递简历 (在线简历 or 附件简历)，否则会投递失败
-  > 只可微信扫码，请绑定微信账号
-
-- 本项目目前维护的平台为boss，猎聘，由于51、智联、拉钩使用人太少，已停止维护，如有人修复了这三项平台问题，可经沟通后提交pr.
+> 仅想运行「个人求职工作台 + 本机试跑与简历导入」而不启动原四平台组件时，可在构建前端后执行：
+> ```powershell
+> .\gradlew.bat --offline runLocalPreview
+> ```
 
 ---
 
-### 运行截图
+## ⚙️ 平台辅助说明与保守风控参数
 
-![运行日志.png](doc/imgs/%E8%BF%90%E8%A1%8C%E6%97%A5%E5%BF%97.png)
-![环境变量配置.png](doc/imgs/%E7%8E%AF%E5%A2%83%E5%8F%98%E9%87%8F%E9%85%8D%E7%BD%AE.png)
-![AI配置.png](doc/imgs/AI%E9%85%8D%E7%BD%AE.png)
-![boss配置.png](doc/imgs/boss%E9%85%8D%E7%BD%AE.png)
-![boss岗位分析.png](doc/imgs/boss%E5%B2%97%E4%BD%8D%E5%88%86%E6%9E%90.png)
-![猎聘配置.png](doc/imgs/%E7%8C%8E%E8%81%98%E9%85%8D%E7%BD%AE.png)
-![猎聘岗位分析.png](doc/imgs/%E7%8C%8E%E8%81%98%E5%B2%97%E4%BD%8D%E5%88%86%E6%9E%90.png)
-![51job配置.png](doc/imgs/51job%E9%85%8D%E7%BD%AE.png)
-![51岗位分析.png](doc/imgs/51%E5%B2%97%E4%BD%8D%E5%88%86%E6%9E%90.png)
-![智联配置.png](doc/imgs/%E6%99%BA%E8%81%94%E9%85%8D%E7%BD%AE.png)
-![智联岗位分析.png](doc/imgs/%E6%99%BA%E8%81%94%E5%B2%97%E4%BD%8D%E5%88%86%E6%9E%90.png)
----
+> ⚠️ **合规与账号安全提示**：招聘平台反爬策略与页面结构会持续变化，**强烈建议以手动在官方端投递为主，将本工具作为信息筛选、岗位分析与轻量辅助工具**。请关闭不必要的海外代理以免国内招聘站点加载异常，且勿将本项目部署在云服务器 IP 上运行。
 
-### 💬 加入 get_jobs 交流群
-欢迎交流求职经验、技术问题与项目使用心得。  
-- [![get_jobs交流①群](https://img.shields.io/badge/🐧get__jobs交流①群-(2000人群·开放申请)-0FB5EB?labelColor=235389&logoColor=white&style=flat)][qq-link]  
+### 平台配置要点
+- **BOSS 直聘**（[`Boss.java`](src/main/java/com/getjobs/worker/boss/Boss.java)）：
+  - 支持 AI 匹配度分析与个性化打招呼、可选自动发送图片简历（在页面上传 ≤ 10 MB 的 PNG/JPG/JPEG/GIF，切勿把个人简历放入源码目录）。
+  - 支持「向已沟通 Boss 再次发送消息」开关（默认关闭）及逐行随机跟进文本。
+  - 聊天中识别到被拒信号时，自动写入公司级或「公司 + 岗位族（`company_role`）」黑名单，防止同类岗位重复投递。
+- **猎聘**（[`Liepin.java`](src/main/java/com/getjobs/worker/liepin/Liepin.java)）：建议在猎聘 App 最新版预先设置默认打招呼语，登录方式为微信扫码，已接入同司同类拒投过滤与安全护栏。
+- **前程无忧**（[`Job51.java`](src/main/java/com/getjobs/worker/job51/Job51.java)）与 **智联招聘**（[`ZhiLian.java`](src/main/java/com/getjobs/worker/zhilian/ZhiLian.java)）：保留配置、分析视图、黑名单过滤与安全护栏；由于平台改版和投递额度限制，建议以筛选和人工投递为主。
 
-[//]: # (- [![get_jobs交流②群]&#40;https://img.shields.io/badge/🐧get__jobs交流②群-&#40;500人群·开放申请&#41;-0FB5EB?labelColor=235389&logoColor=white&style=flat&#41;][qq-link-2])
+### 保守安全护栏环境变量（[`DeliverySafetyGuard.java`](src/main/java/com/getjobs/worker/common/DeliverySafetyGuard.java)）
 
-## ☕ 赞赏支持
-
-<div align="center">
-<table>
-<tr>
-<td align="center"><img src="src/main/resources/images/aliPay.jpg" alt="支付宝" width="220"><br/>支付宝</td>
-<td align="center"><img src="src/main/resources/images/wechatpay.jpg" alt="微信支付" width="220"><br/>微信支付</td>
-</tr>
-</table>
-</div>
-
-> 本项目免费开源，我从未想到过有人会打赏，直到我某天真的收到了来自某人的赞赏支持，深受触动，所以重新开启了打赏码，不论打赏与否，本项目都将感谢您对本项目的支持与使用！
-
-## 🚩 环境部署问题
-
-> 本项目文档已相对完善，如有运行仍有问题，请添加QQ群联系群主或在群内沟通
-
-- 请注意：
-    1. 本项目不支持服务器部署，无须尝试，如招聘网站发现访问者为服务器IP，不会返回任何网站数据。
-    2. 在开发与部署过程有任何问题都可在群内沟通，但群内的同学没有义务必须要解决您的问题，请保持礼貌提问的态度。
-
-> 注：本项目为免费开源项目，非Saas类出售商品，不会考虑任何兼容的设备以及他人的需求，如多位同学有相同的需求可以提出issue，具有一定需求性会考虑开发，其他的问题有能力就自己修改，否则请联系群主，非诚勿扰。
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `GETJOBS_SAFE_MAX_PER_RUN` | `30` | 单次任务最多处理的投递/打招呼次数上限 |
+| `GETJOBS_SAFE_MAX_PER_HOUR` | `20` | 滚动 1 小时内最大操作次数上限 |
+| `GETJOBS_SAFE_MIN_DELAY_SEC` | `8` | 两次操作之间的最小随机停顿秒数 |
+| `GETJOBS_SAFE_MAX_DELAY_SEC` | `18` | 两次操作之间的最大随机停顿秒数 |
+| `GETJOBS_SAFE_MAX_CONSECUTIVE_ERRORS` | `3` | 连续异常达到阈值后自动暂停并通知人工检查 |
 
 ---
 
-## 📑 更新日志
+## 🧪 开发者验证与桌面打包
 
-[更新日志.md](doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md)
+项目内置完整离线回归验证套件（在已具备本地 Gradle / pnpm 缓存的 Windows 环境中可直接运行）：
 
-## 🤝 参与贡献
+```powershell
+# 1. 后端 7 套离线集成/守卫测试 + 打包构建
+.\gradlew.bat --offline --no-daemon testArchitectureGuard testLocalAccess testResumeImport testLocalPreview testResumeAdvice testDesktopReleaseCheck testDesktopSettings bootJar
 
-- ⚠️ **本项目禁止一切未经联系与沟通的 PR，会直接拒绝掉，请勿直接提交！**
-- 项目所有需要开发或者改进的需求，都会统一发到 [Ideas 讨论区](https://github.com/loks666/get_jobs/discussions/categories/ideas)，欢迎前往认领相关需求并参与开发。
+# 2. 前端类型检查、ESLint、工作台单元测试与静态导出
+Push-Location front
+npx tsc --noEmit
+npm run lint
+npm run test:workspace
+npm run build
+node scripts/copy-dist.mjs
+Pop-Location
 
-> 感谢每一位为本项目提交过代码的朋友 🙏
+# 3. 端到端 Playwright 工作台浏览器回归（30 项）
+python front/tests/workspace-browser.py
 
-<a href="https://github.com/loks666/get_jobs/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=loks666/get_jobs" alt="贡献者" />
-</a>
-
----
-
-## 🚀 PR 提交流程（非常重要！）
-
-> ⚠️ **所有未经联系沟通的 PR 会直接拒绝掉，不要直接提交！**
-
-1. **认领需求**：有需要开发或者改进的需求，会发到 [Ideas 讨论区](https://github.com/loks666/get_jobs/discussions/categories/ideas)，相关人员可以在对应讨论中认领相关需求进行开发。
-2. **确认细节**：**开发前请务必确认是否有其他人已经在开发，并与相关人员商定开发细节**，确认没问题后再开始开发。
-3. **拉取开发分支**：Fork 本项目，从 **`dev`** 分支新建你的个人开发分支。
-4. **提交 PR 到 dev 分支**：开发完成后，提交 Pull Request 到 **loks666/get_jobs 的 `dev` 分支**  
-   （❗ **注意：必须提交到 dev 分支，不要提交到 main！**）
-5. **规范 Commit 与 PR 标题**：提交 Commit 时，第一行必须符合格式：`<emoji> <小写英文>.`，即以一个 **Emoji 表情**
-   开头（[emoji网站](https://www.emojiall.com/zh-hans/all-emojis)），空格后接 **全小写英文**，并以 **`.`** 结尾。
-   例如：`🐛 fix cookie table creation on startup.`
-    - PR 标题也需符合同样格式（合并时会作为提交信息）。
-    - CI 会自动检查，不符合会无法合并。
-    - 本地可运行 `sh .githooks/setup.sh` 启用提交前检查和提交模板。
-6. **等待审核**：等待管理员审核，验证无误后，代码将合并到 `dev` 分支。
-7. **合并至 main 分支**：`dev` 分支会定期合并到 `main` 分支（合并时间不固定，但会定期统筹合并发布）。
-
-> 📑 本项目已启用[贡献者许可协议（CLA）](CLA.md)，提交 PR 时需在模板中勾选同意。
-> 你的版权仍归你自己，CLA 只是让维护者能在保持项目非商业免费开放的同时对外授予商业许可。
+# 4. 构建 Windows x64 桌面便携包（输出至 build/desktop/portable/）
+.\gradlew.bat --offline --no-daemon desktopPortableZip '-PdesktopPackageVersion=2.0.6'
+```
 
 ---
 
-# ✨ 相信自己！
+## 🖼️ 界面预览
 
-> **"每一个伟大，都有一个平凡的开始"**
-
-
----
-
-### 📰 开源协议
-
-[LICENSE](LICENSE)
+![运行日志](doc/imgs/%E8%BF%90%E8%A1%8C%E6%97%A5%E5%BF%97.png)
+![AI与通知配置](doc/imgs/AI%E9%85%8D%E7%BD%AE.png)
+![BOSS配置](doc/imgs/boss%E9%85%8D%E7%BD%AE.png)
+![BOSS岗位分析](doc/imgs/boss%E5%B2%97%E4%BD%8D%E5%88%86%E6%9E%90.png)
+![猎聘配置](doc/imgs/%E7%8C%8E%E8%81%98%E9%85%8D%E7%BD%AE.png)
+![猎聘岗位分析](doc/imgs/%E7%8C%8E%E8%81%98%E5%B2%97%E4%BD%8D%E5%88%86%E6%9E%90.png)
 
 ---
 
-### 🙅🏻‍♂️ 谨防受骗
+## 📑 文档与更新日志
 
-- 市面上充斥着很多使用本项目招摇撞骗的项目，请擦亮眼睛，谨防上当受骗。
-- 目前已收到多人举报，会有别有用心的人，潜伏在群里，通过搜索群内用户的QQ号添加好友，通过后就推广自己的收费项目，已有多人受骗，比如像下面这个项目，如你发现，请积极联系我，并问候下他的亲朋好友，谢谢
-- 另外注明，这个所谓一键直达的项目，由于自己推广不力，不断的在本项目群里骚扰用户，想碰瓷本项目，不胜其烦，几乎和狗皮膏药一样，如你碰到了，请帮我淬两口，并吐一口痰，感谢你好心人。
-- ![img.png](src/main/resources/img.png)
-
----
-
-### 🧰 其他开源项目
-
-> 除了求职工具，以下为 **机器学习 · 深度学习 · 强化学习 · 神经网络** 方向的项目，以及一些实用工具，希望可以帮到你，欢迎 Star
-> 👇
-> 可能你觉得是推广，不否认这样的说法，但也真心希望你能在我这学到点东西
-
-#### 🧠 AI 与算法
-
-| 方向                | 项目                                                                                | 简介                                                                                   |    推荐    |
-|:--------------------|:------------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------|:----------:|
-| 🕹️强化学习·神经网络 | [**RL-MiniGames**](https://github.com/loks666/RL-MiniGames)                         | 神经网络 + 强化学习小游戏，训练 NeuralBot 自主决策                                     | ⭐⭐⭐⭐⭐ |
-| 👻搜索·启发式规划   | [**pacman-engine**](https://github.com/loks666/pacman-engine)                       | 吃豆人 AI 智能体，用搜索与启发式规划让它自动玩游戏                                     | ⭐⭐⭐⭐⭐ |
-| 🚦深度学习          | [**yolov5-5.0**](https://github.com/loks666/yolov5-5.0)                             | 基于 YOLOv5 识别交通标志                                                               | ⭐⭐⭐⭐⭐ |
-| 📈机器学习·金融     | [**FinancialMachineLearning**](https://github.com/loks666/FinancialMachineLearning) | CAPM + 均值方差优化，用二次规划构建最优投资组合                                        |  ⭐⭐⭐⭐  |
-| 🏥大模型·医疗       | [**medicine_llm**](https://github.com/loks666/medicine_llm)                         | 医疗大模型对话测试平台（FastAPI + Vue3），多模型切换、SSE 流式对话、会话管理与消息评价 |  ⭐⭐⭐⭐  |
-| 🖼️深度学习          | [**gan_fixed_img**](https://github.com/loks666/gan_fixed_img)                       | GAN 对抗网络修复破损图片（效果未到终极目标，仅供学习）                                 |   ⭐⭐⭐   |
-| 🩺机器学习·医疗     | [**disease-prediction**](https://github.com/loks666/disease-prediction)             | 疾病预测分析系统：数据处理、模型训练评估、结果展示                                     |   ⭐⭐⭐   |
-
-#### 🛠️ 应用与工具
-
-| 项目                                                                     | 简介                                          |    推荐    |
-|:-------------------------------------------------------------------------|:----------------------------------------------|:----------:|
-| 🗄️ [**WeChatVault**](https://github.com/loks666/WeChatVault)             | PC 端微信数据库工具，聊天记录一键导出（Rust） | ⭐⭐⭐⭐⭐ |
-| 💬 [**FlyAI**](https://github.com/loks666/FlyAI)                         | 微信群聊统计助手，AI 统计群聊数据并推送（Go） | ⭐⭐⭐⭐⭐ |
-| 📥 [**idm_crack**](https://github.com/loks666/idm_crack)                 | IDM 破解文件备份仓库                          | ⭐⭐⭐⭐⭐ |
-| 👤 [**loks666**](https://github.com/loks666/loks666)                     | GitHub 个人主页，自动统计数据并更新描述文件   | ⭐⭐⭐⭐⭐ |
-| 🤖 [**anyrouter-autolog**](https://github.com/loks666/anyrouter-autolog) | AnyRouter 多账号自动签到（Fork）              |  ⭐⭐⭐⭐  |
+- [工作台详细使用指南（doc/workspace.md）](doc/workspace.md)
+- [版本更新日志（doc/更新日志.md）](doc/更新日志.md)
+- [问题反馈与建议（GitHub Issues）](https://github.com/Doctoryian/get_jobs/issues)
+- [Windows 桌面预发行下载（GitHub Releases）](https://github.com/Doctoryian/get_jobs/releases)
 
 ---
 
-### ☕️ Github Star历史
+## 📄 开源协议与致谢
 
-<a href="https://star-history.com/#loks666/get_jobs&Date">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=loks666/get_jobs&type=Date&theme=dark" />
-    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=loks666/get_jobs&type=Date" />
-    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=loks666/get_jobs&type=Date" />
-  </picture>
-</a>
-
-<!-- LINK GROUP -->
-
-<!-- [![][fossa-license-shield]][fossa-license-link] -->
-
-[qq-link]: https://qm.qq.com/q/qJwmIrqPU
-
-[qq-link-2]: https://qun.qq.com/universal-share/share?ac=1&authKey=qo6bGkogtLrVusb7GI%2Bv08KaTWEofET0bo%2Bdk5hqEk1JEY0II3Lu%2FGXPCoROWZUe&busi_data=eyJncm91cENvZGUiOiI1Nzg3ODU1MDUiLCJ0b2tlbiI6IjRXQklndWdFRkloTlpRUE82UXpUREVSa0FDN3Y2UDI1UE42VHBiV3NmYjNLYkdGczRMKzdId0NHeGdQVXMrRjEiLCJ1aW4iOiIyODQxOTAwNTYifQ%3D%3D&data=DR0uxpwdTVM1YFw3evPIbj_L-79Bp1AU91gfeieGqh8D4uEXGuxAl-lmZ2SEW6UNUuKNBtKzGflIYe6vPa9SqA&svctype=4&tempid=h5_group_info
-
-[qq-shield-badge]: https://img.shields.io/badge/QQ交流群-get_jobs-0FB5EB?labelColor=235389&logo=tencent-qq&logoColor=white&style=flat
-
-[pr-welcome-link]: https://github.com/loks666/get_jobs/pulls
-
-[pr-welcome-shield]: https://img.shields.io/badge/🤯_pr_welcome-%E2%86%92-ffcb47?labelColor=black&style=for-the-badge
-
-[fossa-license-shield]: https://app.fossa.com/api/projects/git/Bgithub.com/Floks666/Fget_jobs.svg?type=shield
-
-[fossa-license-link]: https://app.fossa.com/projects/git/Bgithub.com/Floks666/Fget_jobs?ref=badge_shield
+- **开源协议**：本项目沿用 [PolyForm Noncommercial 1.0.0](LICENSE) 协议，允许个人免费非商业使用、学习与修改，禁止用于任何商业产品或收费服务。
+- **上游致谢**：感谢原作者及上游项目 [loks666/get_jobs](https://github.com/loks666/get_jobs) 与所有开源贡献者的前期工作。
+- **使用声明**：请遵守各招聘平台的用户协议与法律法规，妥善保管本地数据库、访问码与个人简历备份，切勿将任何个人隐私文件或 API 密钥提交至公开仓库。
