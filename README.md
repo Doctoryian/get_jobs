@@ -52,11 +52,12 @@
 
 ## 🌟 特色功能
 
+- **个人求职工作台**：首页可试用虚构示例，也可收录、筛选和对比岗位，准备简历、跟进投递。整理资料无需登录招聘平台，工作台不会自动投递。见[工作台使用指南](doc/workspace.md)。
 - **🖥️ 图形化界面**：直观的网页管理界面，方便配置与运行，降低上手成本。
 - **💥 AI 智能匹配**：AI检测岗位匹配度，并根据JD自动撰写个性化的打招呼语（仅限 Boss 直聘）。
-- **📷️ 图片简历**：Boos直聘可在发送打招呼语后自动发送图片简历，无须等待HR索要简历，有效提高回复率。
+- **📷️ 图片简历**：BOSS 直聘可在发送打招呼语后自动发送图片简历，无须等待HR索要简历，有效提高回复率。
 - **🔎 智能过滤**：自动过滤 **不活跃 HR**、 **猎头岗位**、 **目标薪资**，让你的简历投递更精准。
-- **📢 实时通知**：通过企业微信消息推送，实时掌握简历投递情况，不错过任何机会。
+- **📢 实时通知**：支持飞书群机器人、飞书应用机器人、企业微信群机器人与微信 ClawBot 推送，实时掌握简历投递情况，不错过任何机会。
 - **🚫 黑名单功能**：自动更新黑名单企业，避免重复投递不合适的公司，提高投递效率。
 - **💬 可选重复沟通**：通过管理页拨片控制是否向已沟通 Boss 再次发送消息，默认关闭，按需开启。
 - **🛠️ 易于配置**：集中化配置，只需修改配置文件即可自定义筛选条件，轻松上手。
@@ -85,14 +86,13 @@ cd get_jobs
 
 ### 2️⃣ 环境配置:Gradle、JDK21
 
-- 目前程序自动判断系统环境，自动下载对应的chromedriver，并进行浏览器操作，需解决网络问题。
+- 运行平台自动化时，构建任务会自动准备 Patchright / Playwright 驱动并调用本机浏览器（使用个人求职工作台无需启动浏览器驱动）。
 
 更多环境配置详情请点击：📚 [环境配置](https://github.com/loks666/get_jobs/wiki/环境配置)
 
 ### 3️⃣ 下载数据库文件（新用户必做）
 
-本项目不会自动建表， **没有数据库文件无法启动**。为避免把开发者本机的配置和登录态一起发布，仓库中不包含数据库文件，请从
-release 页面下载空数据库：
+首次启动需要带平台基础表和字典的 `db/getjobs.db`。仓库不包含数据库文件，请从 release 页面下载空库模板：
 
 1. 到 [最新 release](https://github.com/loks666/get_jobs/releases/latest) 下载 `getjobs.db.template`
 2. **把它重命名为 `getjobs.db`**
@@ -106,29 +106,36 @@ release 页面下载空数据库：
 
 > ⚠️ 老用户升级时不要覆盖自己已有的 `db/getjobs.db`，否则配置和登录态会全部丢失。
 
-### 4️⃣ 网页端修改配置，并保存 (一般默认即可,需要修改自己的地区和岗位)
+### 4️⃣ 启动本机工作台
 
-- 🤖 AI配置
+Windows 下先准备 JDK 21 和数据库。在启动程序的环境中设置 `GETJOBS_LOCAL_ACCESS_CODE`：使用自己生成的 32–128 位可见 ASCII 字符（不含空格），不要提交到仓库或分享给别人。不设置时，受保护的本机接口（包括简历导入）不会开放。
 
-    - `.env`配制如下：
-      ```
-      HOOK_URL=https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=your_key_here
-      BASE_URL=https://api.openai.com
-      API_KEY=sk-xxx
-      MODEL=gpt-5-nano
-      ```
-    - `HOOK_URL`：企业微信机器人推送的链接
-    - `BASE_URL`：直连或中转链接地址
-    - `API_KEY`：调用的API KEY
-    - `MODEL`：需要使用的模型名称
+需要导入 PDF 时，优先用已准备好 `pypdfium2` 和 `Pillow` 的独立 Python 环境，
+不必修改系统 `PATH`。在同一个 PowerShell 窗口先检查，再启动：
 
-  > 根据测试，boss直聘在每天所有的岗位投递结束后消耗的额度 (gpt-5-nano)大约在0.06美元 (6美分)左右，日常使用成本很低  
-  > 💥`BASE_URL` 填任意兼容 OpenAI 接口格式的地址即可（官方接口或你自己的中转服务都可以），本项目不绑定、不推荐任何第三方代理商
+```powershell
+$pdfPython = 'C:\你的虚拟环境\Scripts\python.exe'
+& $pdfPython -I -B -X utf8 -c @'
+from pypdfium2 import PdfDocument, raw
+from PIL import Image
+print('PDF_READY')
+'@
+if ($LASTEXITCODE -eq 0) { $env:GETJOBS_RESUME_PYTHON = $pdfPython }
+```
 
-    - AI生成的打招呼语示例  
-      <img src="src/main/resources/images/AiSayHi.png" alt="AI生成的打招呼语示例">
+未配置时使用 `PATH` 中的 `python`。如果没有可用解析器，导入页可改选 PNG/JPG
+或前往简历材料手工新建版本。图片和扫描页的自动识别依赖 Windows OCR
+（默认 `zh-Hans`），识别不到的字段可以手填。
 
-- boss直聘 ([Boss.java](src/main/java/boss/Boss.java))【喜大普奔，目前Boss打招呼上限已修改为每日150次】
+在项目根目录运行 `.\start-local.ps1`，打开 [本机工作台](http://127.0.0.1:9527)。如果升级后仍看到旧页面，先退出旧实例，再在已准备好前端依赖的终端运行 `.\start-local.ps1 -PrebuildFrontend`。
+
+打开「简历材料 → 导入 PDF／图片简历」，在本机页面输入访问码后上传、核对识别结果并确认。这个入口不会投递简历。正常启动可能初始化原招聘平台工具；只想离线了解求职流程时，按[工作台指南](doc/workspace.md)使用静态前端的「体验示例」。
+
+### 5️⃣ 网页端配置求职渠道
+
+- 在「渠道与通知 → AI 与通知」中配置 AI 服务和通知渠道，按需启用；以自己的真实经历修改目标地区、岗位和打招呼内容。
+
+- boss直聘 ([Boss.java](src/main/java/com/getjobs/worker/boss/Boss.java))【喜大普奔，目前Boss打招呼上限已修改为每日150次】
 
   > 管理页「Boss直聘 → 投递行为」提供「向已沟通 Boss 再次发送消息」开关，默认关闭。
   > 关闭时跳过按钮为「继续沟通」的岗位；开启时进入聊天，从用户编辑的消息列表中随机选一条发送。每行一条，可在页面自由编辑；空行会忽略，全部清空时跳过。
@@ -138,33 +145,29 @@ release 页面下载空数据库：
   > 投递结束后会自动更新黑名单企业，发送过不合适等消息的HR的公司会加入黑名单，不会在投递该公司
   > 现在找工作是很难，但也别做舔狗，打工人不是牛马！
 
-- 发送图片简历
+- BOSS 图片附件
 
-  > 在resources文件夹下，将自己的pdf简历转换为resume.jpg，同时配置项sendImgResume为ture，即可自动发送图片简历
-  > pdf转图片需要wps会员，如果找不到相关工具，可联系群主帮忙转换，5r/次
+  > 如需给原 BOSS 工具配置附件，在「BOSS 直聘 → 投递行为 → 图片简历」上传 PNG、JPG、JPEG 或 GIF（不超过 10 MB），再按需开启「自动发送图片简历」。
+  > 这是独立的渠道设置，不与工作台导入的版本自动同步。不要把个人简历放入源码资源目录。
 
-- 猎聘 ([Liepin.java](src/main/java/liepin/Liepin.java))【默认打招呼无上限，主动发消息有上限，成功率不高，好在量大，较为推荐】
+- 猎聘 ([Liepin.java](src/main/java/com/getjobs/worker/liepin/Liepin.java))【默认打招呼无上限，主动发消息有上限，成功率不高，好在量大，较为推荐】
 
   > 注意：需要在猎聘App最新版设置打招呼语 (默或者自定义皆可)，即可自动发送消息，不会被限制
   > 只可微信扫码，请绑定微信账号
   > 需要使用最新版猎聘手机app设置打招呼文本，只要不主动发消息，可以无限制对猎头打招呼，程序默认为该配置。
 
-- 51job ([Job.java](src/main/java/job51/Job51.java))【投递有上限，且限制搜索到的岗位数量，没什么活人】
+- 51job ([Job51.java](src/main/java/com/getjobs/worker/job51/Job51.java))【投递有上限，且限制搜索到的岗位数量，没什么活人】
 
   > 51job现在已经烂掉了，不建议使用
   > 现在投递一段时间后会出现投递上限
   > 目前的解决方式是投一页暂停10秒，先这么着吧
 
-- 智联招聘 ([ZhiLian.java](src/main/java/zhilian/ZhiLian.java))【投递上限100左右，烂掉了，不要用】
+- 智联招聘 ([ZhiLian.java](src/main/java/com/getjobs/worker/zhilian/ZhiLian.java))【投递上限100左右，烂掉了，不要用】
 
   > 智联招聘需要指定默认投递简历 (在线简历 or 附件简历)，否则会投递失败
   > 只可微信扫码，请绑定微信账号
 
 - 本项目目前维护的平台为boss，猎聘，由于51、智联、拉钩使用人太少，已停止维护，如有人修复了这三项平台问题，可经沟通后提交pr.
-
-### 5️⃣ 运行代码
-
-- 🏃🏻‍♂️‍➡️ 运行启动类即可[GetJobsApplication.java](src/main/java/com/getjobs/GetJobsApplication.java)
 
 ---
 

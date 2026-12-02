@@ -15,7 +15,6 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.web.multipart.MaxUploadSizeExceededException;
 import org.springframework.web.multipart.MultipartFile;
 import org.springframework.web.bind.annotation.*;
-import org.springframework.web.bind.annotation.CrossOrigin;
 
 import java.util.HashMap;
 import java.util.List;
@@ -28,7 +27,6 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 @RestController
-@CrossOrigin(origins = "*")
 @RequestMapping("/api/boss/config")
 public class BossConfigController {
 
@@ -181,12 +179,22 @@ public class BossConfigController {
         }
     }
 
+    private static final java.util.Set<String> ALLOWED_OPTION_TYPES = java.util.Set.of(
+            "city", "degree", "experience", "industry", "jobType", "salary", "scale", "stage"
+    );
+    private static final java.util.Set<String> ALLOWED_BLACKLIST_TYPES = java.util.Set.of(
+            "company", "recruiter", "job", "company_role"
+    );
+
     /**
      * 获取指定类型的选项列表
      */
     @GetMapping("/options/{type}")
-    public List<BossOptionEntity> getOptionsByType(@PathVariable String type) {
-        return bossService.getOptionsByType(type);
+    public ResponseEntity<List<BossOptionEntity>> getOptionsByType(@PathVariable String type) {
+        if (type == null || !ALLOWED_OPTION_TYPES.contains(type)) {
+            return ResponseEntity.badRequest().build();
+        }
+        return ResponseEntity.ok(bossService.getOptionsByType(type));
     }
 
     /**
@@ -201,20 +209,49 @@ public class BossConfigController {
      * 添加黑名单
      */
     @PostMapping("/blacklist")
-    public BlacklistEntity addBlacklist(@RequestBody BlacklistEntity blacklist) {
-        // 添加黑名单，将keyword映射到value
-        String value = blacklist.getValue() != null ? blacklist.getValue() : "";
-        String type = blacklist.getType() != null ? blacklist.getType() : "boss";
-
-        boolean success = bossService.addBlacklist(type, value);
-        if (success) {
-            // 添加成功，返回新创建的实体
-            blacklist.setId(null); // 重新从数据库获取
-            return blacklist;
-        } else {
-            // 已存在或添加失败
-            return blacklist;
+    public ResponseEntity<?> addBlacklist(@RequestBody BlacklistEntity blacklist) {
+        String value = blacklist == null || blacklist.getValue() == null ? "" : blacklist.getValue().trim();
+        String type = blacklist == null || blacklist.getType() == null ? "" : blacklist.getType().trim();
+        if (value.isEmpty() || !ALLOWED_BLACKLIST_TYPES.contains(type)) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "success", false,
+                    "message", "黑名单类型仅支持 company / recruiter / job / company_role，且关键词不能为空"
+            ));
         }
+
+        if ("company_role".equals(type)) {
+            int sep = value.indexOf(com.getjobs.application.service.RoleFamilyNormalizer.SEPARATOR);
+            if (sep <= 0 || sep + 2 >= value.length()) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "success", false,
+                        "message", "同司同类拒投规则格式应为「公司名::岗位名称」"
+                ));
+            }
+            String normalized = com.getjobs.application.service.RoleFamilyNormalizer.buildCompanyRoleKey(
+                    value.substring(0, sep),
+                    value.substring(sep + 2)
+            );
+            if (normalized.isEmpty()) {
+                return ResponseEntity.badRequest().body(Map.of(
+                        "success", false,
+                        "message", "公司名或岗位名称无效，请填写具体公司和岗位"
+                ));
+            }
+            value = normalized;
+        }
+
+        final String finalValue = value;
+        bossService.addBlacklist(type, finalValue);
+        BlacklistEntity persisted = bossService.getAllBlacklist().stream()
+                .filter(item -> type.equals(item.getType()) && finalValue.equals(item.getValue()))
+                .findFirst()
+                .orElseGet(() -> {
+                    BlacklistEntity fallback = new BlacklistEntity();
+                    fallback.setType(type);
+                    fallback.setValue(finalValue);
+                    return fallback;
+                });
+        return ResponseEntity.ok(persisted);
     }
 
     /**
@@ -252,7 +289,7 @@ public class BossConfigController {
         } catch (Exception e) {
             return ResponseEntity.internalServerError().body(Map.of(
                     "success", false,
-                    "message", "图片简历保存失败：" + e.getMessage()
+                    "message", "图片简历保存失败，请检查文件后重试"
             ));
         }
     }

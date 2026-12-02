@@ -4,11 +4,11 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
-import { Select } from "@/components/ui/select"
 import { Label } from "@/components/ui/label"
 import PageHeader from "@/app/components/PageHeader"
-import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiPieChart, BiBriefcase } from "react-icons/bi"
+import { BiRefresh, BiDownload, BiBarChart, BiLineChart, BiBriefcase } from "react-icons/bi"
 import { parseSalary } from "@/lib/salary"
+import { exportCsvFile, safeHttpUrl } from "@/lib/utils"
 
 type NameValue = { name: string; value: number }
 type BucketValue = { bucket: string; value: number }
@@ -54,6 +54,7 @@ type PagedResult = {
 }
 
 import { API_BASE } from "@/lib/api"
+import type { Chart as ChartInstance } from "chart.js"
 
 const CATEGORY_COLORS = [
   "#3b82f6",
@@ -88,27 +89,8 @@ function ChartCanvas({
   colors?: string[]
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const chartRef = useRef<any | null>(null)
-  const toSolid = (hex: string) => hex
+  const chartRef = useRef<ChartInstance<"pie" | "bar" | "line"> | null>(null)
 
-  async function ensureChart(): Promise<any> {
-    if (typeof window !== "undefined" && (window as any).Chart) return (window as any).Chart
-    return new Promise((resolve, reject) => {
-      const existing = document.querySelector("script[data-chartjs-cdn='true']") as HTMLScriptElement | null
-      if (existing) {
-        existing.addEventListener("load", () => resolve((window as any).Chart))
-        existing.addEventListener("error", () => reject(new Error("Chart.js CDN load error")))
-        return
-      }
-      const script = document.createElement("script")
-      script.src = "https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"
-      script.async = true
-      script.setAttribute("data-chartjs-cdn", "true")
-      script.addEventListener("load", () => resolve((window as any).Chart))
-      script.addEventListener("error", () => reject(new Error("Chart.js CDN load error")))
-      document.head.appendChild(script)
-    })
-  }
 
   useEffect(() => {
     const ctx = canvasRef.current?.getContext("2d")
@@ -136,37 +118,36 @@ function ChartCanvas({
 
     const backgroundColor = (() => {
       if (type === "pie") {
-        const arr = (colors && colors.length ? colors : pieColorsBase).slice(0, labels.length)
+        const arr = (colors?.length ? colors : pieColorsBase).slice(0, labels.length)
         return arr
       }
-      if (type === "bar" && colors && colors.length) {
-        return colors.slice(0, data.length).map((c) => toSolid(c))
+      if (type === "bar" && colors?.length) {
+        return colors.slice(0, data.length)
       }
-      return toSolid(color ?? "#3b82f6")
+      return color ?? "#3b82f6"
     })()
 
     const borderColor = (() => {
       if (type === "pie") return undefined
-      if (type === "bar" && colors && colors.length) return colors.slice(0, data.length)
+      if (type === "bar" && colors?.length) return colors.slice(0, data.length)
       return color
     })()
 
-    const dataset: any = {
+    const dataset = {
       label: title || "",
       data,
       backgroundColor,
       borderColor,
-    }
-
-    if (type === "line") {
-      dataset.fill = false
-      dataset.pointBackgroundColor = toSolid(color)
-      dataset.pointBorderColor = toSolid(color)
+      ...(type === "line" ? {
+        fill: false,
+        pointBackgroundColor: color,
+        pointBorderColor: color,
+      } : {}),
     }
 
     ;(async () => {
       try {
-        const Chart = await ensureChart()
+        const Chart = (await import("chart.js/auto")).default
         if (cancelled) return
         chartRef.current = new Chart(ctx, {
           type,
@@ -204,7 +185,7 @@ function formatDateOnly(s?: string) {
     const d = new Date(s)
     if (isNaN(d.getTime())) return s
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
-  } catch (e) {
+  } catch {
     return s
   }
 }
@@ -241,76 +222,91 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
   const [keyword, setKeyword] = useState<string>("")
 
   const [exporting, setExporting] = useState(false)
-  const [reloading, setReloading] = useState(false)
+  const [loadingList, setLoadingList] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [computedSalaryBuckets, setComputedSalaryBuckets] = useState<BucketValue[]>([])
 
   const statusOptions = ["未投递", "已投递", "已过滤", "投递失败"]
 
+  useEffect(() => { setInputPage(page) }, [page])
+  useEffect(() => { setInputSize(size) }, [size])
+
+  const buildFilterParams = () => {
+    const params = new URLSearchParams()
+    if (statuses.length) params.set("statuses", statuses.join(","))
+    if (location) params.set("location", location)
+    if (experience) params.set("experience", experience)
+    if (degree) params.set("degree", degree)
+    const minStr = String(minK).trim()
+    const minNum = Number(minStr)
+    if (minStr !== "" && Number.isFinite(minNum)) params.set("minK", String(minNum))
+    const maxStr = String(maxK).trim()
+    const maxNum = Number(maxStr)
+    if (maxStr !== "" && Number.isFinite(maxNum)) params.set("maxK", String(maxNum))
+    if (keyword) params.set("keyword", keyword)
+    return params
+  }
+
   const loadList = async (toPage = page, toSize = size) => {
+    const safePage = Math.max(1, Math.floor(Number(toPage) || 1))
+    const safeSize = Math.max(1, Math.min(1000, Math.floor(Number(toSize) || 20)))
     try {
-      const params = new URLSearchParams()
-      if (statuses.length) params.set("statuses", statuses.join(","))
-      if (location) params.set("location", location)
-      if (experience) params.set("experience", experience)
-      if (degree) params.set("degree", degree)
-      if (minK) params.set("minK", String(Number(minK)))
-      if (maxK) params.set("maxK", String(Number(maxK)))
-      if (keyword) params.set("keyword", keyword)
-      params.set("page", String(toPage))
-      params.set("size", String(toSize))
+      setLoadingList(true)
+      setErrorMsg(null)
+      const params = buildFilterParams()
+      params.set("page", String(safePage))
+      params.set("size", String(safeSize))
       const res = await fetch(`${API_BASE}/api/zhilian/list?${params.toString()}`)
+      if (!res.ok) throw new Error(`列表加载失败（HTTP ${res.status}）`)
       const data: PagedResult = await res.json()
-      setItems(data.items || [])
-      setTotal(data.total || 0)
-      setPage(data.page || toPage)
-      setSize(data.size || toSize)
+      setItems(Array.isArray(data?.items) ? data.items : [])
+      setTotal(typeof data?.total === "number" ? data.total : 0)
+      setPage(data?.page || safePage)
+      setSize(data?.size || safeSize)
     } catch (e) {
       console.error("fetch zhilian list failed", e)
+      setErrorMsg(e instanceof Error ? e.message : "加载岗位列表失败，请确认本机服务已启动")
+    } finally {
+      setLoadingList(false)
     }
   }
 
   const loadStats = async () => {
     try {
       setLoadingStats(true)
-      const params = new URLSearchParams()
-      if (statuses.length) params.set("statuses", statuses.join(","))
-      if (location) params.set("location", location)
-      if (experience) params.set("experience", experience)
-      if (degree) params.set("degree", degree)
-      if (minK) params.set("minK", String(Number(minK)))
-      if (maxK) params.set("maxK", String(Number(maxK)))
-      if (keyword) params.set("keyword", keyword)
+      setErrorMsg(null)
+      const params = buildFilterParams()
       const res = await fetch(`${API_BASE}/api/zhilian/stats?${params.toString()}`)
+      if (!res.ok) throw new Error(`统计加载失败（HTTP ${res.status}）`)
       const data: StatsResponse = await res.json()
+      if (!data?.charts || !data?.kpi) throw new Error("统计接口返回数据格式异常")
       setStats(data)
+      const apiBuckets = data.charts.salaryBuckets || []
+      const sum = apiBuckets.reduce((a, b) => a + (b?.value || 0), 0)
+      if (apiBuckets.length === 0 || sum === 0) {
+        void refreshComputedSalaryBuckets(params)
+      } else {
+        setComputedSalaryBuckets([])
+      }
     } catch (e) {
       console.error("fetch zhilian stats failed", e)
+      setErrorMsg(e instanceof Error ? e.message : "加载统计数据失败，请确认本机服务已启动")
     } finally {
       setLoadingStats(false)
     }
   }
 
   useEffect(() => {
-    loadList(1, size)
+    void loadList(1, size)
+    void loadStats()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-
-  useEffect(() => {
-    loadStats()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [statuses.join(","), location, experience, degree, minK, maxK, keyword])
 
   const exportCSV = async () => {
     try {
       setExporting(true)
-      const baseParams = new URLSearchParams()
-      if (statuses.length) baseParams.set("statuses", statuses.join(","))
-      if (location) baseParams.set("location", location)
-      if (experience) baseParams.set("experience", experience)
-      if (degree) baseParams.set("degree", degree)
-      if (minK) baseParams.set("minK", String(Number(minK)))
-      if (maxK) baseParams.set("maxK", String(Number(maxK)))
-      if (keyword) baseParams.set("keyword", keyword)
+      setErrorMsg(null)
+      const baseParams = buildFilterParams()
 
       const pageSize = 1000
       let currentPage = 1
@@ -322,6 +318,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
         params.set("page", String(currentPage))
         params.set("size", String(pageSize))
         const res = await fetch(`${API_BASE}/api/zhilian/list?${params.toString()}`)
+        if (!res.ok) throw new Error(`导出失败（HTTP ${res.status}）`)
         const data: PagedResult = await res.json()
         const chunk = data.items || []
         if (currentPage === 1) totalCount = data.total || chunk.length
@@ -353,34 +350,17 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
         formatDateOnly(it.createTime),
       ])
 
-      const csv = [header.join(","), ...rows.map((r) => r.map((v) => String(v).replace(/"/g, '""')).join(","))].join("\n")
-      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `zhilian_jobs_${Date.now()}.csv`
-      document.body.appendChild(a)
-      a.click()
-      document.body.removeChild(a)
-      URL.revokeObjectURL(url)
+      exportCsvFile(`zhilian_jobs_${new Date().toISOString().slice(0, 10)}.csv`, header, rows)
     } catch (e) {
       console.error("export csv failed", e)
+      setErrorMsg(e instanceof Error ? e.message : "导出失败，请稍后重试")
     } finally {
       setExporting(false)
     }
   }
 
-  const refreshComputedSalaryBuckets = async () => {
+  const refreshComputedSalaryBuckets = async (baseParams: URLSearchParams) => {
     try {
-      const baseParams = new URLSearchParams()
-      if (statuses.length) baseParams.set("statuses", statuses.join(","))
-      if (location) baseParams.set("location", location)
-      if (experience) baseParams.set("experience", experience)
-      if (degree) baseParams.set("degree", degree)
-      if (minK) baseParams.set("minK", String(Number(minK)))
-      if (maxK) baseParams.set("maxK", String(Number(maxK)))
-      if (keyword) baseParams.set("keyword", keyword)
-
       const pageSize = 1000
       let currentPage = 1
       let totalCount = 0
@@ -391,6 +371,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
         params.set("page", String(currentPage))
         params.set("size", String(pageSize))
         const res = await fetch(`${API_BASE}/api/zhilian/list?${params.toString()}`)
+        if (!res.ok) break
         const data: PagedResult = await res.json()
         const chunk = data.items || []
         if (currentPage === 1) totalCount = data.total || chunk.length
@@ -419,17 +400,6 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
     }
   }
 
-  useEffect(() => {
-    const apiBuckets = stats?.charts?.salaryBuckets || []
-    const sum = apiBuckets.reduce((a, b) => a + (b?.value || 0), 0)
-    if (apiBuckets.length === 0 || sum === 0) {
-      refreshComputedSalaryBuckets()
-    } else {
-      setComputedSalaryBuckets([])
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [stats, statuses.join(","), location, experience, degree, minK, maxK, keyword])
-
   const kpiCards = useMemo(() => {
     const k = stats?.kpi
     const avgMonthlyKFromItems = (() => {
@@ -451,28 +421,18 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
     ]
   }, [stats, items])
 
-  const fallbackSalaryBuckets = useMemo(() => {
-    const ks: number[] = []
-    for (const it of items) {
-      const info = parseSalary(it.salary)
-      if (info && !isNaN(info.medianK)) ks.push(info.medianK)
-    }
-    if (!ks.length) return [] as BucketValue[]
-    const buckets: { key: string; min: number; max: number | null }[] = [
-      { key: "0-10K", min: 0, max: 10 },
-      { key: "10-15K", min: 10, max: 15 },
-      { key: "15-20K", min: 15, max: 20 },
-      { key: "20-25K", min: 20, max: 25 },
-      { key: ">=25K", min: 25, max: null },
-    ]
-    const counts = buckets.map((b) => ks.filter((k) => (b.max == null ? k >= b.min : k >= b.min && k < b.max)).length)
-    return buckets.map((b, i) => ({ bucket: b.key, value: counts[i] }))
-  }, [items])
+  const totalPages = Math.max(1, Math.ceil(total / Math.max(1, size)))
 
   return (
     <div className="space-y-8">
       {showHeader && (
         <PageHeader title="智联 投递分析" subtitle="基于 zhilian_data 表的统计图与列表分析" icon={<BiBarChart size={28} />} />
+      )}
+
+      {errorMsg && (
+        <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+          {errorMsg}
+        </div>
       )}
 
       {/* KPI 卡片 */}
@@ -495,17 +455,18 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
               <CardTitle className="text-base">筛选与操作</CardTitle>
               <CardDescription>按状态、地区、经验、学历与薪资区间过滤列表</CardDescription>
             </div>
-            <div className="flex flex-wrap gap-3 rounded-full px-3 py-2 border border-white/20 bg-white/5 backdrop-blur-md shadow-sm">
+            <div className="flex flex-wrap gap-2 rounded-lg border border-border bg-muted/50 p-1.5">
               {statusOptions.map((s) => (
                 <button
                   key={s}
+                  type="button"
                   onClick={() => setStatuses((prev) => (prev.includes(s) ? prev.filter((x) => x !== s) : [...prev, s]))}
-                  className={`px-3 py-1.5 rounded-full text-xs border ${statuses.includes(s) ? "bg-primary text-white border-primary" : "bg-transparent text-primary border-primary"}`}
+                  className={`cursor-pointer rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${statuses.includes(s) ? "border-primary bg-primary text-primary-foreground" : "border-transparent bg-card text-muted-foreground hover:border-border hover:text-foreground"}`}
                 >
                   {s}
                 </button>
               ))}
-              <button className="px-3 py-1.5 rounded-full text-xs border" onClick={() => setStatuses([])}>重置</button>
+              <button type="button" className="cursor-pointer rounded-md border border-border bg-card px-2.5 py-1 text-xs font-medium text-muted-foreground hover:text-foreground" onClick={() => setStatuses([])}>重置</button>
             </div>
           </div>
         </CardHeader>
@@ -525,11 +486,11 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             </div>
             <div className="space-y-2">
               <Label>最低K</Label>
-              <Input placeholder="如：10" value={minK} onChange={(e) => setMinK(e.target.value)} />
+              <Input type="number" placeholder="如：10" value={minK} onChange={(e) => setMinK(e.target.value)} />
             </div>
             <div className="space-y-2">
               <Label>最高K</Label>
-              <Input placeholder="如：30" value={maxK} onChange={(e) => setMaxK(e.target.value)} />
+              <Input type="number" placeholder="如：30" value={maxK} onChange={(e) => setMaxK(e.target.value)} />
             </div>
             <div className="space-y-2">
               <Label>关键词</Label>
@@ -538,14 +499,14 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
           </div>
 
           <div className="mt-4 flex items-center gap-3">
-            <Button variant="default" onClick={() => loadStats()} disabled={loadingStats}>
-              <BiRefresh className="mr-1" /> 刷新统计
+            <Button variant="default" onClick={() => { void loadList(1, size); void loadStats() }} disabled={loadingStats || loadingList}>
+              <BiRefresh className="mr-1" /> {loadingStats || loadingList ? "加载中..." : "应用筛选"}
             </Button>
-            <Button variant="outline" onClick={() => loadList(1, size)}>
+            <Button variant="outline" onClick={() => void loadList(1, size)} disabled={loadingList}>
               <BiBriefcase className="mr-1" /> 刷新列表
             </Button>
             <Button variant="outline" onClick={exportCSV} disabled={exporting}>
-              <BiDownload className="mr-1" /> 导出CSV
+              <BiDownload className="mr-1" /> {exporting ? "导出中..." : "导出CSV"}
             </Button>
           </div>
         </CardContent>
@@ -562,7 +523,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             {stats ? (
               <ChartCanvas type="pie" labels={stats.charts.byStatus.map((x) => x.name)} data={stats.charts.byStatus.map((x) => x.value)} colors={CATEGORY_COLORS} />
             ) : (
-              <div className="text-muted-foreground">加载中...</div>
+              <div className="text-muted-foreground">{loadingStats ? "加载中..." : "暂无统计数据"}</div>
             )}
           </CardContent>
         </Card>
@@ -576,7 +537,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             {stats ? (
               <ChartCanvas type="bar" labels={stats.charts.byCity.map((x) => x.name)} data={stats.charts.byCity.map((x) => x.value)} color="#3b82f6" />
             ) : (
-              <div className="text-muted-foreground">加载中...</div>
+              <div className="text-muted-foreground">{loadingStats ? "加载中..." : "暂无统计数据"}</div>
             )}
           </CardContent>
         </Card>
@@ -590,7 +551,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             {stats ? (
               <ChartCanvas type="bar" labels={stats.charts.byCompany.map((x) => x.name)} data={stats.charts.byCompany.map((x) => x.value)} color="#10b981" />
             ) : (
-              <div className="text-muted-foreground">加载中...</div>
+              <div className="text-muted-foreground">{loadingStats ? "加载中..." : "暂无统计数据"}</div>
             )}
           </CardContent>
         </Card>
@@ -604,7 +565,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             {stats ? (
               <ChartCanvas type="bar" labels={stats.charts.byExperience.map((x) => x.name)} data={stats.charts.byExperience.map((x) => x.value)} color="#f59e0b" />
             ) : (
-              <div className="text-muted-foreground">加载中...</div>
+              <div className="text-muted-foreground">{loadingStats ? "加载中..." : "暂无统计数据"}</div>
             )}
           </CardContent>
         </Card>
@@ -618,7 +579,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
             {stats ? (
               <ChartCanvas type="bar" labels={stats.charts.byDegree.map((x) => x.name)} data={stats.charts.byDegree.map((x) => x.value)} color="#6366f1" />
             ) : (
-              <div className="text-muted-foreground">加载中...</div>
+              <div className="text-muted-foreground">{loadingStats ? "加载中..." : "暂无统计数据"}</div>
             )}
           </CardContent>
         </Card>
@@ -630,9 +591,9 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
           </CardHeader>
           <CardContent>
             {stats ? (
-              <ChartCanvas type="line" labels={(computedSalaryBuckets.length ? computedSalaryBuckets : stats.charts.salaryBuckets).map((x) => (x as any).bucket)} data={(computedSalaryBuckets.length ? computedSalaryBuckets : stats.charts.salaryBuckets).map((x) => x.value)} color="#ef4444" />
+              <ChartCanvas type="line" labels={(computedSalaryBuckets.length ? computedSalaryBuckets : stats.charts.salaryBuckets).map((x) => x.bucket)} data={(computedSalaryBuckets.length ? computedSalaryBuckets : stats.charts.salaryBuckets).map((x) => x.value)} color="#ef4444" />
             ) : (
-              <div className="text-muted-foreground">加载中...</div>
+              <div className="text-muted-foreground">{loadingStats ? "加载中..." : "暂无统计数据"}</div>
             )}
           </CardContent>
         </Card>
@@ -661,7 +622,9 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                 </tr>
               </thead>
               <tbody>
-                {items.map((it, idx) => (
+                {items.map((it, idx) => {
+                  const safeHref = safeHttpUrl(it.jobLink)
+                  return (
                   <tr key={`${it.jobId}-${idx}`} className="border-t">
                     <td className="py-2 px-3 whitespace-nowrap">{it.companyName || ""}</td>
                     <td className="py-2 px-3 whitespace-nowrap">{it.jobTitle || ""}</td>
@@ -673,47 +636,55 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                       <span className={badgeClass("delivery", it.deliveryStatus)}>{it.deliveryStatus || ""}</span>
                     </td>
                     <td className="py-2 px-3 whitespace-nowrap">
-                      {it.jobLink ? (
-                        <a href={it.jobLink} target="_blank" rel="noreferrer" className="text-primary hover:underline">打开</a>
+                      {safeHref ? (
+                        <a href={safeHref} target="_blank" rel="noopener noreferrer" className="text-primary hover:underline">打开</a>
                       ) : (
                         <span className="text-muted-foreground">-</span>
                       )}
                     </td>
                     <td className="py-2 px-3 whitespace-nowrap">{formatDateOnly(it.createTime)}</td>
                   </tr>
-                ))}
+                  )
+                })}
               </tbody>
             </table>
           </div>
 
           {/* 分页 */}
-          <div className="mt-4 flex items-center gap-2">
-            <Label className="text-sm">页码</Label>
+          <div className="mt-4 flex flex-wrap items-center gap-2">
+            <Button variant="outline" onClick={() => void loadList(Math.max(1, page - 1), size)} disabled={loadingList || page <= 1}>
+              上一页
+            </Button>
+            <div className="text-sm">第 {page} 页 / 共 {totalPages} 页</div>
+            <Button variant="outline" onClick={() => void loadList(page + 1, size)} disabled={loadingList || page >= totalPages}>
+              下一页
+            </Button>
+            <Label className="text-sm ml-2">页码</Label>
             <Input
+              type="number"
               className="w-20"
               value={inputPage}
               onChange={(e) => setInputPage(e.target.value)}
-              onBlur={() => {
-                const p = Number(inputPage)
-                const s = Number(size)
-                if (!isNaN(p) && p > 0) loadList(p, s)
-              }}
             />
             <Label className="text-sm">每页条数</Label>
             <Input
+              type="number"
               className="w-24"
               value={inputSize}
               onChange={(e) => setInputSize(e.target.value)}
-              onBlur={() => {
-                const p = Number(page)
-                const s = Number(inputSize)
-                if (!isNaN(s) && s > 0) loadList(p, s)
-              }}
             />
-            <Button variant="outline" onClick={() => loadList(Number(page), Number(size))}>
+            <Button
+              variant="outline"
+              onClick={() => {
+                const p = Math.max(1, Number(inputPage) || 1)
+                const s = Math.max(1, Math.min(1000, Number(inputSize) || size))
+                void loadList(p, s)
+              }}
+              disabled={loadingList}
+            >
               跳转
             </Button>
-            <div className="text-sm text-muted-foreground">共 {total} 条</div>
+            <div className="ml-auto text-sm text-muted-foreground">共 {total} 条</div>
           </div>
         </CardContent>
       </Card>

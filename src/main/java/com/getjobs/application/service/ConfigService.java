@@ -109,13 +109,45 @@ public class ConfigService {
      * @return 配置Map，包含 BASE_URL, API_KEY, MODEL 键
      */
     public Map<String, String> getAiConfigs() {
+        // 优先按「当前启用的供应商」读取 AI_{PROVIDER}_* 三个键；缺项再回落到旧的三键，
+        // 这样老库（只配了 BASE_URL/API_KEY/MODEL）不需要迁移也能继续用。
+        String provider = getActiveAiProvider();
+        if (!provider.isEmpty()) {
+            Map<String, String> scoped = readScopedAiConfig(provider);
+            if (!scoped.get("BASE_URL").isEmpty()
+                    && !scoped.get("API_KEY").isEmpty()
+                    && !scoped.get("MODEL").isEmpty()) {
+                scoped.put("PROVIDER", provider);
+                return scoped;
+            }
+            log.debug("供应商 {} 的配置不完整，回落到 BASE_URL/API_KEY/MODEL", provider);
+        }
+
         Map<String, String> result = new HashMap<>();
-        String baseUrl = requireConfigValue("BASE_URL");
-        String apiKey = requireConfigValue("API_KEY");
-        String model = requireConfigValue("MODEL");
-        result.put("BASE_URL", baseUrl);
-        result.put("API_KEY", apiKey);
-        result.put("MODEL", model);
+        result.put("BASE_URL", requireConfigValue("BASE_URL"));
+        result.put("API_KEY", requireConfigValue("API_KEY"));
+        result.put("MODEL", requireConfigValue("MODEL"));
+        result.put("PROVIDER", provider.isEmpty() ? "legacy" : provider);
+        return result;
+    }
+
+    /** 当前启用的 AI 供应商 key，未配置时返回空串（表示走旧的三键）。 */
+    public String getActiveAiProvider() {
+        String value = getConfigValue("AI_PROVIDER");
+        return value == null ? "" : value.trim().toLowerCase();
+    }
+
+    /**
+     * 读取某个供应商专属的三个键，缺项以空串返回，不做任何回落。
+     * 供 {@link #getAiConfigs()} 判定「是否配全」以及计算配置状态，不能直接作为对外响应。
+     */
+    public Map<String, String> readScopedAiConfig(String provider) {
+        Map<String, String> result = new HashMap<>();
+        String prefix = AiProviderCatalog.keyPrefix(provider);
+        for (String suffix : new String[]{"BASE_URL", "API_KEY", "MODEL"}) {
+            String value = getConfigValue(prefix + suffix);
+            result.put(suffix, value == null ? "" : value.trim());
+        }
         return result;
     }
 
@@ -206,7 +238,7 @@ public class ConfigService {
         int result = configMapper.insert(config);
 
         if (result > 0) {
-            log.info("创建配置成功: {} = {}", config.getConfigKey(), config.getConfigValue());
+            log.info("创建配置成功: {}", config.getConfigKey());
             return true;
         }
 
@@ -240,14 +272,16 @@ public class ConfigService {
         // 城市编码：允许传中文名或代码；中文名映射为代码；缺省视为不限
         String cityCode = "";
         if (entity != null && entity.getCity() != null && !entity.getCity().isEmpty()) {
-            // 先按中文名查 code；若查不到，尝试该值是否是有效 code
-            String codeByName = liepinService.getCodeByTypeAndName("city", entity.getCity());
+            String rawCity = entity.getCity().trim();
+            // 先按中文名查 code；若查不到，尝试该值是否是有效 code 或纯数字手动城市码
+            String codeByName = liepinService.getCodeByTypeAndName("city", rawCity);
             if (codeByName == null || codeByName.isEmpty()) {
-                String maybeName = liepinService.getNameByTypeAndCode("city", entity.getCity());
-                if (maybeName == null || maybeName.isEmpty() || maybeName.equals(entity.getCity())) {
-                    throw new IllegalArgumentException("未在数据库中找到城市编码: " + entity.getCity());
+                String maybeName = liepinService.getNameByTypeAndCode("city", rawCity);
+                if ((maybeName != null && !maybeName.isEmpty() && !maybeName.equals(rawCity))
+                        || rawCity.matches("^\\d{3,10}$")) {
+                    cityCode = rawCity;
                 } else {
-                    cityCode = entity.getCity();
+                    throw new IllegalArgumentException("未在数据库中找到城市编码: " + rawCity);
                 }
             } else {
                 cityCode = codeByName;

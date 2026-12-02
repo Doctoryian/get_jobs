@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
-import { BiSearch, BiSave, BiTargetLock, BiMap, BiMoney, BiTime, BiBookmark, BiBarChart, BiPlay, BiStop, BiLogOut, BiBriefcase } from 'react-icons/bi'
+import { BiSearch, BiSave, BiMoney, BiPlay, BiStop, BiLogOut, BiBriefcase } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -103,6 +103,7 @@ export default function LiepinPage() {
     return () => {
       client.close()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   // 将数据库中的 JSON 数组字符串转换为逗号分隔的可读字符串
@@ -221,18 +222,19 @@ export default function LiepinPage() {
       const response = await fetch(`${API_BASE}/api/liepin/stop`, {
         method: 'POST',
       })
+      if (!response.ok) {
+        setIsDelivering(false)
+        return
+      }
       const data = await response.json()
 
-      if (data.success) {
-        // 停止成功：不弹框
-        setIsDelivering(false)
-      } else {
-        // 停止失败：不弹框
+      if (!data.success) {
         console.warn('停止失败：', data.message)
       }
+      setIsDelivering(false)
     } catch (error) {
       console.error('Failed to stop delivery:', error)
-      // 停止失败：不弹框
+      setIsDelivering(false)
     }
   }
 

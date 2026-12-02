@@ -1,6 +1,5 @@
 package com.getjobs.application.controller;
 
-import com.getjobs.application.entity.CookieEntity;
 import com.getjobs.application.entity.LiepinConfigEntity;
 import com.getjobs.application.entity.LiepinOptionEntity;
 import com.getjobs.application.service.CookieService;
@@ -23,7 +22,6 @@ import java.util.concurrent.CompletableFuture;
  */
 @RestController
 @RequestMapping("/api/liepin")
-@CrossOrigin(origins = "*")
 public class LiepinController {
 
     private static final Logger log = LoggerFactory.getLogger(LiepinController.class);
@@ -266,28 +264,10 @@ public class LiepinController {
      */
     @GetMapping("/cookie")
     public ResponseEntity<Map<String, Object>> getLiepinCookieRecord() {
-        Map<String, Object> response = new HashMap<>();
         try {
-            CookieEntity cookie = cookieService.getCookieByPlatform("liepin");
-            Map<String, Object> data = new HashMap<>();
-            if (cookie != null) {
-                data.put("platform", cookie.getPlatform());
-                data.put("cookie_value", cookie.getCookieValue());
-                data.put("remark", cookie.getRemark());
-                data.put("created_at", cookie.getCreatedAt());
-                data.put("updated_at", cookie.getUpdatedAt());
-            } else {
-                data.put("platform", "liepin");
-                data.put("cookie_value", null);
-                data.put("message", "未找到猎聘Cookie记录");
-            }
-            response.put("success", true);
-            response.put("data", data);
-            return ResponseEntity.ok(response);
+            return ResponseEntity.ok(Map.of("success", true, "data", cookieService.status("liepin")));
         } catch (Exception e) {
-            response.put("success", false);
-            response.put("message", "读取Cookie记录失败: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "读取会话配置状态失败"));
         }
     }
 

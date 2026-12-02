@@ -1,6 +1,5 @@
 package com.getjobs.application.controller;
 
-import com.getjobs.application.entity.CookieEntity;
 import com.getjobs.application.service.CookieService;
 import com.getjobs.worker.manager.PlaywrightManager;
 import lombok.RequiredArgsConstructor;
@@ -19,7 +18,6 @@ import java.util.*;
 @Slf4j
 @RestController
 @RequestMapping("/api/cookie")
-@CrossOrigin(origins = "*")
 @RequiredArgsConstructor
 public class CookieController {
 
@@ -30,36 +28,14 @@ public class CookieController {
 
     @GetMapping
     public ResponseEntity<Map<String, Object>> getCookie(@RequestParam("platform") String platform) {
-        Map<String, Object> response = new HashMap<>();
         try {
             if (!ALLOWED_PLATFORMS.contains(platform)) {
-                response.put("success", false);
-                response.put("message", "不支持的平台: " + platform);
-                return ResponseEntity.badRequest().body(response);
+                return ResponseEntity.badRequest().body(Map.of("success", false, "message", "不支持的平台"));
             }
-
-            CookieEntity cookie = cookieService.getCookieByPlatform(platform);
-            Map<String, Object> data = new HashMap<>();
-            if (cookie != null) {
-                data.put("id", cookie.getId());
-                data.put("platform", cookie.getPlatform());
-                data.put("cookie_value", cookie.getCookieValue());
-                data.put("remark", cookie.getRemark());
-                data.put("created_at", cookie.getCreatedAt());
-                data.put("updated_at", cookie.getUpdatedAt());
-            } else {
-                data.put("platform", platform);
-                data.put("cookie_value", null);
-                data.put("message", "未找到Cookie记录");
-            }
-            response.put("success", true);
-            response.put("data", data);
-            return ResponseEntity.ok(response);
+            return ResponseEntity.ok(Map.of("success", true, "data", cookieService.status(platform)));
         } catch (Exception e) {
-            log.error("读取Cookie记录失败", e);
-            response.put("success", false);
-            response.put("message", "读取Cookie记录失败: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+            log.warn("读取会话配置状态失败 ({})", e.getClass().getSimpleName());
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "读取会话配置状态失败"));
         }
     }
 
@@ -85,9 +61,9 @@ public class CookieController {
             response.put("message", e.getMessage());
             return ResponseEntity.badRequest().body(response);
         } catch (Exception e) {
-            log.error("保存Cookie失败", e);
+            log.error("保存Cookie失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "保存Cookie失败: " + e.getMessage());
+            response.put("message", "保存Cookie失败，请稍后重试");
             return ResponseEntity.internalServerError().body(response);
         }
     }

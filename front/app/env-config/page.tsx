@@ -1,33 +1,45 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useCallback, useState, useEffect } from 'react'
 import { BiSave, BiKey, BiLinkExternal, BiCodeAlt, BiInfoCircle } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import PageHeader from '@/app/components/PageHeader'
+import { Checkbox } from '@/app/workspace/ui'
 import { API_BASE } from '@/lib/api'
+import { cn } from '@/lib/utils'
+
+const EMPTY_DRAFT = { hookUrl: '', baseUrl: '', apiKey: '', model: '' }
+const EMPTY_STATUS = {
+  hookUrlConfigured: false, baseUrlConfigured: false, apiKeyConfigured: false, modelConfigured: false, botEnabled: false,
+}
+const FIELDS = {
+  hookUrl: 'HOOK_URL', baseUrl: 'BASE_URL', apiKey: 'API_KEY', model: 'MODEL',
+} as const
+type Field = keyof typeof FIELDS
+
+function savedPlaceholder(configured: boolean, example: string) {
+  return configured ? '已配置，留空保留原值' : example
+}
 
 export default function EnvConfig() {
-  const [envConfig, setEnvConfig] = useState({
-    hookUrl: '',
-    baseUrl: '',
-    apiKey: '',
-    model: '',
-    botIsSend: 0,
-  })
-
+  const [draft, setDraft] = useState(EMPTY_DRAFT)
+  const [status, setStatus] = useState(EMPTY_STATUS)
+  const [clear, setClear] = useState<Partial<Record<Field, boolean>>>({})
   const [showApiKey, setShowApiKey] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [loadFailed, setLoadFailed] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   const [saveResult, setSaveResult] = useState<{ success: boolean; message: string } | null>(null)
 
-  // 从数据库加载配置
-  const fetchConfig = async () => {
+  // 旧值从不进入表单。开关可以读回，其他字段只接收“是否配置”。
+  const fetchConfig = useCallback(async () => {
     try {
       setLoading(true)
+      setLoadFailed(false)
       const response = await fetch(`${API_BASE}/api/config`, {
         method: 'GET',
         headers: {
@@ -41,41 +53,32 @@ export default function EnvConfig() {
 
       const result = await response.json()
 
-      if (result.success && result.data) {
-        setEnvConfig({
-          hookUrl: result.data.HOOK_URL || '',
-          baseUrl: result.data.BASE_URL || '',
-          apiKey: result.data.API_KEY || '',
-          model: result.data.MODEL || '',
-          botIsSend: (() => {
-            const raw = result.data.BOT_IS_SEND
-            const val = String(raw ?? '').trim().toLowerCase()
-            return val === '1' || val === 'true' ? 1 : 0
-          })(),
-        })
-      }
-    } catch (error) {
-      console.error('获取配置失败:', error)
-      alert('获取配置失败，请检查后端服务是否正常运行')
+      if (!result.success || !result.data) throw new Error('获取配置失败')
+      setStatus({
+        hookUrlConfigured: result.data.hookUrlConfigured === true,
+        baseUrlConfigured: result.data.baseUrlConfigured === true,
+        apiKeyConfigured: result.data.apiKeyConfigured === true,
+        modelConfigured: result.data.modelConfigured === true,
+        botEnabled: result.data.botEnabled === true,
+      })
+    } catch {
+      setLoadFailed(true)
     } finally {
       setLoading(false)
     }
-  }
-
-  useEffect(() => {
-    fetchConfig()
   }, [])
 
-  const handleSave = async (silent: boolean = false) => {
-    try {
-      setSaving(true)
+  useEffect(() => {
+    void fetchConfig()
+  }, [fetchConfig])
 
-      const configMap = {
-        HOOK_URL: envConfig.hookUrl,
-        BASE_URL: envConfig.baseUrl,
-        API_KEY: envConfig.apiKey,
-        MODEL: envConfig.model,
-        BOT_IS_SEND: String(envConfig.botIsSend ?? 0),
+  const handleSave = async () => {
+    setSaving(true)
+    try {
+      const configMap: Record<string, string> = { BOT_IS_SEND: status.botEnabled ? '1' : '0' }
+      for (const key of Object.keys(FIELDS) as Field[]) {
+        if (clear[key]) configMap[FIELDS[key]] = ''
+        else if (draft[key].trim()) configMap[FIELDS[key]] = draft[key].trim()
       }
 
       const response = await fetch(`${API_BASE}/api/config`, {
@@ -93,35 +96,48 @@ export default function EnvConfig() {
       const result = await response.json()
 
       if (result.success) {
-        if (!silent) {
-          setSaveResult({ success: true, message: '保存成功' })
-          setShowSaveDialog(true)
-        }
+        setDraft(EMPTY_DRAFT)
+        setClear({})
+        setShowApiKey(false)
+        await fetchConfig()
+        setSaveResult({ success: true, message: '保存成功' })
       } else {
-        throw new Error(result.message || '保存配置失败')
+        throw new Error('保存配置失败')
       }
-    } catch (error) {
-      console.error('保存配置失败:', error)
-      if (!silent) {
-        setSaveResult({ success: false, message: '保存配置失败：网络或服务异常。' })
-        setShowSaveDialog(true)
-      }
+    } catch {
+      setSaveResult({ success: false, message: '保存配置失败：网络或服务异常。' })
     } finally {
       setSaving(false)
+      setShowSaveDialog(true)
     }
+  }
+
+  const editDisabled = loading || loadFailed || saving
+
+  function clearField(key: Field, configured: boolean, label: string) {
+    if (!configured) return null
+    return (
+      <Checkbox
+        checked={clear[key] === true}
+        disabled={editDisabled}
+        onChange={(e) => setClear({ ...clear, [key]: e.target.checked })}
+      >
+        保存时清除{label}
+      </Checkbox>
+    )
   }
 
   return (
     <div className="space-y-6">
       <PageHeader
         icon={<BiCodeAlt className="text-2xl" />}
-        title="环境变量配置"
-        subtitle=".env_template 环境变量管理"
+        title="环境配置"
+        subtitle="管理现有的 AI 基础参数与企业微信通知。"
         actions={
           <Button
-            onClick={() => handleSave(false)}
+            onClick={handleSave}
             size="sm"
-            className="rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105"
+            disabled={editDisabled}
           >
             <BiSave className="mr-1" /> 保存配置
           </Button>
@@ -129,12 +145,16 @@ export default function EnvConfig() {
       />
 
       {loading && (
-        <Card className="border-blue-500/20 bg-blue-500/5">
+        <Card className="bg-muted">
           <CardContent className="pt-6">
             <p className="text-center text-sm text-muted-foreground">加载配置中...</p>
           </CardContent>
         </Card>
       )}
+      {loadFailed && <div role="alert" className="flex flex-wrap items-center gap-3 text-sm">
+        无法读取配置状态，已暂停保存。
+        <Button type="button" variant="outline" onClick={fetchConfig}>重试加载</Button>
+      </div>}
 
       <div className="space-y-6">
         {/* 企业微信 Webhook */}
@@ -150,12 +170,19 @@ export default function EnvConfig() {
             <div>
               <button
                 type="button"
+                role="switch"
+                aria-checked={status.botEnabled}
                 aria-label="企业微信发送开关"
-                onClick={() => setEnvConfig({ ...envConfig, botIsSend: envConfig.botIsSend ? 0 : 1 })}
-                className={`relative inline-flex h-7 w-14 rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-emerald-400/40 border border-white/30 shadow-[inset_0_1px_0_rgba(255,255,255,.25)] ${envConfig.botIsSend ? 'bg-emerald-500/80 hover:bg-emerald-500' : 'bg-white/10 hover:bg-white/15'}`}
+                disabled={editDisabled}
+                onClick={() => setStatus({ ...status, botEnabled: !status.botEnabled })}
+                className={cn(
+                  'relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                  status.botEnabled ? 'border-transparent bg-primary' : 'border-input bg-muted'
+                )}
               >
                 <span
-                  className={`absolute top-1 left-1 h-5 w-5 rounded-full bg-white shadow transition-transform ${envConfig.botIsSend ? 'translate-x-7' : 'translate-x-0'}`}
+                  aria-hidden="true"
+                  className={`h-5 w-5 rounded-full transition-transform ${status.botEnabled ? 'translate-x-6 bg-primary-foreground' : 'translate-x-0.5 bg-muted-foreground'}`}
                 />
               </button>
             </div>
@@ -165,14 +192,17 @@ export default function EnvConfig() {
               <Label htmlFor="hookUrl">Webhook URL</Label>
               <Input
                 id="hookUrl"
-                type="text"
-                value={envConfig.hookUrl}
-                onChange={(e) => setEnvConfig({ ...envConfig, hookUrl: e.target.value })}
-                placeholder="https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=your_key"
+                type="password"
+                autoComplete="new-password"
+                disabled={editDisabled || clear.hookUrl}
+                value={draft.hookUrl}
+                onChange={(e) => setDraft({ ...draft, hookUrl: e.target.value })}
+                placeholder={savedPlaceholder(status.hookUrlConfigured, '输入新的企业微信 Webhook 地址')}
               />
               <p className="text-xs text-muted-foreground">
-                企业微信群机器人webhook地址，用于接收通知消息
+                企业微信群机器人地址，用于接收通知消息。
               </p>
+              {clearField('hookUrl', status.hookUrlConfigured, ' Webhook')}
             </div>
           </CardContent>
         </Card>
@@ -193,11 +223,13 @@ export default function EnvConfig() {
                 <Input
                   id="baseUrl"
                   type="text"
-                  value={envConfig.baseUrl}
-                  onChange={(e) => setEnvConfig({ ...envConfig, baseUrl: e.target.value })}
-                  placeholder="https://api.ruyun.fun"
+                  autoComplete="off"
+                  disabled={editDisabled || clear.baseUrl}
+                  value={draft.baseUrl}
+                  onChange={(e) => setDraft({ ...draft, baseUrl: e.target.value })}
+                  placeholder={savedPlaceholder(status.baseUrlConfigured, 'https://api.example.com/v1')}
                 />
-                <p className="text-xs text-muted-foreground">API服务器地址</p>
+                {clearField('baseUrl', status.baseUrlConfigured, ' API 地址')}
               </div>
 
               <div className="space-y-2">
@@ -205,11 +237,12 @@ export default function EnvConfig() {
                 <Input
                   id="model"
                   type="text"
-                  value={envConfig.model}
-                  onChange={(e) => setEnvConfig({ ...envConfig, model: e.target.value })}
-                  placeholder="gpt-5-nano-2025-08-07"
+                  disabled={editDisabled || clear.model}
+                  value={draft.model}
+                  onChange={(e) => setDraft({ ...draft, model: e.target.value })}
+                  placeholder={savedPlaceholder(status.modelConfigured, '输入模型名称')}
                 />
-                <p className="text-xs text-muted-foreground">使用的AI模型名称</p>
+                {clearField('model', status.modelConfigured, '模型名称')}
               </div>
             </div>
           </CardContent>
@@ -231,9 +264,11 @@ export default function EnvConfig() {
                 <Input
                   id="apiKey"
                   type={showApiKey ? 'text' : 'password'}
-                  value={envConfig.apiKey}
-                  onChange={(e) => setEnvConfig({ ...envConfig, apiKey: e.target.value })}
-                  placeholder="sk-xxxxxxxxxxxxxxxxx"
+                  autoComplete="new-password"
+                  disabled={editDisabled || clear.apiKey}
+                  value={draft.apiKey}
+                  onChange={(e) => setDraft({ ...draft, apiKey: e.target.value })}
+                  placeholder={savedPlaceholder(status.apiKeyConfigured, '输入新的 API Key')}
                 />
                 <Button
                   onClick={() => setShowApiKey(!showApiKey)}
@@ -241,13 +276,15 @@ export default function EnvConfig() {
                   size="sm"
                   className="absolute right-1 top-1/2 -translate-y-1/2 h-7"
                   type="button"
+                  disabled={!draft.apiKey || editDisabled || clear.apiKey}
                 >
                   {showApiKey ? '隐藏' : '显示'}
                 </Button>
               </div>
               <p className="text-xs text-muted-foreground">
-                🔐 API密钥将被安全存储，请妥善保管
+                此处只能替换或清除密钥，不能查看已保存的值。
               </p>
+              {clearField('apiKey', status.apiKeyConfigured, ' API 密钥')}
             </div>
           </CardContent>
         </Card>
@@ -259,9 +296,7 @@ export default function EnvConfig() {
               <BiInfoCircle className="h-5 w-5 text-primary flex-shrink-0 mt-0.5" />
               <div>
                 <p className="text-sm text-foreground">
-                  <strong className="font-semibold">提示：</strong> 这些环境变量将保存到{' '}
-                  <code className="bg-primary/10 px-2 py-0.5 rounded text-primary font-mono text-xs">.env</code>{' '}
-                  文件中。请勿将包含敏感信息的 .env 文件提交到版本控制系统。
+                  配置保存在本机数据库。这里不显示已保存的值；留空不会覆盖，勾选「清除」后才会删除对应配置。
                 </p>
               </div>
             </div>

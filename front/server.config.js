@@ -21,13 +21,13 @@ module.exports = {
     // 生产环境端口
     port: 6866,
     // 主机名
-    hostname: '0.0.0.0',
+    hostname: '127.0.0.1',
   },
 
-  // API 配置（如果需要在构建时使用）
+  // 仅供本机开发服务器代理，不注入浏览器
   api: {
     // 后端 API 地址，需与 application.yaml 的 server.port 一致
-    baseUrl: 'http://localhost:9527',
+    baseUrl: 'http://127.0.0.1:9527',
   },
 
   // 其他自定义配置

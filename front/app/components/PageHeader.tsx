@@ -1,64 +1,54 @@
-"use client"
-import { ReactNode } from 'react'
-import { motion } from 'framer-motion'
+'use client'
+
+import Link from 'next/link'
+import { useSearchParams } from 'next/navigation'
+import { Suspense, type ReactNode } from 'react'
+import { ArrowLeft } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { isWorkspaceView, workspaceHref, workspaceViews } from '@/app/workspace/navigation'
+
+function ReturnToWorkspace() {
+  const from = useSearchParams().get('from')
+  const view = isWorkspaceView(from) ? from : 'channels'
+
+  return <Button asChild variant="outline">
+    <Link href={workspaceHref(view)} prefetch={false}>
+      <ArrowLeft aria-hidden="true" />返回{workspaceViews[view].label}
+    </Link>
+  </Button>
+}
 
 export default function PageHeader({
   icon,
   title,
   subtitle,
-  iconClass = 'text-primary',
-  accentBgClass = 'bg-primary/10 dark:bg-primary/20',
+  workspaceSection,
+  iconClass = '',
+  accentBgClass = '',
   actions,
 }: {
   icon: ReactNode
   title: string
   subtitle?: string
+  workspaceSection?: string
   iconClass?: string
   accentBgClass?: string
   actions?: ReactNode
 }) {
   return (
-    <motion.div
-      initial={{ opacity: 0, y: -20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.5, ease: "easeOut" }}
-      className="mb-8"
-    >
-      <div className="flex items-center gap-4 p-6 rounded-2xl bg-white/50 dark:bg-blacksection/50 backdrop-blur-sm border border-stroke/50 dark:border-strokedark shadow-solid-3 dark:shadow-none">
-        <motion.div
-          initial={{ scale: 0, rotate: -180 }}
-          animate={{ scale: 1, rotate: 0 }}
-          transition={{ delay: 0.2, type: "spring", stiffness: 200 }}
-          className={`p-4 rounded-xl ${accentBgClass} shadow-solid-2`}
-        >
-          <span className={`${iconClass} text-2xl`}>{icon}</span>
-        </motion.div>
-        <motion.div
-          initial={{ opacity: 0, x: -20 }}
-          animate={{ opacity: 1, x: 0 }}
-          transition={{ delay: 0.3, duration: 0.5 }}
-          className="flex-1"
-        >
-          <h1 className="text-3xl font-bold tracking-tight text-black dark:text-white">
-            {title}
-          </h1>
-          {subtitle && (
-            <p className="text-waterloo dark:text-manatee mt-1.5 text-base">
-              {subtitle}
-            </p>
-          )}
-        </motion.div>
-        {actions && (
-          <motion.div
-            initial={{ opacity: 0, scale: 0.8 }}
-            animate={{ opacity: 1, scale: 1 }}
-            transition={{ delay: 0.4, duration: 0.3 }}
-            className="ml-auto flex items-center gap-2"
-          >
-            {actions}
-          </motion.div>
-        )}
+    <header className="app-page-header">
+      <div className="app-page-heading">
+        <span className={`app-page-icon ${accentBgClass} ${iconClass}`} aria-hidden="true">{icon}</span>
+        <div className="min-w-0">
+          <p className="app-page-section">{workspaceSection ?? '渠道与通知'}</p>
+          <h1>{title}</h1>
+          {subtitle && <p className="app-page-description">{subtitle}</p>}
+        </div>
       </div>
-    </motion.div>
+      {(!workspaceSection || actions) && <div className="app-page-actions">
+        {!workspaceSection && <Suspense fallback={null}><ReturnToWorkspace /></Suspense>}
+        {actions}
+      </div>}
+    </header>
   )
 }

@@ -1,170 +1,100 @@
 package com.getjobs.application.controller;
 
 import com.getjobs.application.service.ConfigService;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 
-/**
- * 配置控制器
- * 提供配置管理的REST API接口
- */
 @Slf4j
 @RestController
 @RequestMapping("/api/config")
-@CrossOrigin(origins = "*")
+@RequiredArgsConstructor
 public class ConfigController {
+    private static final Set<String> EDITABLE = Set.of("BASE_URL", "API_KEY", "MODEL", "HOOK_URL", "BOT_IS_SEND");
+    private final ConfigService configService;
 
-    @Autowired
-    private ConfigService configService;
-
-    /**
-     * 获取所有配置
-     * @return 配置Map
-     */
     @GetMapping
     public ResponseEntity<Map<String, Object>> getAllConfigs() {
-        Map<String, Object> response = new HashMap<>();
-
         try {
-            Map<String, String> configs = configService.getAllConfigsAsMap();
-
-            response.put("success", true);
-            response.put("data", configs);
-            response.put("message", "获取配置成功");
-
-            return ResponseEntity.ok(response);
-
+            return ResponseEntity.ok(Map.of("success", true, "data", Map.of(
+                    "baseUrlConfigured", hasValue("BASE_URL"),
+                    "apiKeyConfigured", hasValue("API_KEY"),
+                    "modelConfigured", hasValue("MODEL"),
+                    "hookUrlConfigured", hasValue("HOOK_URL"),
+                    "botEnabled", enabled(configService.getConfigValue("BOT_IS_SEND")))));
         } catch (Exception e) {
-            log.error("获取配置失败", e);
-            response.put("success", false);
-            response.put("message", "获取配置失败: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+            return failed(e);
         }
     }
 
-    /**
-     * 根据配置键获取单个配置
-     * @param key 配置键
-     * @return 配置值
-     */
     @GetMapping("/{key}")
     public ResponseEntity<Map<String, Object>> getConfigByKey(@PathVariable String key) {
-        Map<String, Object> response = new HashMap<>();
-
+        if (!EDITABLE.contains(key)) {
+            return ResponseEntity.notFound().build();
+        }
         try {
-            var config = configService.getConfigByKey(key);
-
-            if (config != null) {
-                response.put("success", true);
-                response.put("data", config);
-                response.put("message", "获取配置成功");
-                return ResponseEntity.ok(response);
-            } else {
-                response.put("success", false);
-                response.put("message", "配置不存在");
-                return ResponseEntity.notFound().build();
-            }
-
+            boolean status = "BOT_IS_SEND".equals(key)
+                    ? enabled(configService.getConfigValue(key)) : hasValue(key);
+            return ResponseEntity.ok(Map.of("success", true, "data", Map.of("key", key, "configured", status)));
         } catch (Exception e) {
-            log.error("获取配置失败: {}", key, e);
-            response.put("success", false);
-            response.put("message", "获取配置失败: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+            return failed(e);
         }
     }
 
-    /**
-     * 批量更新配置
-     * @param configMap 配置Map，key为config_key，value为config_value
-     * @return 更新结果
-     */
     @PostMapping
-    public ResponseEntity<Map<String, Object>> batchUpdateConfigs(@RequestBody Map<String, String> configMap) {
-        Map<String, Object> response = new HashMap<>();
-
+    public ResponseEntity<Map<String, Object>> batchUpdateConfigs(@RequestBody Map<String, String> configs) {
+        if (configs.isEmpty() || !EDITABLE.containsAll(configs.keySet()) || configs.containsValue(null)) {
+            return badRequest();
+        }
         try {
-            if (configMap == null || configMap.isEmpty()) {
-                response.put("success", false);
-                response.put("message", "配置数据不能为空");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            int updateCount = configService.batchUpdateConfigs(configMap);
-
-            response.put("success", true);
-            response.put("message", "配置更新成功");
-            response.put("updateCount", updateCount);
-
-            log.info("批量更新配置成功，共更新 {} 项", updateCount);
-            return ResponseEntity.ok(response);
-
+            int count = configService.batchUpdateConfigs(configs);
+            return ResponseEntity.ok(Map.of("success", true, "message", "配置更新成功", "updateCount", count));
         } catch (Exception e) {
-            log.error("批量更新配置失败", e);
-            response.put("success", false);
-            response.put("message", "配置更新失败: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+            return failed(e);
         }
     }
 
-    /**
-     * 更新单个配置
-     * @param key 配置键
-     * @param requestBody 请求体包含value
-     * @return 更新结果
-     */
     @PutMapping("/{key}")
     public ResponseEntity<Map<String, Object>> updateConfig(
-            @PathVariable String key,
-            @RequestBody Map<String, String> requestBody) {
-
-        Map<String, Object> response = new HashMap<>();
-
+            @PathVariable String key, @RequestBody Map<String, String> body) {
+        String value = body.get("value");
+        if (!EDITABLE.contains(key) || value == null) {
+            return badRequest();
+        }
         try {
-            String value = requestBody.get("value");
-
-            if (value == null) {
-                response.put("success", false);
-                response.put("message", "配置值不能为空");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            boolean success = configService.updateConfig(key, value);
-
-            if (success) {
-                response.put("success", true);
-                response.put("message", "配置更新成功");
-                return ResponseEntity.ok(response);
-            } else {
-                response.put("success", false);
-                response.put("message", "配置更新失败，配置键可能不存在");
-                return ResponseEntity.badRequest().body(response);
-            }
-
+            return configService.updateConfig(key, value)
+                    ? ResponseEntity.ok(Map.of("success", true, "message", "配置更新成功"))
+                    : ResponseEntity.internalServerError().body(Map.of("success", false, "message", "未保存配置"));
         } catch (Exception e) {
-            log.error("更新配置失败: {}", key, e);
-            response.put("success", false);
-            response.put("message", "配置更新失败: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+            return failed(e);
         }
     }
 
-    /**
-     * 健康检查接口
-     * @return 服务状态
-     */
     @GetMapping("/health")
-    public ResponseEntity<Map<String, Object>> healthCheck() {
-        Map<String, Object> response = new HashMap<>();
-        response.put("success", true);
-        response.put("service", "ConfigController");
-        response.put("status", "healthy");
-        response.put("timestamp", System.currentTimeMillis());
+    public Map<String, Object> healthCheck() {
+        return Map.of("success", true, "service", "ConfigController", "status", "healthy",
+                "timestamp", System.currentTimeMillis());
+    }
 
-        return ResponseEntity.ok(response);
+    private boolean hasValue(String key) {
+        String value = configService.getConfigValue(key);
+        return value != null && !value.isBlank();
+    }
+
+    private static boolean enabled(String value) {
+        return "true".equalsIgnoreCase(value) || "1".equals(value);
+    }
+
+    private static ResponseEntity<Map<String, Object>> badRequest() {
+        return ResponseEntity.badRequest().body(Map.of("success", false, "message", "配置字段不支持或缺少值"));
+    }
+
+    private static ResponseEntity<Map<String, Object>> failed(Exception e) {
+        log.error("环境配置读写失败 ({})", e.getClass().getSimpleName());
+        return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "环境配置读写失败"));
     }
 }

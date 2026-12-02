@@ -6,7 +6,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import Image from 'next/image'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { createPortal } from 'react-dom'
-import { BiBriefcase, BiSave, BiSearch, BiMap, BiMoney, BiBuilding, BiTime, BiBarChart, BiTrash, BiPlus, BiPlay, BiStop, BiLogOut, BiImage, BiUpload, BiZoomIn, BiX } from 'react-icons/bi'
+import { BiBriefcase, BiSave, BiSearch, BiMoney, BiBuilding, BiTrash, BiPlus, BiPlay, BiStop, BiLogOut, BiImage, BiUpload, BiZoomIn, BiX } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -202,6 +202,7 @@ export default function BossPage() {
     return () => {
       client.close()
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
   const fetchAllData = async () => {
@@ -252,7 +253,7 @@ export default function BossPage() {
               if (Array.isArray(arr)) {
                 return arr.map((v) => String(v).trim()).filter((v) => v.length > 0).join(', ')
               }
-            } catch (_) {
+            } catch {
               // 非严格 JSON，如 [a,b]，走拆括号与逗号分隔
               const inner = s.slice(1, -1)
               return inner
@@ -275,23 +276,6 @@ export default function BossPage() {
         setSelectedSalary(parseListString(data.config.salary))
       }
       if (data.options) {
-        // 按 sort_order 或固定名称顺序排序；都没有时按名称兜底
-        const CITY_ORDER = [
-          // 顶层：全国 + 一线（北上广深）
-          '全国','北京','上海','广州','深圳',
-          // 准一线（图片顺序，从上到下）
-          '杭州','成都','南京',
-          '武汉','苏州','重庆','天津',
-          '长沙','青岛','宁波','无锡',
-          '西安','郑州','合肥','厦门','东莞',
-          // 二线（图片顺序）
-          '济南','福州','佛山','昆明','大连','沈阳','常州','哈尔滨','南昌','泉州',
-          '南通','烟台','温州','贵阳','南宁','石家庄','长春','嘉兴','珠海','太原',
-          '绍兴','金华','潍坊','徐州','惠州','台州','扬州','中山','乌鲁木齐','兰州',
-          // 省会补充（图片底部出现的省会/直辖市）
-          '海口','呼和浩特','银川'
-        ]
-        const orderMap = new Map<string, number>(CITY_ORDER.map((n, i) => [n, i + 1]))
         // 城市排序：仅在后端提供 sortOrder 时按其排序；否则保留后端返回顺序
         const cityList = data.options.city || []
         const cityHasOrder = cityList.some((o: BossOption) => o.sortOrder != null || o.sort_order != null)
@@ -1050,16 +1034,25 @@ export default function BossPage() {
                 <Select
                   value={blacklistType}
                   onChange={(e) => setBlacklistType(e.target.value)}
-                  className="w-32"
+                  className="w-40"
                 >
                   <option value="company">公司</option>
+                  <option value="company_role">同司同类拒投</option>
                   <option value="job">岗位</option>
                   <option value="recruiter">HR</option>
                 </Select>
                 <Input
                   value={newBlacklistKeyword}
                   onChange={(e) => setNewBlacklistKeyword(e.target.value)}
-                  placeholder={`输入${blacklistType === 'company' ? '公司名称' : blacklistType === 'job' ? '岗位关键词' : 'HR职位'}关键词`}
+                  placeholder={
+                    blacklistType === 'company'
+                      ? '输入公司名称关键词'
+                      : blacklistType === 'company_role'
+                        ? '输入「公司名::岗位名」，例如：某某科技::Java后端'
+                        : blacklistType === 'job'
+                          ? '输入岗位关键词'
+                          : '输入HR职位关键词'
+                  }
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       handleAddBlacklist()
@@ -1074,6 +1067,41 @@ export default function BossPage() {
 
               {/* 黑名单列表 - 按类型分组显示 */}
               <div className="space-y-6">
+                {/* 同公司同类型岗位被拒规则 */}
+                <div>
+                  <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
+                    <BiBuilding className="text-rose-500" />
+                    <span>同公司同类岗位拒投 ({blacklist.filter(item => item.type === 'company_role').length})</span>
+                  </h3>
+                  <p className="text-xs text-muted-foreground mb-2">
+                    当某家公司的某一类岗位被任一 HR 拒绝后，自动跳过该公司同类型岗位的其他 HR（不影响该公司其他方向岗位），且四平台通用。
+                  </p>
+                  <div className="space-y-2">
+                    {blacklist.filter(item => item.type === 'company_role').length === 0 ? (
+                      <div className="text-center py-4 text-muted-foreground bg-muted/30 rounded-lg">
+                        <p className="text-xs">暂无同司同类拒投规则</p>
+                      </div>
+                    ) : (
+                      blacklist.filter(item => item.type === 'company_role').map((item) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between p-3 bg-rose-50 dark:bg-rose-950/20 rounded-lg border border-rose-200 dark:border-rose-800"
+                        >
+                          <span className="text-sm">{item.value}</span>
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            onClick={() => handleDeleteBlacklist(item.id)}
+                            className="text-red-500 hover:text-red-700 hover:bg-red-50"
+                          >
+                            <BiTrash />
+                          </Button>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+
                 {/* 公司黑名单 */}
                 <div>
                   <h3 className="text-sm font-semibold mb-3 flex items-center gap-2">
@@ -1328,16 +1356,10 @@ function MultiSelect({
   onClose?: () => void
 }) {
   const [open, setOpen] = useState(false)
-  const [mounted, setMounted] = useState(false)
   const wrapperRef = useRef<HTMLDivElement>(null)
   const buttonRef = useRef<HTMLButtonElement>(null)
   const dropdownRef = useRef<HTMLDivElement>(null)
   const [dropdownPosition, setDropdownPosition] = useState({ top: 0, left: 0, width: 0 })
-
-  // 确保组件已挂载（解决 SSR 问题）
-  useEffect(() => {
-    setMounted(true)
-  }, [])
 
   // 计算下拉框位置
   const updatePosition = useCallback(() => {
@@ -1368,64 +1390,42 @@ function MultiSelect({
 
   // 点击组件外部或焦点移出时关闭下拉
   useEffect(() => {
+    if (!open) return
+
     const handleOutsideClick = (e: MouseEvent) => {
-      if (!open) return
       const target = e.target as Node
-      // 检查点击是否在按钮或下拉框内
       const clickedButton = wrapperRef.current?.contains(target)
       const clickedDropdown = dropdownRef.current?.contains(target)
 
-      console.log('[MultiSelect] 外部点击检测', {
-        clickedButton,
-        clickedDropdown,
-        targetElement: (target as HTMLElement)?.tagName,
-        targetClass: (target as HTMLElement)?.className
-      })
-
       if (!clickedButton && !clickedDropdown) {
-        console.log('[MultiSelect] 检测到外部点击，关闭下拉框')
         setOpen(false)
         onClose?.()
-      } else {
-        console.log('[MultiSelect] 点击在组件内部，保持打开')
       }
     }
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        console.log('[MultiSelect] ESC 键关闭')
         setOpen(false)
         onClose?.()
       }
     }
 
-    if (open) {
-      console.log('[MultiSelect] 下拉框打开，注册监听器')
-      // 使用 setTimeout 确保 DOM 已更新
-      setTimeout(() => {
-        document.addEventListener('mousedown', handleOutsideClick)
-        document.addEventListener('keydown', handleEscape)
-      }, 0)
-    }
+    const timer = window.setTimeout(() => {
+      document.addEventListener('mousedown', handleOutsideClick)
+      document.addEventListener('keydown', handleEscape)
+    }, 0)
 
     return () => {
-      if (open) {
-        console.log('[MultiSelect] 移除监听器')
-      }
+      window.clearTimeout(timer)
       document.removeEventListener('mousedown', handleOutsideClick)
       document.removeEventListener('keydown', handleEscape)
     }
   }, [open, onClose])
 
   const toggle = (code: string) => {
-    console.log('[MultiSelect] toggle 被调用', { code, currentSelected: selected })
     if (selected.includes(code)) {
-      const newSelected = selected.filter((c) => c !== code)
-      console.log('[MultiSelect] 取消选择，新值:', newSelected)
-      onChange(newSelected)
+      onChange(selected.filter((c) => c !== code))
     } else {
-      const newSelected = [...selected, code]
-      console.log('[MultiSelect] 添加选择，新值:', newSelected)
-      onChange(newSelected)
+      onChange([...selected, code])
     }
   }
 
@@ -1439,42 +1439,52 @@ function MultiSelect({
         ref={buttonRef}
         type="button"
         onClick={() => { const next = !open; setOpen(next); if (!next) onClose?.() }}
-        className="flex h-10 w-full items-center justify-between rounded-full border border-white/20 bg-white/10 px-4 py-2 text-sm shadow-[inset_0_1px_0_rgba(255,255,255,.25)] transition-all duration-200 hover:bg-white/15 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-cyan-400/40 focus:ring-offset-0"
+        className="flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 py-2 text-left text-sm text-foreground shadow-[var(--shadow-xs)] transition-colors duration-150 hover:border-foreground/30 focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/20"
       >
-        <span className="truncate text-sm">
+        <span className={`min-w-0 flex-1 truncate text-sm ${selectedNames.length === 0 ? 'text-muted-foreground' : ''}`}>
           {selectedNames.length > 0 ? selectedNames.join('，') : (placeholder || '请选择')}
         </span>
-        <span className={`ml-2 text-xs text-muted-foreground transition-transform duration-200 ${open ? 'rotate-180' : ''}`}>▼</span>
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150 ${open ? 'rotate-180 text-foreground' : ''}`}
+        >
+          <path d="m6 9 6 6 6-6" />
+        </svg>
       </button>
-      {open && mounted && createPortal(
+      {open && typeof document !== 'undefined' && createPortal(
         <div
           ref={dropdownRef}
-          className="dropdown-panel p-2"
+          className="dropdown-panel p-1.5"
           style={{
             top: `${dropdownPosition.top}px`,
             left: `${dropdownPosition.left}px`,
             width: `${dropdownPosition.width}px`,
           }}
         >
-          <div className="flex flex-col gap-2">
+          <div className="flex flex-col gap-0.5">
             {options.map((opt) => {
               const checked = selected.includes(opt.code)
               return (
                 <div
                   key={opt.id}
-                  className={`group inline-flex items-center justify-between gap-3 rounded-full px-3 py-2 cursor-pointer transition-all border ${checked ? 'border-teal-300/60 bg-gradient-to-r from-teal-500/12 to-cyan-500/12 text-teal-900 dark:text-teal-200 shadow' : 'border-white/20 bg-white/8 text-foreground hover:bg-white/12'}`}
-                  onClick={(e) => {
-                    console.log('[MultiSelect] div 被点击', {
-                      optionCode: opt.code,
-                      optionName: opt.name,
-                      currentChecked: checked
-                    })
-                    toggle(opt.code)
-                  }}
+                  className={`group flex cursor-pointer items-center justify-between gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${checked ? 'bg-accent font-medium text-accent-foreground' : 'text-popover-foreground hover:bg-muted'}`}
+                  onClick={() => toggle(opt.code)}
                 >
-                  <span className="flex items-center gap-3">
-                    <span className={`inline-flex h-4 w-4 items-center justify-center rounded-md border border-white/30 bg-white/10 shadow-inner transition-all ${checked ? 'bg-teal-400/60 border-teal-300/80' : ''}`}></span>
-                    <span className="text-sm truncate">{opt.name}</span>
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <span className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${checked ? 'border-primary bg-primary text-primary-foreground' : 'border-input bg-card'}`}>
+                      {checked && (
+                        <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                          <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                        </svg>
+                      )}
+                    </span>
+                    <span className="truncate">{opt.name}</span>
                   </span>
                 </div>
               )

@@ -1,6 +1,7 @@
 // Application build, dependency management, and packaging.
 import java.time.LocalDate
 import org.springframework.boot.gradle.tasks.run.BootRun
+import org.springframework.boot.gradle.tasks.bundling.BootJar
 import org.gradle.language.jvm.tasks.ProcessResources
 
 plugins {
@@ -39,9 +40,6 @@ dependencies {
     implementation("com.microsoft.playwright:playwright:1.62.0")
     implementation("com.baomidou:mybatis-plus-spring-boot3-starter:3.5.9")
     implementation("org.xerial:sqlite-jdbc:3.45.1.0")
-    // 代码生成器（MyBatis-Plus Generator + Freemarker 模板）
-    implementation("com.baomidou:mybatis-plus-generator:3.5.9")
-    implementation("org.freemarker:freemarker:2.3.32")
     implementation("org.json:json:20231013")
     implementation("io.github.cdimascio:dotenv-java:2.2.0")
     implementation("jakarta.annotation:jakarta.annotation-api:2.1.1")
@@ -62,6 +60,64 @@ dependencies {
 }
 
 tasks.test { useJUnitPlatform() }
+
+// Exercises this HTTP boundary without starting the normal runner or using its database.
+val localAccessTest = sourceSets.create("localAccessTest") {
+    java.setSrcDirs(listOf("src/test/fixtures"))
+    compileClasspath += sourceSets.main.get().runtimeClasspath
+    runtimeClasspath += compileClasspath
+}
+tasks.register<JavaExec>("testLocalAccess") {
+    group = "verification"
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    classpath = localAccessTest.runtimeClasspath
+    mainClass.set("com.getjobs.application.config.LocalAccessIntegration")
+}
+
+tasks.register<JavaExec>("testResumeImport") {
+    group = "verification"
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    classpath = localAccessTest.runtimeClasspath
+    mainClass.set("com.getjobs.application.config.ResumeImportIntegration")
+}
+
+tasks.register<JavaExec>("testLocalPreview") {
+    group = "verification"
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    classpath = localAccessTest.runtimeClasspath
+    mainClass.set("com.getjobspreview.LocalPreviewIntegration")
+}
+
+tasks.register<JavaExec>("testResumeAdvice") {
+    group = "verification"
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    classpath = localAccessTest.runtimeClasspath
+    mainClass.set("com.getjobspreview.ResumeAdviceIntegration")
+}
+
+tasks.register<JavaExec>("testArchitectureGuard") {
+    group = "verification"
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    classpath = localAccessTest.runtimeClasspath
+    mainClass.set("com.getjobs.application.config.ArchitectureAndPolicyIntegration")
+}
+
+// Use the existing Next static export without the normal browser driver or resource-copy task.
+tasks.register<JavaExec>("runLocalPreview") {
+    group = "application"
+    description = "Start the localhost-only simulation using an existing front/out export."
+    dependsOn(tasks.named("compileJava"))
+    val main = sourceSets.main.get()
+    classpath = files(main.output.classesDirs, main.resources.srcDirs, configurations.runtimeClasspath)
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    mainClass.set("com.getjobs.GetJobsApplication")
+    args("--local-preview")
+    doFirst {
+        check(layout.projectDirectory.file("front/out/run-preview.html").asFile.isFile) {
+            "Build the static workspace first: run npm run build in front with local dependencies."
+        }
+    }
+}
 
 // 显示已过时 API 的详细告警，便于定位并修复
 tasks.withType<JavaCompile> {
@@ -217,6 +273,7 @@ val buildFrontend = tasks.register("buildFrontend") {
         logger.lifecycle("构建管理页面（next build）...")
         providers.exec {
             workingDir = frontendDir
+            environment("GETJOBS_DESKTOP_EXPORT", "0")
             commandLine(node.absolutePath, "node_modules/next/dist/bin/next", "build")
         }.result.get().assertNormalExitValue()
 
@@ -233,9 +290,18 @@ val buildFrontend = tasks.register("buildFrontend") {
 // 打包时也要把管理页面带进 jar：dist 在 src/main/resources 下，由 processResources 收集
 tasks.named<ProcessResources>("processResources") {
     dependsOn(buildFrontend)
-    // 旧版要求用户把个人简历放进 src/main/resources；即使被 Git 忽略，它仍会被打进 JAR。
-    // 新版改为运行时上传，因此明确排除旧文件，避免个人简历随安装包泄露。
-    exclude("resume", "resume.*")
+    // 排除旧版手动简历、赞助收款图、本地开发/浏览器插件等非运行时资源；
+    // 仅排除顶层路径，保留 getjobs-tools/resume-import/** 运行时脚本。
+    exclude(
+        "resume",
+        "resume.*",
+        "resume-import",
+        "resume-import/**",
+        "images/**",
+        "img.png",
+        "settings.xml",
+        "xpathHelper.crx",
+    )
 }
 
 // 正确地配置 BootRun（注意类型是 BootRun）
@@ -253,4 +319,100 @@ tasks.named<BootRun>("bootRun") {
     // 让 playwright-java 用 patchright 的 driver，而不是自带的 driver-bundle
     systemProperty("playwright.cli.dir", patchrightDriverDir.get().asFile.absolutePath)
     resolveNodePath()?.let { environment("PLAYWRIGHT_NODEJS_PATH", it) }
+}
+
+// Windows portable prototype: packaged assets and the isolated local application only.
+val desktopVersion = providers.gradleProperty("desktopPackageVersion").orElse(project.version.toString()).map {
+    require(it.matches(Regex("[0-9]+\\.[0-9]+\\.[0-9]+"))) { "desktopPackageVersion must have the form X.Y.Z." }
+    it
+}
+val desktopRoot = layout.buildDirectory.dir(desktopVersion.map { "desktop/images/$it" })
+val desktopFrontend = layout.projectDirectory.dir("front/build/desktop-export")
+val buildDesktopFrontend = tasks.register("buildDesktopFrontend") {
+    group = "frontend"
+    description = "Export the isolated desktop workspace without ordinary platform settings links."
+    doLast {
+        val node = findOnPath("node") ?: error("Node.js is required on the build machine, not in the installed desktop package.")
+        check(File(frontendDir, "node_modules/next/dist/bin/next").isFile) {
+            "Install the frontend dependencies before building the desktop package."
+        }
+        providers.exec {
+            workingDir = frontendDir
+            environment("GETJOBS_DESKTOP_EXPORT", "1")
+            environment("NEXT_TELEMETRY_DISABLED", "1")
+            commandLine(node.absolutePath, "node_modules/next/dist/bin/next", "build")
+        }.result.get().assertNormalExitValue()
+    }
+}
+val desktopRuntime = configurations.runtimeClasspath.get().copyRecursive().apply {
+    exclude(mapOf("group" to "com.microsoft.playwright"))
+}
+val desktopBootJar = tasks.register<BootJar>("desktopBootJar") {
+    group = "distribution"
+    description = "Assemble the local desktop launcher without the ordinary recruiting runtime."
+    dependsOn(tasks.named("compileJava"), buildDesktopFrontend)
+    mainClass.set("com.getjobspreview.DesktopLauncher")
+    targetJavaVersion.set(java.targetCompatibility)
+    archiveFileName.set("GetJob.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("desktop/jar"))
+    classpath(desktopRuntime)
+    bootInf {
+        from(sourceSets.main.get().output.classesDirs) {
+            into("classes")
+            include("com/getjobspreview/**", "com/getjobs/application/resume/**", "com/getjobs/application/history/**",
+                "com/getjobs/application/config/LocalAccessConfiguration*.class",
+                "com/getjobs/application/config/LocalAccessController*.class",
+                "com/getjobs/application/config/StaticResourceConfiguration*.class")
+        }
+        from(layout.projectDirectory.dir("src/main/resources")) {
+            into("classes")
+            include("schema/resume-import.sql", "schema/run-preview.sql", "getjobs-tools/resume-import/**")
+        }
+        from(desktopFrontend) {
+            into("classes/dist")
+            include("index.html", "index.txt", "__next.*.txt", "404.html", "_not-found.html", "_not-found.txt",
+                "resume-import.html", "resume-import.txt", "resume-import/**/*.txt",
+                "run-preview.html", "run-preview.txt", "run-preview/**/*.txt", "favicon.ico", "*.svg", "_next/static/**")
+            exclude("**/*.map")
+        }
+    }
+    doFirst {
+        check(listOf("index.html", "resume-import.html", "run-preview.html").all { desktopFrontend.file(it).asFile.isFile }) {
+            "The desktop frontend export is missing its expected pages."
+        }
+    }
+}
+
+val desktopAppImage = tasks.register<Exec>("desktopAppImage") {
+    group = "distribution"
+    description = "Create a self-contained Windows x64 GetJob.exe in the build directory."
+    dependsOn(desktopBootJar)
+    inputs.file(desktopBootJar.flatMap { it.archiveFile })
+    inputs.property("desktopVersion", desktopVersion)
+    val image = desktopRoot.map { it.dir("GetJob") }
+    // Gradle creates the declared directory before execution; jpackage creates GetJob itself.
+    outputs.dir(desktopRoot)
+    val java21 = javaToolchains.launcherFor(java.toolchain)
+    doFirst {
+        check(isWindowsOs && System.getProperty("os.arch") in setOf("amd64", "x86_64")) { "This prototype targets Windows x64." }
+        val output = desktopRoot.get().asFile
+        check(!image.get().asFile.exists()) { "The application image already exists. Use a new version or isolated build directory." }
+        val tool = java21.get().metadata.installationPath.file("bin/jpackage.exe").asFile
+        check(tool.isFile) { "A Windows JDK 21 with jpackage is required for this build." }
+        val jar = desktopBootJar.get().archiveFile.get().asFile
+        check(jar.parentFile.listFiles()?.toList() == listOf(jar)) { "Desktop jpackage input must contain only GetJob.jar." }
+        commandLine(tool.absolutePath, "--type", "app-image", "--name", "GetJob", "--input", jar.parent,
+            "--main-jar", jar.name, "--dest", output.absolutePath, "--app-version", desktopVersion.get(),
+            "--add-modules", "java.se,jdk.unsupported,jdk.zipfs", "--java-options", "-Dfile.encoding=UTF-8")
+    }
+}
+
+tasks.register<Zip>("desktopPortableZip") {
+    group = "distribution"
+    description = "Zip the Windows x64 application image; it is not a signed installer."
+    dependsOn(desktopAppImage)
+    archiveFileName.set(desktopVersion.map { "GetJob-$it-windows-x64.zip" })
+    destinationDirectory.set(layout.buildDirectory.dir("desktop/portable"))
+    from(desktopRoot.map { it.dir("GetJob") }) { into("GetJob") }
+    from(layout.projectDirectory.file("LICENSE")) { into("GetJob") }
 }

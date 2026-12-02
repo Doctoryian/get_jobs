@@ -3,8 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 
-// 在 Next.js 配置了 `output: 'export'` 的情况下，生产环境应以静态方式服务 `dist`
-// 因此这里改为使用 `serve` 直接托管 `dist` 目录，避免误用 `next start` 读取旧的 `.next` 构建
+// 预览 Next 静态导出的 out；完整管理页面由 Java 同源托管。
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -16,11 +15,11 @@ delete require.cache[require.resolve(configPath)];
 const config = require(configPath);
 
 // 获取生产环境配置
-const port = (config.production && config.production.port) ? config.production.port : (config.port || 8080);
-const hostname = (config.production && config.production.hostname) ? config.production.hostname : '0.0.0.0';
+const port = config.production?.port || config.port || 8080;
+const hostname = config.production?.hostname || '127.0.0.1';
 
-// 使用 `serve` 静态托管 dist 目录
-const serveProcess = spawn('npx', ['serve', '-l', port.toString(), 'dist'], {
+console.info('仅预览离线工作台。渠道和设置请使用 Java 后端提供的同源页面。');
+const serveProcess = spawn('npx', ['serve', '-l', `tcp://${hostname}:${port}`, 'out'], {
   stdio: 'inherit',
   shell: true,
   env: {

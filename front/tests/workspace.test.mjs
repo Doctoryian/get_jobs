@@ -1,0 +1,1129 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { applicationWorklist, nextApplicationWorklistGroup } from '../lib/application-worklist.ts'
+import { archiveSameCompanyRoleSiblings, indexCrossSourceApplications, indexRejectedCompanyRoles, roleFamily } from '../lib/cross-source.ts'
+import {
+  addInterviewFromReply, addJobs, attributeManualResumeVersion, buildPitch, createJob, emptyWorkspace, filterJobs,
+  extractJobFields, interviewAgenda, isUnreviewedOpportunity, jobApplicationSignal, jobQueue, manualActionKey,
+  manualApplicationSignals, manualDaily, manualDailySummary, manualReviewQueue, manualUnscheduledFollowUps, manualWeeklyReview,
+  matchJob, mergeJobProgress, monthlySalary, normalizeLink, parseWorkspace, resetJobResumePrep, resolveManualAction, resumeEvidence, safeCopyText,
+  sameResumeMaterial,
+  saveInterview, saveManualAction, saveManualReply, setInterviewApplication, simulationLocalHolds, todayFollowUps, updateJobDetails,
+} from '../lib/workspace.ts'
+import { localListUrl, readPlatformJobs } from '../lib/workspace-sources.ts'
+import {
+  jobAdviceHash, jobAttachmentHash, offerDecisionHash, readJobAdviceHash, readJobAttachmentHash, readOfferDecisionHash,
+  readWorkspaceJobHash, workspaceJobHash,
+} from '../lib/job-advice.ts'
+import { applicationResume, applicationResumeText } from '../lib/resume-attachment.ts'
+import { adoptReviewedVersion, attachReviewedVersionToJob, reviewedSource } from '../lib/resume-import.ts'
+import { exampleWorkspace } from '../lib/workspace-demo.ts'
+import { captureWorkspaceCheckpoint, clearWorkspace, replaceWorkspace, WorkspaceChangedError } from '../lib/workspace-store.ts'
+
+const NOW = '2026-11-28T12:00:00.000Z'
+const job = (id, details = {}) => createJob({ title: '后端工程师', company: '示例公司', ...details }, id, NOW)
+const round = (id, extras = {}) => ({
+  id, label: '技术一面', date: '2026-11-28', time: '14:30', state: 'scheduled',
+  result: '', nextStep: '', followUp: '', reschedules: [], ...extras,
+})
+const manual = (extras = {}) => ({
+  jobId: 'a', title: '示例岗位', company: '示例公司', day: '2026-11-28', channel: 'boss',
+  kind: 'application', result: 'confirmed', resumeLabel: 'ERP 方向版', ...extras,
+})
+
+test('备份恢复和清空拒绝过期确认，也允许重新确认后恢复损坏的本机记录', () => {
+  const key = 'get-jobs:workspace:v1'
+  const current = JSON.stringify(emptyWorkspace())
+  const newer = JSON.stringify({ ...emptyWorkspace(), jobs: [job('newer', { title: '另一页刚添加' })] })
+  const values = new Map([[key, current], ['unrelated', 'keep']])
+  const writes = []
+  let unreadable = false
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window')
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    localStorage: {
+      getItem(name) {
+        if (unreadable) throw new Error('storage blocked fixture')
+        return values.get(name) ?? null
+      },
+      setItem(name, value) { writes.push(['set', name]); values.set(name, value) },
+      removeItem(name) { writes.push(['remove', name]); values.delete(name) },
+    },
+    dispatchEvent() { return true },
+  } })
+  try {
+    const approved = captureWorkspaceCheckpoint()
+    values.set(key, newer)
+    assert.throws(() => replaceWorkspace(emptyWorkspace(), approved), WorkspaceChangedError)
+    assert.throws(() => clearWorkspace(approved), WorkspaceChangedError)
+    assert.equal(values.get(key), newer)
+    assert.deepEqual(writes, [])
+
+    values.set(key, '{损坏的旧记录')
+    const beforeDamageChanged = captureWorkspaceCheckpoint()
+    values.set(key, '{另一份损坏的记录')
+    assert.throws(() => replaceWorkspace(emptyWorkspace(), beforeDamageChanged), WorkspaceChangedError)
+    assert.equal(values.get(key), '{另一份损坏的记录')
+    replaceWorkspace(emptyWorkspace(), captureWorkspaceCheckpoint())
+    assert.equal(values.get(key), current)
+    const beforeUnavailable = captureWorkspaceCheckpoint()
+    unreadable = true
+    assert.throws(() => clearWorkspace(beforeUnavailable), /无法读取浏览器存储/)
+    unreadable = false
+    clearWorkspace(captureWorkspaceCheckpoint())
+    assert.equal(values.has(key), false)
+    assert.equal(values.get('unrelated'), 'keep')
+    assert.deepEqual(writes, [['set', key], ['remove', key]])
+  } finally {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow)
+    else Reflect.deleteProperty(globalThis, 'window')
+  }
+})
+
+test('投递待办只从本机准备与确切操作派生；相似、待核实和历史标记不能进待投或已确认', () => {
+  const today = '2026-11-28'
+  const resume = { id: 'draft-a', name: '已整理材料', target: '', summary: '', skills: '', evidence: '' }
+  const saved = (id, patch = {}) => ({
+    ...job(id, { title: id, location: '深圳', url: `https://example.invalid/${id}` }),
+    stage: 'saved', prep: ['confirmed', 'tailored', 'reviewed'], resumeId: resume.id, ...patch,
+  })
+  const two = saved('similar', { title: '同名机会', source: 'liepin' })
+  const related = saved('other-source', { title: two.title, source: 'boss', sourceApplied: true })
+  const differentCity = saved('other-city', { title: two.title, location: '广州', source: '51job' })
+  const latest = manual({ jobId: 'sent', channel: 'official' })
+  const data = {
+    ...emptyWorkspace(), resumes: [resume], jobs: [
+      saved('ready'), saved('no-resume', { resumeId: '' }), saved('missing-material', { prep: ['confirmed'] }),
+      saved('no-channel', { url: '' }), saved('closed', { stage: 'closed' }), saved('not-shortlisted', { stage: 'inbox' }),
+      saved('interview-active', { interviews: [round('active')] }),
+      saved('interview-cancelled', { interviews: [round('cancelled', { state: 'cancelled' })] }),
+      saved('sent', { stage: 'interview' }), saved('pending'), saved('future'), saved('local-progress', { appliedOn: '2026-11-26' }),
+      saved('unverified-import', { stage: 'applied', sourceApplied: true }), two, related, differentCity,
+    ], manualActions: [
+      manual({ jobId: 'sent', day: '2026-11-20' }), latest,
+      manual({ jobId: 'sent', channel: 'email', result: 'review' }),
+      manual({ jobId: 'pending', result: 'review' }), manual({ jobId: 'future', day: '2026-11-29' }),
+      manual({ jobId: 'ready', kind: 'greeting' }), manual({ jobId: 'ready', result: 'failed' }), manual({ jobId: 'closed' }),
+    ],
+  }
+  const before = JSON.stringify(data)
+  const board = applicationWorklist(data, today)
+  assert.deepEqual(board.ready.map(row => row.job.id), ['interview-cancelled', 'other-city', 'ready'])
+  assert.deepEqual(board.prepare.map(row => [row.job.id, row.reason]), [
+    ['missing-material', 'checklist'], ['no-channel', 'channel'], ['no-resume', 'resume'],
+  ])
+  assert.deepEqual(board.verify.map(row => [row.job.id, row.reason]), [
+    ['future', 'date'], ['local-progress', 'progress'], ['other-source', 'imported'], ['pending', 'review'], ['similar', 'similar'],
+  ])
+  assert.deepEqual(board.confirmed.map(row => [row.job.id, row.record]), [['sent', latest]])
+  assert.equal(nextApplicationWorklistGroup(board), 'ready')
+  assert.equal(nextApplicationWorklistGroup({ ...board, ready: [] }), 'verify')
+  assert.equal(nextApplicationWorklistGroup({ ...board, ready: [], verify: [] }), 'prepare')
+  assert.equal(nextApplicationWorklistGroup({ ...board, ready: [], verify: [], prepare: [] }), undefined)
+  const ids = Object.values(board).flat().map(row => row.job.id)
+  assert.equal(ids.length, new Set(ids).size)
+  assert.equal(JSON.stringify(data), before)
+  assert.deepEqual(applicationWorklist(data, ''), { ready: [], prepare: [], verify: [], confirmed: [] })
+})
+
+test('HTTPS 原渠道链接拒绝脚本、协议相对地址与含凭证 URL', () => {
+  for (const url of ['javascript:alert(1)', 'http://example.com/job', '//example.com/job', 'https://u:p@example.com/job', 'https:///job', 'https://example.com\\@other.test', 'https://example.com/\njob']) {
+    assert.equal(normalizeLink(url), '', url)
+  }
+  assert.equal(normalizeLink(' https://EXAMPLE.com/open?id=123#/apply '), 'https://example.com/open?id=123#/apply')
+  assert.throws(() => job('a', { url: 'data:text/html,test' }), /HTTPS/)
+})
+
+test('粘贴的 JD 只提取明确标签和有效渠道，不猜测职责或覆盖第一个值', () => {
+  assert.deepEqual(extractJobFields('岗位：后端工程师\n公司:示例公司\n公司：不要覆盖\n薪资：18-22K\n投递链接：javascript:alert(1)\n职责：这是原文'), {
+    title: '后端工程师', company: '示例公司', salary: '18-22K', url: '',
+  })
+  assert.deepEqual(extractJobFields('原渠道链接：https://example.com/job/1'), { url: 'https://example.com/job/1' })
+  assert.deepEqual(extractJobFields('无明确标签的描述'), {})
+})
+
+test('仅解析已知的月薪单位；倒置、年薪、日薪、外币和面议不会当成月薪', () => {
+  assert.deepEqual(monthlySalary('20-35K·14薪'), { minK: 20, maxK: 35, months: 14 })
+  assert.deepEqual(monthlySalary('1.5-2.5万/月'), { minK: 15, maxK: 25, months: null })
+  assert.deepEqual(monthlySalary('8000～12000元/月'), { minK: 8, maxK: 12, months: null })
+  for (const value of ['35-20K','20-30K/年','20-35万/年','18-20美元K','250-450元/天','面议','0-0K']) {
+    assert.equal(monthlySalary(value), null, value)
+  }
+})
+
+test('多条件一起筛选，月薪按下限，未知值可明确纳入且不会排在前面', () => {
+  const records = [
+    job('known', { title: 'Java 后端工程师', location: '深圳南山', salary: '20-30K', workplace: 'hybrid' }),
+    job('overlap', { title: 'Java 后端工程师', location: '深圳南山', salary: '12-30K', workplace: 'hybrid' }),
+    job('unknown', { title: 'Java 后端工程师', location: '深圳南山', salary: '面议', workplace: 'hybrid' }),
+    job('other', { title: '前端工程师', location: '深圳南山', salary: '35K', workplace: 'hybrid' }),
+    job('far', { title: 'Java 后端工程师', location: '杭州', salary: '30K', workplace: 'hybrid' }),
+  ]
+  const filters = { ...emptyWorkspace().filters, query: 'java 后端', location: '深圳', minimumK: '18', workplace: 'hybrid', order: 'salary' }
+  assert.deepEqual(filterJobs(records, filters, emptyWorkspace().preferences).map(x => x.id), ['known'])
+  assert.deepEqual(filterJobs(records, { ...filters, includeUnknownSalary: true }, emptyWorkspace().preferences).map(x => x.id), ['known', 'unknown'])
+})
+
+test('偏好匹配独立显示符合、冲突、待核实，Java 不会命中 JavaScript', () => {
+  const sample = job('match', { title: '后端工程师', salary: '面议', location: '广州', description: '使用 JavaScript 和 Redis；协助数据治理。' })
+  const prefs = { roles: '后端、平台', location: '深圳', minimumK: '20', skills: 'Java, Redis, 数据治理', workplace: 'any' }
+  const fit = matchJob(sample, prefs)
+  assert.deepEqual(fit.checks.map(x => [x.label, x.state]), [
+    ['目标岗位', 'met'], ['期望地点', 'miss'], ['最低月薪', 'unknown'],
+    ['Java', 'miss'], ['Redis', 'met'], ['数据治理', 'met'],
+  ])
+  assert.deepEqual([fit.met, fit.missed, fit.unknown], [3, 2, 1])
+  assert.deepEqual(matchJob(sample, { ...prefs, skills: '目标岗位、 JAVA、Java、Redis' }).checks.map(x => x.id), [
+    'role', 'location', 'salary', 'skill:目标岗位', 'skill:java', 'skill:redis',
+  ])
+})
+
+test('岗位雷达区分投递线索和待筛机会，不把招呼、失败或相似岗位当成已投', () => {
+  const records = [
+    manual({ jobId: 'a', result: 'review' }), manual({ jobId: 'a', channel: 'email' }),
+    manual({ jobId: 'a', channel: 'other', result: 'review' }), manual({ jobId: 'pending', result: 'review' }),
+    manual({ jobId: 'retry', result: 'failed' }), manual({ jobId: 'greeting', kind: 'greeting' }),
+  ]
+  const byJob = manualApplicationSignals(records)
+  assert.deepEqual([...byJob], [['a', 'confirmed'], ['pending', 'review']])
+  assert.deepEqual([...manualApplicationSignals([...records].reverse())].sort(), [...byJob].sort())
+  const choices = [
+    [job('a'), 'confirmed', false], [job('pending'), 'review', false],
+    [{ ...job('imported'), sourceApplied: true }, 'imported', false],
+    [{ ...job('progress'), stage: 'applied' }, 'progress', false],
+    [{ ...job('past'), appliedOn: '2026-11-26' }, 'progress', false],
+    [{ ...job('closed'), stage: 'closed' }, undefined, false],
+    [{ ...job('offer'), stage: 'offer' }, undefined, false],
+    [{ ...job('round'), interviews: [round('first')] }, undefined, false],
+    [{ ...job('cancelled'), interviews: [round('first', { state: 'cancelled' })] }, undefined, true],
+    [job('retry'), undefined, true], [job('greeting'), undefined, true], [job('similar-id'), undefined, true],
+  ]
+  for (const [entry, expected, fresh] of choices) {
+    const signal = jobApplicationSignal(entry, byJob.get(entry.id))
+    assert.equal(signal, expected, entry.id)
+    assert.equal(isUnreviewedOpportunity(entry, signal), fresh, entry.id)
+  }
+})
+
+test('导入按 ID 或确切链接去重，保留本地阶段与备注，不会合并不同职位 ID', () => {
+  const saved = { ...job('kept', { url: 'https://example.com/jobs?id=42&utm_source=old' }), stage: 'interview', note: '已约二面' }
+  const result = addJobs([saved], [
+    job('different-id', { url: 'https://example.com/jobs?utm_medium=other&id=42' }),
+    job('kept', { url: 'https://example.com/jobs?id=500' }),
+    job('other-role', { url: 'https://example.com/jobs?id=43' }),
+    job('other-location', { location: '深圳' }),
+  ])
+  assert.equal(result.duplicates, 2)
+  assert.equal(result.added, 2)
+  assert.equal(result.jobs.find(x => x.id === 'kept').note, '已约二面')
+  assert.equal(result.jobs.find(x => x.id === 'kept').stage, 'interview')
+})
+
+test('试跑不纳入已有本人留痕或面试的岗位，也不把打招呼、失败或取消面试算成已投', () => {
+  const saved = id => ({ ...job(id), stage: 'saved' })
+  const jobs = [
+    saved('confirmed'), saved('pending'), saved('failed'), saved('greeted'),
+    { ...saved('interview'), interviews: [round('technical')] },
+    { ...saved('cancelled'), interviews: [round('cancelled', { state: 'cancelled' })] },
+    { ...saved('prior-date'), appliedOn: '2026-11-27' },
+    { ...saved('source-only'), sourceApplied: true },
+    { ...saved('already-applied'), stage: 'applied' },
+  ]
+  const manualActions = [
+    manual({ jobId: 'confirmed' }), manual({ jobId: 'pending', result: 'review' }),
+    manual({ jobId: 'failed', result: 'failed' }), manual({ jobId: 'greeted', kind: 'greeting' }),
+  ]
+  assert.deepEqual([...simulationLocalHolds({ jobs, manualActions })], [
+    ['confirmed', 'confirmed'], ['pending', 'review'], ['interview', 'interview'], ['prior-date', 'progress'],
+  ])
+})
+
+test('重新导入同来源同 ID 只补来源投递线索，不新增岗位或伪造本人确认', () => {
+  const listing = { id: '42', title: '数据质量工程师', company: '合成公司', salary: '20-25K',
+    url: 'https://example.invalid/jobs/42', sourceApplied: false }
+  const imported = readPlatformJobs('boss', { available: true, items: [listing] }, NOW).jobs[0]
+  const resume = { id: 'materials-42', name: '已准备简历', target: '', summary: '', skills: 'SQL', evidence: '' }
+  const saved = { ...imported, stage: 'saved', prep: ['confirmed', 'tailored', 'reviewed'], resumeId: resume.id,
+    followUp: '2026-11-30', note: '保留本人核对结果' }
+  const urlOnly = job('manual-link', { url: 'https://example.invalid/jobs/90?utm_source=local' })
+  const otherSource = { ...job('other-source'), source: 'liepin' }
+  const today = '2026-11-28'
+  const workspace = { ...emptyWorkspace(), jobs: [saved, urlOnly, otherSource], resumes: [resume] }
+  assert.deepEqual(applicationWorklist(workspace, today).ready.map(row => row.job.id), [saved.id])
+  const later = readPlatformJobs('boss', { available: true, items: [
+    { ...listing, salary: '25-35K', sourceApplied: true },
+    { ...listing, id: '90', url: 'https://example.invalid/jobs/90', sourceApplied: true },
+  ] }, NOW).jobs
+  const report = addJobs(workspace.jobs, [...later, { ...otherSource, source: 'zhilian', sourceApplied: true }])
+  assert.deepEqual(report.jobs, [{ ...saved, sourceApplied: true }, urlOnly, otherSource])
+  assert.deepEqual([report.added, report.duplicates, report.refreshedSources], [0, 3, 1])
+  const updated = { ...workspace, jobs: report.jobs }
+  const board = applicationWorklist(updated, today)
+  assert.equal(board.ready.length, 0)
+  assert.equal(board.confirmed.length, 0)
+  assert.deepEqual(board.verify.map(row => [row.job.id, row.reason]), [[saved.id, 'imported']])
+  const retry = addJobs(report.jobs, [imported, ...later])
+  assert.deepEqual(retry.jobs, report.jobs)
+  assert.equal(retry.refreshedSources, 0)
+})
+
+test('跨来源同名岗位只返回可核实线索：区分本人、待核实、导入和本机进度', () => {
+  const sampled = (id, source, fields = {}) => ({ ...job(id, { title: 'ERP实施顾问', company: '模拟交付', location: '深圳' }), source, ...fields })
+  const current = sampled('current', 'boss', { title: 'ＥＲＰ 实施顾问', workplace: 'hybrid' })
+  const original = sampled('confirmed', 'liepin', { company: '模拟 交付', location: '深圳市', stage: 'closed' })
+  const pending = sampled('pending', 'zhilian', { location: '地点待确认' })
+  const historical = sampled('historical', '51job', { sourceApplied: true })
+  const progress = sampled('progress', 'manual', { stage: 'applied' })
+  const records = [current, pending, original, historical, progress,
+    sampled('same-source', 'boss', { stage: 'applied' }),
+    sampled('different-city', 'liepin', { location: '苏州', stage: 'applied' }),
+    sampled('in-office', 'liepin', { workplace: 'onsite', stage: 'applied' }),
+    sampled('different-company', 'liepin', { company: '模拟交付集团', stage: 'applied' }),
+    sampled('different-title', 'liepin', { title: 'ERP实施顾问（采购）', stage: 'applied' }),
+    sampled('failed', 'liepin'), sampled('greeted', 'liepin'), sampled('no-evidence', 'liepin'),
+  ]
+  const attempts = manualApplicationSignals([
+    manual({ jobId: 'confirmed', result: 'confirmed' }), manual({ jobId: 'pending', result: 'review' }),
+    manual({ jobId: 'failed', result: 'failed' }), manual({ jobId: 'greeted', kind: 'greeting' }),
+    manual({ jobId: 'removed', result: 'confirmed' }),
+  ])
+  const before = JSON.stringify(records)
+  const find = indexCrossSourceApplications(records, attempts)
+  assert.deepEqual(find(current).map(clue => [clue.job.id, clue.signal, clue.locationMatched]), [
+    ['confirmed', 'confirmed', true], ['pending', 'review', false], ['historical', 'imported', true], ['progress', 'progress', true],
+  ])
+  assert.equal(JSON.stringify(records), before)
+  assert.equal(jobApplicationSignal(current, attempts.get(current.id)), undefined)
+  assert.equal(isUnreviewedOpportunity(current, undefined), true)
+  assert.deepEqual(find(sampled('none', 'boss', { title: 'ERP 实施顾问（不同岗位）' })), [])
+})
+
+test('提醒包含今天与逾期，不把已归档岗位重新列为待办', () => {
+  const today = '2026-11-28'
+  const work = [
+    { ...job('today'), stage: 'interview', followUp: today },
+    { ...job('future'), stage: 'applied', followUp: '2026-11-29' },
+    { ...job('late'), stage: 'saved', followUp: '2026-11-25' },
+    { ...job('closed'), stage: 'closed', followUp: '2026-11-26' },
+  ]
+  assert.deepEqual(jobQueue(work, today).map(x => x.id), ['late', 'today'])
+  assert.deepEqual(jobQueue([{ ...job('inbox'), followUp: today }], today).map(x => x.id), ['inbox'])
+})
+
+test('示例保留可筛选的岗位和简历，不生成招聘方记录', () => {
+  const demo = exampleWorkspace(new Date(NOW))
+  assert.equal(demo.jobs.length, 5)
+  assert.equal(demo.resumes.length, 1)
+  assert.deepEqual(demo.openings, [])
+  assert.deepEqual(demo.candidates, [])
+})
+
+test('简历文案只复用用户填写的经历，未填写则提示，不编造匹配', () => {
+  assert.equal(buildPitch(job('a'), undefined), '')
+  const text = buildPitch(job('a'), { name: '平台版', target: '平台研发', skills: 'Go, SQL', summary: '参与内部服务开发', evidence: '在本地验证一条 SQL 报表链路', id: 'r' })
+  assert.match(text, /示例公司.*后端工程师/)
+  assert.match(text, /在本地验证一条 SQL 报表链路/)
+  assert.doesNotMatch(text, /\d+年|提升|精通/)
+  assert.equal(safeCopyText('  \n '), '')
+})
+
+test('简历证据对照去重，分开标记存在和缺少关键字线索', () => {
+  const role = job('skills', { skills: 'SQL、java、Java、Redis' })
+  const resume = { id: 'r', skills: 'JavaScript', summary: '用 SQL 整理报表', evidence: '维护 Redis 缓存' }
+  assert.deepEqual(resumeEvidence(role, resume), [
+    { skill: 'SQL', found: true }, { skill: 'Java', found: false }, { skill: 'Redis', found: true },
+  ])
+  assert.deepEqual(resumeEvidence(job('unknown'), resume), [])
+})
+
+test('简历核对按实际版本内容，不清除已核对岗位和既有跟进', () => {
+  const resume = { id: 'sample', name: '材料版', target: '实施', summary: '负责实施', skills: 'SQL', evidence: '核对数据' }
+  assert.equal(sameResumeMaterial(resume, { ...resume }), true)
+  assert.equal(sameResumeMaterial(resume, undefined), false)
+  assert.equal(sameResumeMaterial(undefined, undefined), true)
+  for (const key of Object.keys(resume)) assert.equal(sameResumeMaterial(resume, { ...resume, [key]: '已改' }), false, key)
+  const original = { ...job('a'), resumeId: resume.id, prep: ['confirmed', 'reviewed', 'tailored'],
+    stage: 'interview', note: '既有跟进', interviews: [round('a1')] }
+  assert.deepEqual(resetJobResumePrep(original), { ...original, prep: ['confirmed'] })
+  assert.deepEqual(resetJobResumePrep(original, ''), { ...original, resumeId: '', prep: ['confirmed'] })
+})
+
+test('备份可往返；损坏、未来版本、重复 ID、非法地址及悬挂招聘关系被拒绝', () => {
+  const state = { ...emptyWorkspace(), jobs: [job('a')] }
+  assert.deepEqual(parseWorkspace(JSON.stringify(state)), state)
+  assert.throws(() => parseWorkspace('{invalid'), /读取/)
+  assert.throws(() => parseWorkspace(JSON.stringify({ ...state, version: 2 })), /版本/)
+  assert.throws(() => parseWorkspace(JSON.stringify({ ...state, jobs: [job('a'), job('a')] })), /重复/)
+  assert.throws(() => parseWorkspace(JSON.stringify({ ...state, jobs: [{ ...job('a'), url: 'javascript:1' }] })), /格式/)
+  assert.throws(() => parseWorkspace(JSON.stringify({ ...state, jobs: [{ ...job('a'), followUp: '2026-02-30' }] })), /格式/)
+  assert.throws(() => parseWorkspace(JSON.stringify({ ...state, candidates: [
+    { id: 'person', openingId: 'absent', alias: '候选人 A', source: '', stage: 'new', followUp: '', evidence: '', updatedAt: NOW },
+  ] })), /不存在/)
+})
+
+test('旧备份不丢备注，新面试记录往返并拒绝无效日期、时间和重复轮次', () => {
+  const old = { ...emptyWorkspace(), jobs: [{ ...job('old'), note: '已有投递备注' }] }
+  assert.deepEqual(parseWorkspace(JSON.stringify(old)), old)
+  const read = interviews => parseWorkspace(JSON.stringify({ ...old, jobs: [{ ...old.jobs[0], interviews }] }))
+  const records = [round('a'), round('b', { reschedules: [{ date: '2026-11-27', time: '15:30' }] })]
+  assert.deepEqual(read(records).jobs[0].interviews, records)
+  for (const bad of [null, [round('a', { date: '2026-02-30' })], [round('a', { time: '24:00' })],
+    [round('a'), round('a')], [round('a', { reschedules: [{ date: '', time: '' }] })]]) {
+    assert.throws(() => read(bad), /格式/)
+  }
+})
+
+test('人工留痕允许旧备份和已删除岗位的历史，但拒绝重复、假回执和非法日期', () => {
+  const old = { ...emptyWorkspace(), jobs: [{ ...job('a'), sourceApplied: true }] }
+  assert.deepEqual(parseWorkspace(JSON.stringify(old)), old)
+  const archivedHistory = { ...old, jobs: [], manualActions: [manual()] }
+  assert.deepEqual(parseWorkspace(JSON.stringify(archivedHistory)), archivedHistory)
+  for (const invalid of [null, [manual(), manual({ result: 'review' })], [manual({ day: '2026-02-30' })],
+    [manual({ channel: 'unknown' })], [manual({ result: 'platform_success' })], [manual({ arbitrary: 'extra field' })]]) {
+    assert.throws(() => parseWorkspace(JSON.stringify({ ...old, manualActions: invalid })), /格式|重复/)
+  }
+})
+
+test('V1 旧备份仍可读，只允许在已确认投递上保留有效回复日期', () => {
+  const legacy = { ...emptyWorkspace(), jobs: [job('a')], manualActions: [manual()] }
+  assert.deepEqual(parseWorkspace(JSON.stringify(legacy)), legacy)
+  const read = manualActions => parseWorkspace(JSON.stringify({ ...legacy, manualActions }))
+  const replied = manual({ replyOn: '2026-11-29' })
+  assert.deepEqual(read([replied]).manualActions, [replied])
+  for (const invalid of [
+    manual({ replyOn: '' }), manual({ replyOn: null }), manual({ replyOn: '2026-11-27' }),
+    manual({ day: '2026-02-21', replyOn: '2026-02-30' }),
+    { ...replied, kind: 'greeting' }, { ...replied, result: 'review' }, { ...replied, result: 'failed' },
+    { ...replied, replyText: '不应导入聊天正文' },
+  ]) assert.throws(() => read([invalid]), /格式/)
+  assert.throws(() => read([replied, manual()]), /重复/)
+})
+
+test('回复仅关联指定的本人确认投递，可更正和清除，不覆盖其他窗口的结果', () => {
+  const today = '2026-12-01'
+  const target = manual()
+  const other = manual({ channel: 'official' })
+  const data = { ...emptyWorkspace(), jobs: [job('a')], manualActions: [target, other] }
+  for (const invalid of ['2026-11-27', '2026-11-31', '2026-12-02']) {
+    assert.throws(() => saveManualReply(data, target, invalid, today), /回复日期/)
+  }
+  for (const excluded of [manual({ result: 'review' }), manual({ result: 'failed' }), manual({ kind: 'greeting' })]) {
+    assert.throws(() => saveManualReply({ ...data, manualActions: [excluded] }, excluded, today, today), /本人确认投递/)
+  }
+  assert.throws(() => saveManualReply({ ...data, jobs: [] }, target, today, today), /本人确认投递/)
+  const added = saveManualReply(data, target, target.day, today)
+  assert.equal(added.jobs, data.jobs)
+  assert.deepEqual(added.manualActions, [{ ...target, replyOn: target.day }, other])
+  assert.equal(saveManualReply(added, target, target.day, today), added)
+  assert.throws(() => saveManualReply(added, target, today, today), /已在别处更新/)
+  const corrected = saveManualReply(added, added.manualActions[0], today, today)
+  assert.deepEqual(corrected.manualActions, [{ ...target, replyOn: today }, other])
+  assert.deepEqual(saveManualReply(corrected, corrected.manualActions[0], '', today), data)
+})
+
+test('已关联回复的投递不会被移到其他日期、渠道或类型，更新版本标签时保留回复', () => {
+  const today = '2026-11-29'
+  const target = manual({ replyOn: today })
+  const data = { ...emptyWorkspace(), jobs: [job('a')], manualActions: [target] }
+  const signature = manualActionKey(target)
+  for (const change of [{ day: today }, { channel: 'email' }, { kind: 'greeting' }, { result: 'failed' }]) {
+    assert.throws(() => saveManualAction(data, 'a', { ...target, ...change }, today, signature), /先清除回复日期/)
+  }
+  const updated = saveManualAction(data, 'a', { ...target, resumeLabel: '新标签' }, today, signature)
+  assert.deepEqual(updated.manualActions, [{ ...target, resumeLabel: '新标签' }])
+  assert.deepEqual(parseWorkspace(JSON.stringify(updated)), updated)
+})
+
+test('备份中的面试来源必须是同一岗位的一条已登记回复的投递', () => {
+  const replied = manual({ replyOn: '2026-11-28' })
+  const link = manualActionKey(replied)
+  const read = (applicationKey, actions = [replied]) => parseWorkspace(JSON.stringify({
+    ...emptyWorkspace(), jobs: [{ ...job('a'), interviews: [round('a1', { applicationKey })] }], manualActions: actions,
+  }))
+  assert.equal(read(undefined).jobs[0].interviews[0].applicationKey, undefined)
+  assert.equal(read(link).jobs[0].interviews[0].applicationKey, link)
+  for (const invalid of ['', null, manualActionKey(manual({ channel: 'other' }))]) {
+    assert.throws(() => read(invalid), /格式|关联/)
+  }
+  for (const actions of [[], [manual()], [manual({ result: 'review' })]]) assert.throws(() => read(link, actions), /关联/)
+  const different = manual({ jobId: 'other', replyOn: '2026-11-28' })
+  assert.throws(() => read(manualActionKey(different), [different]), /关联/)
+})
+
+test('关联已有轮次不新增面试、不改岗位状态，改期保留关联，解除不删原记录', () => {
+  const today = '2026-11-29'
+  const sent = manual({ replyOn: today })
+  const another = manual({ channel: 'official', replyOn: today })
+  const first = round('first', { result: '原面试结果' })
+  const second = round('second')
+  const data = { ...emptyWorkspace(), jobs: [{ ...job('a'), stage: 'saved', note: '原岗位备注', interviews: [first, second] }],
+    manualActions: [sent, another] }
+  const key = manualActionKey(sent)
+  const bound = setInterviewApplication(data, 'a', 'second', key)
+  assert.deepEqual(bound.jobs[0], { ...data.jobs[0], interviews: [first, { ...second, applicationKey: key }] })
+  assert.equal(bound.manualActions, data.manualActions)
+  assert.equal(setInterviewApplication(bound, 'a', 'second', key), bound)
+  assert.throws(() => setInterviewApplication(bound, 'a', 'second', manualActionKey(another)), /关联已改变/)
+  assert.throws(() => setInterviewApplication(data, 'a', 'missing', key), /轮次/)
+  assert.throws(() => setInterviewApplication({ ...data, manualActions: [manual()] }, 'a', 'second', key), /已有回复/)
+  assert.throws(() => saveManualReply(bound, sent, '', today), /先解除/)
+  const moved = saveInterview(bound.jobs[0], { ...second, date: today, time: '15:30' })
+  assert.equal(moved.interviews[1].applicationKey, key)
+  assert.deepEqual(moved.interviews[1].reschedules, [{ date: second.date, time: second.time }])
+  const unlinked = setInterviewApplication(bound, 'a', 'second', '', key)
+  assert.deepEqual(unlinked, data)
+  assert.deepEqual(saveManualReply(unlinked, sent, '', today).manualActions, [manual(), another])
+})
+
+test('重复提交只保留一条，允许核实后更正，不改投递进度或岗位备注', () => {
+  const today = '2026-11-28'
+  const initial = { ...emptyWorkspace(), jobs: [{ ...job('a'), note: '原有备注' }] }
+  const pending = saveManualAction(initial, 'a', manual({ result: 'review' }), today)
+  assert.equal(manualDaily(pending.manualActions, today).total.applications, 0)
+  const saved = saveManualAction(pending, 'a', manual(), today)
+  assert.equal(saved.manualActions.length, 1)
+  assert.equal(saveManualAction(saved, 'a', manual(), today), saved)
+  assert.deepEqual(saved.jobs, initial.jobs)
+  assert.equal(manualDaily(saved.manualActions, today).total.applications, 1)
+  const corrected = saveManualAction(saved, 'a', manual({ day: '2026-11-27' }), today, manualActionKey(saved.manualActions[0]))
+  assert.equal(manualDaily(corrected.manualActions, today).total.applications, 0)
+  assert.equal(manualDaily(corrected.manualActions, '2026-11-27').total.applications, 1)
+  assert.throws(() => saveManualAction(saved, 'a', manual({ day: '2026-11-29' }), today), /晚于/)
+})
+
+test('快捷登记不会替换已确认的操作或抹掉使用过的版本，手动更正仍可撤回', () => {
+  const today = '2026-11-28'
+  const jobEntry = { ...job('a'), note: '已有投递准备' }
+  const original = saveManualAction({ ...emptyWorkspace(), jobs: [jobEntry] }, 'a', manual(), today)
+  const existing = original.manualActions[0]
+  assert.equal(saveManualAction(original, 'a', manual({ resumeLabel: '' }), today), original)
+  for (const updates of [{ result: 'review' }, { result: 'failed' }, { resumeLabel: '另一份简历' }]) {
+    assert.throws(() => saveManualAction(original, 'a', manual(updates), today), /原记录.*更正/)
+  }
+  const corrected = saveManualAction(original, 'a', manual({ result: 'review' }), today, manualActionKey(existing))
+  assert.deepEqual(corrected.manualActions, [{ ...existing, result: 'review' }])
+  assert.equal(corrected.jobs, original.jobs)
+  assert.deepEqual(manualDaily(corrected.manualActions, today).total, { greetings: 0, applications: 0, failed: 0, review: 1 })
+})
+
+const versionA = 'rv_abcdef01-0000-4000-8000-000000000001_abcdef01-0000-4000-8000-000000000002'
+const versionB = 'rv_abcdef01-0000-4000-8000-000000000001_abcdef01-0000-4000-8000-000000000003'
+const versionSnapshot = (id, name) => ({ id, name, target: '', summary: '', skills: '', evidence: '' })
+
+test('实际投递显式关联核对版：不按名称猜、不复制正文、不覆盖已有选择', () => {
+  const today = '2026-11-28'
+  const version = { ...versionSnapshot(versionA, '真实的核对版'), summary: '不应写进投递操作的简历正文' }
+  const other = versionSnapshot(versionB, '另一个核对版')
+  const initial = { ...emptyWorkspace(), jobs: [job('a')], resumes: [version, other, versionSnapshot('manual', version.name)] }
+  const named = saveManualAction(initial, 'a', manual({ resumeLabel: version.name }), today)
+  assert.equal(Object.hasOwn(named.manualActions[0], 'resumeVersionId'), false)
+  const bound = saveManualAction(initial, 'a', manual({ resumeLabel: '无权替换绑定名称', resumeVersionId: version.id }), today)
+  assert.equal(bound.manualActions[0].resumeVersionId, version.id)
+  assert.equal(bound.manualActions[0].resumeLabel, version.name)
+  assert.doesNotMatch(JSON.stringify(bound.manualActions), /不应写进投递|无权替换/)
+  assert.equal(bound.jobs, initial.jobs)
+  assert.deepEqual(parseWorkspace(JSON.stringify(bound)), bound)
+  const original = bound.manualActions[0]
+  const actionKey = manualActionKey(original)
+  assert.equal(saveManualAction(bound, 'a', manual({ resumeLabel: '' }), today), bound)
+  assert.throws(() => saveManualAction(bound, 'a', manual({ resumeVersionId: other.id }), today), /原记录.*更正/)
+  assert.throws(() => saveManualAction(named, 'a', manual({ resumeVersionId: version.id }), today), /原记录.*更正/)
+  assert.throws(() => saveManualAction(bound, 'a', manual({ resumeVersionId: other.id }), today, actionKey, named.manualActions[0]), /别处.*更新/)
+  const withReply = saveManualReply(bound, original, today, today)
+  const savedReply = withReply.manualActions[0]
+  const changed = saveManualAction(withReply, 'a', manual({ resumeVersionId: other.id }), today, actionKey, savedReply)
+  assert.equal(changed.manualActions[0].resumeVersionId, other.id)
+  assert.equal(changed.manualActions[0].replyOn, today)
+  const withoutSnapshots = { ...changed, resumes: [] }
+  assert.deepEqual(parseWorkspace(JSON.stringify(withoutSnapshots)), withoutSnapshots)
+  assert.equal(saveManualAction(withoutSnapshots, 'a', manual({ resumeVersionId: other.id }), today, actionKey), withoutSnapshots)
+  const unbound = saveManualAction(changed, 'a', manual({ resumeLabel: other.name }), today, actionKey, changed.manualActions[0])
+  assert.equal(unbound.manualActions[0].resumeLabel, other.name)
+  assert.equal(Object.hasOwn(unbound.manualActions[0], 'resumeVersionId'), false)
+  assert.equal(unbound.manualActions[0].replyOn, today)
+  for (const change of [{ resumeVersionId: 'manual' }, { resumeVersionId: `${versionA}x` }, { resumeVersionId: null },
+    { resumeVersionId: versionA, kind: 'greeting' }, { resumeVersionId: versionA, result: 'review' }]) {
+    assert.throws(() => saveManualAction(initial, 'a', manual(change), today), /核对版/)
+    assert.throws(() => parseWorkspace(JSON.stringify({ ...initial, manualActions: [manual(change)] })), /人工操作记录格式/)
+  }
+  assert.throws(() => saveManualAction({ ...initial, resumes: [] }, 'a', manual({ resumeVersionId: versionA }), today), /不在当前工作台/)
+})
+
+test('从复盘补记只更新指定投递的版本，不动历史标题、回复和面试', () => {
+  const today = '2026-11-28'
+  const target = manual({ day: '2026-11-27', channel: 'email', resumeLabel: '旧手填名称' })
+  const other = manual({ day: target.day, channel: 'boss', resumeLabel: target.resumeLabel })
+  const key = manualActionKey(target)
+  const sameRowWithReply = { ...target, replyOn: today }
+  const original = { ...emptyWorkspace(), jobs: [{ ...job('a', { title: '更新后的岗位名' }), stage: 'closed', interviews: [
+    round('one', { applicationKey: key }),
+  ] }], resumes: [versionSnapshot(versionA, '核对 A'), versionSnapshot(versionB, '核对 B')], manualActions: [other, sameRowWithReply] }
+  const finished = attributeManualResumeVersion(original, target, versionB, today)
+  const expected = { ...sameRowWithReply, resumeLabel: '核对 B', resumeVersionId: versionB }
+  assert.deepEqual(finished, { ...original, manualActions: [other, expected] })
+  assert.equal(finished.jobs, original.jobs)
+  assert.equal(manualActionKey(finished.manualActions[1]), key)
+  assert.deepEqual(parseWorkspace(JSON.stringify(finished)), finished)
+  const recap = manualWeeklyReview(finished.manualActions, finished.jobs, today)
+  assert.deepEqual(recap.resumeOutcomes.unlinked, [other])
+  assert.deepEqual(recap.resumeOutcomes.versions[0].applications, [{ row: expected, replied: true, interviewed: true }])
+  assert.throws(() => attributeManualResumeVersion(finished, target, versionA, today), /已变更/)
+  for (const changed of [[other], [other, { ...target, result: 'review' }], [other, { ...target, kind: 'greeting' }]]) {
+    assert.throws(() => attributeManualResumeVersion({ ...original, manualActions: changed }, target, versionA, today), /已变更/)
+  }
+  assert.throws(() => attributeManualResumeVersion({ ...original, manualActions: [{ ...target, resumeLabel: '已在别处更正' }] },
+    target, versionA, today), /别处.*更新/)
+  assert.throws(() => attributeManualResumeVersion({ ...original, jobs: [] }, target, versionA, today), /已被移除/)
+  assert.throws(() => attributeManualResumeVersion({ ...original, resumes: [] }, target, versionA, today), /不在当前工作台/)
+  assert.throws(() => attributeManualResumeVersion(original, target, '', today), /选择/)
+  assert.throws(() => attributeManualResumeVersion(original, target, 'manual', today), /核对版/)
+})
+
+test('日报只统计当天本人确认的打招呼和投递，分开渠道及待核实、失败状态', () => {
+  const today = '2026-11-28'
+  const imported = [{ ...job('a'), stage: 'applied', sourceApplied: true, appliedOn: today }]
+  assert.equal(manualDaily([], today).total.applications, 0)
+  let data = { ...emptyWorkspace(), jobs: imported }
+  for (const entry of [
+    manual(), manual({ kind: 'greeting' }), manual({ channel: 'official', resumeLabel: '' }),
+    manual({ channel: 'liepin', result: 'failed' }), manual({ channel: 'email', result: 'review' }),
+    manual({ day: '2026-11-27', channel: 'email' }),
+  ]) data = saveManualAction(data, 'a', entry, today)
+  const report = manualDaily(data.manualActions, today)
+  assert.deepEqual(report.total, { greetings: 1, applications: 2, failed: 1, review: 1 })
+  assert.deepEqual(report.channels.find(row => row.channel === 'boss'), {
+    channel: 'boss', greetings: 1, applications: 1, failed: 0, review: 0,
+  })
+  assert.equal(report.rows.length, 5)
+  assert.equal(manualDaily(data.manualActions, '2026-11-27').total.applications, 1)
+  const first = data.manualActions.find(row => row.day === today && row.channel === 'official')
+  assert.throws(() => saveManualAction(data, 'a', manual(), today, manualActionKey(first)), /已有/)
+})
+
+test('日报摘要只含选定日期和渠道计数，与岗位资料、其他日期隔离', () => {
+  const day = '2026-11-28'
+  const records = [
+    manual({ title: '个人岗位记录', company: '联络人 candidate@example.invalid', resumeLabel: '个人简历版本' }),
+    manual({ kind: 'greeting' }), manual({ channel: 'official', result: 'review' }), manual({ channel: 'email', result: 'failed' }),
+    manual({ day: '2026-11-27', channel: 'referral' }),
+  ]
+  assert.equal(manualDailySummary(day, manualDaily(records, day)), [
+    'Get Job 人工操作日报｜2026-11-28',
+    '合计：本人确认打招呼 1 · 本人确认投递 1 · 未成功 1 · 待核实 1',
+    'BOSS 直聘：本人确认打招呼 1 · 本人确认投递 1 · 未成功 0 · 待核实 0',
+    '企业官网：本人确认打招呼 0 · 本人确认投递 0 · 未成功 0 · 待核实 1',
+    '邮件：本人确认打招呼 0 · 本人确认投递 0 · 未成功 1 · 待核实 0',
+  ].join('\n'))
+})
+
+test('日报摘要明确标出无记录，不把无效日期当作可分享内容', () => {
+  const day = '2026-11-28'
+  const report = manualDaily([], day)
+  assert.equal(manualDailySummary(day, report), [
+    'Get Job 人工操作日报｜2026-11-28',
+    '合计：本人确认打招呼 0 · 本人确认投递 0 · 未成功 0 · 待核实 0',
+    '当天没有人工操作记录。',
+  ].join('\n'))
+  for (const invalid of ['', '2026-02-30', '2026-11-28\nhttps://example.invalid']) {
+    assert.equal(manualDailySummary(invalid, report), '')
+  }
+})
+
+test('待核实队列跨日期从早到晚，不收录已处理、归档或移除的记录', () => {
+  const recent = manual({ result: 'review' })
+  const older = manual({ result: 'review', day: '2026-11-25', channel: 'email' })
+  const archived = manual({ result: 'review', jobId: 'archived', day: '2026-11-25' })
+  const removed = manual({ result: 'review', jobId: 'removed', day: '2026-11-25' })
+  const finished = manual({ result: 'failed', channel: 'official' })
+  const records = [recent, archived, older, finished, removed]
+  assert.deepEqual(manualReviewQueue(records, [job('a'), { ...job('archived'), stage: 'closed' }]), [older, recent])
+  assert.deepEqual(manualDaily(records, older.day).rows, [archived, older, removed])
+})
+
+test('核实只更新精确的一条留痕，保留原日期、简历标签和岗位进度', () => {
+  const today = '2026-11-28'
+  const target = manual({ day: '2026-11-27', result: 'review', resumeLabel: '  旧版标签  ' })
+  const sameJob = { ...target, channel: 'official' }
+  const data = { ...emptyWorkspace(), jobs: [{ ...job('a'), stage: 'saved', note: '原进度' }], manualActions: [target, sameJob] }
+  const updated = resolveManualAction(data, manualActionKey(target), 'confirmed', today)
+  assert.equal(updated.jobs, data.jobs)
+  assert.deepEqual(updated.manualActions, [{ ...target, result: 'confirmed' }, sameJob])
+  assert.deepEqual(manualReviewQueue(updated.manualActions, updated.jobs), [sameJob])
+  assert.equal(manualDaily(updated.manualActions, target.day).total.applications, 1)
+  assert.equal(manualDaily(updated.manualActions, today).total.applications, 0)
+  assert.deepEqual(parseWorkspace(JSON.stringify(updated)), updated)
+})
+
+test('拒绝无明确结果以及已更正、改期、归档、移除或未来日期的操作', () => {
+  const today = '2026-11-28'
+  const target = manual({ result: 'review' })
+  const data = { ...emptyWorkspace(), jobs: [job('a')], manualActions: [target] }
+  const signature = manualActionKey(target)
+  for (const invalid of ['', 'review', 'platform_success']) {
+    assert.throws(() => resolveManualAction(data, signature, invalid, today), /选择/)
+  }
+  for (const stale of [
+    resolveManualAction(data, signature, 'failed', today),
+    { ...data, manualActions: [manual({ result: 'review', day: '2026-11-27' })] },
+    { ...data, jobs: [{ ...job('a'), stage: 'closed' }] },
+    { ...data, jobs: [] },
+  ]) assert.throws(() => resolveManualAction(stale, signature, 'confirmed', today), /已不在/)
+  assert.throws(() => resolveManualAction(data, signature, 'failed', '2026-11-27'), /日期/)
+})
+
+test('近 7 天复盘含两端日期、可跨年和闰月，沿用日报的结果与渠道口径', () => {
+  const today = '2027-01-02'
+  const records = [
+    manual({ day: '2026-12-26' }), manual({ day: '2026-12-27', kind: 'greeting' }),
+    manual({ day: '2026-12-30', result: 'failed' }), manual({ day: today, channel: 'official' }),
+    manual({ day: today, result: 'review' }), manual({ day: '2027-01-03', channel: 'email' }),
+  ]
+  const review = manualWeeklyReview(records, [job('a')], today)
+  assert.equal(review.start, '2026-12-27')
+  assert.deepEqual(review.total, { greetings: 1, applications: 1, failed: 1, review: 1 })
+  assert.deepEqual(review.channels, [
+    { channel: 'boss', greetings: 1, applications: 0, failed: 1, review: 1 },
+    { channel: 'official', greetings: 0, applications: 1, failed: 0, review: 0 },
+  ])
+  const empty = manualWeeklyReview([], [], '2024-03-01')
+  assert.deepEqual(empty, {
+    start: '2024-02-24', total: { greetings: 0, applications: 0, failed: 0, review: 0 }, channels: [], followUps: [], replies: [],
+    resumeOutcomes: { unlinked: [], versions: [] },
+  })
+  for (const invalid of ['', '2026-02-30']) assert.equal(manualWeeklyReview(records, [], invalid), null)
+})
+
+test('回复按首次收到日期进入复盘，和原投递的日期、渠道计数分开', () => {
+  const today = '2026-11-28'
+  const older = manual({ jobId: 'removed', day: '2026-11-17', replyOn: '2026-11-22', channel: 'email' })
+  const todayReply = manual({ day: '2026-11-26', replyOn: today })
+  const expired = manual({ day: '2026-11-16', replyOn: '2026-11-21' })
+  const future = manual({ day: '2026-11-25', replyOn: '2026-11-29', channel: 'official' })
+  const result = manualWeeklyReview([older, todayReply, expired, future], [job('a')], today)
+  assert.equal(result.total.applications, 2)
+  assert.deepEqual(result.replies, [todayReply, older])
+  assert.deepEqual(result.followUps.map(row => row.job.id), ['a'])
+})
+
+test('核对版复盘只按本期本人确认投递分组；同名分开，回复和未取消面试不重复计数', () => {
+  const today = '2026-11-28'
+  const sent = manual({ resumeVersionId: versionA, resumeLabel: '同名版', day: '2026-11-22', replyOn: '2026-11-23' })
+  const b = manual({ resumeVersionId: versionB, resumeLabel: '同名版', channel: 'email', replyOn: today })
+  const noReplyYet = manual({ resumeVersionId: versionA, resumeLabel: '同名版', channel: 'official', replyOn: '2026-11-30' })
+  const older = manual({ resumeVersionId: versionA, day: '2026-11-21', replyOn: '2026-11-22' })
+  const unlinked = manual({ resumeLabel: '同名版', channel: 'referral' })
+  const removed = manual({ jobId: 'removed', day: '2026-11-27', channel: 'email', resumeLabel: '' })
+  const selected = manualWeeklyReview([removed, sent, b, noReplyYet, older, unlinked,
+    manual({ day: '2026-11-21', channel: 'other' }), manual({ day: '2026-11-29', channel: 'other' }),
+    manual({ channel: 'other', kind: 'greeting' }), manual({ channel: 'other', result: 'failed' })], [{ ...job('a'), interviews: [
+    round('one', { date: '2026-12-02', applicationKey: manualActionKey(sent) }),
+    round('two', { state: 'completed', applicationKey: manualActionKey(sent) }),
+    round('cancelled', { state: 'cancelled', applicationKey: manualActionKey(b) }),
+  ] }], today)
+  assert.equal(selected.total.applications, 5)
+  assert.equal(selected.replies.includes(older), true)
+  assert.deepEqual(selected.resumeOutcomes.unlinked, [unlinked, removed])
+  assert.deepEqual(selected.resumeOutcomes.versions.map(entry => [entry.versionId, entry.label, entry.applications.length, entry.replyCount, entry.interviewCount]), [
+    [versionA, '同名版', 2, 1, 1], [versionB, '同名版', 1, 1, 0],
+  ])
+  assert.deepEqual(selected.resumeOutcomes.versions[0].applications.map(item => [item.row, item.replied, item.interviewed]), [
+    [noReplyYet, false, false], [sent, true, true],
+  ])
+})
+
+test('复盘只为本人确认投递的岗位推荐跟进，到期优先且每个岗位只列一次', () => {
+  const today = '2026-11-28'
+  const jobs = [
+    job('no-plan'), { ...job('today'), followUp: today }, { ...job('overdue'), followUp: '2026-11-26' },
+    { ...job('cancelled'), interviews: [round('cancelled', { state: 'cancelled' })] },
+    { ...job('scheduled'), interviews: [round('scheduled')] },
+    { ...job('future'), followUp: '2026-11-29' }, { ...job('interview'), stage: 'interview' },
+    { ...job('offer'), stage: 'offer' }, { ...job('archived'), stage: 'closed' },
+    { ...job('legacy'), sourceApplied: true, stage: 'applied', appliedOn: today },
+    job('greeted'), job('pending'), job('failed'),
+  ]
+  const attempt = (jobId, extras = {}) => manual({ jobId, ...extras })
+  const records = [
+    attempt('no-plan', { day: '2026-11-27', channel: 'official' }),
+    attempt('no-plan', { day: '2026-11-24' }), attempt('no-plan', { day: '2026-11-27', channel: 'email' }),
+    attempt('cancelled', { day: '2026-11-22' }), attempt('today'), attempt('overdue', { day: '2026-11-24' }),
+    ...['scheduled', 'future', 'interview', 'offer', 'archived', 'removed'].map(id => attempt(id)),
+    attempt('greeted', { kind: 'greeting' }), attempt('pending', { result: 'review' }), attempt('failed', { result: 'failed' }),
+  ]
+  const review = manualWeeklyReview(records, jobs, today)
+  assert.deepEqual(review.followUps.map(item => [item.job.id, item.day, item.channels]), [
+    ['overdue', '2026-11-24', ['boss']], ['today', today, ['boss']],
+    ['cancelled', '2026-11-22', ['boss']], ['no-plan', '2026-11-27', ['email', 'official']],
+  ])
+  assert.deepEqual(review.total, { greetings: 1, applications: 12, failed: 1, review: 1 })
+})
+
+test('已投未安排跟进跨越七天，聚合最近真实投递且排除已有日期或后续进度', () => {
+  const today = '2026-11-28'
+  const ready = job('older')
+  const jobs = [ready, job('recent'), job('future-record'), job('pending'), job('greeted'),
+    { ...job('source-only'), sourceApplied: true }, { ...job('dated'), followUp: '2026-11-21' },
+    { ...job('future-plan'), followUp: '2026-12-01' }, { ...job('archive'), stage: 'closed' },
+    { ...job('offered'), stage: 'offer' }, { ...job('interview'), stage: 'interview' },
+    { ...job('round'), interviews: [round('scheduled')] }]
+  const records = [
+    manual({ jobId: ready.id, day: '2026-11-12', channel: 'liepin' }),
+    manual({ jobId: ready.id, day: '2026-11-16', channel: 'official' }),
+    manual({ jobId: ready.id, day: '2026-11-16', channel: 'email' }),
+    manual({ jobId: ready.id, result: 'failed' }), manual({ jobId: 'future-record', day: '2026-11-29' }),
+    manual({ jobId: 'pending', result: 'review' }), manual({ jobId: 'greeted', kind: 'greeting' }),
+    ...['recent', 'dated', 'future-plan', 'archive', 'offered', 'interview', 'round', 'missing'].map(jobId => manual({ jobId })),
+  ]
+  const backlog = manualUnscheduledFollowUps(records, jobs, today)
+  assert.deepEqual(backlog.map(({ job: candidate, day, channels }) => [candidate.id, day, channels]), [
+    [ready.id, '2026-11-16', ['email', 'official']], ['recent', today, ['boss']],
+  ])
+  assert.deepEqual(manualWeeklyReview(records, jobs, today).followUps.map(item => item.job.id), ['dated', 'recent'])
+  assert.deepEqual(manualUnscheduledFollowUps(records, [{ ...ready, followUp: today }, ...jobs.slice(1)], today)
+    .map(item => item.job.id), ['recent'])
+  assert.deepEqual(manualUnscheduledFollowUps(records, jobs, ''), [])
+})
+
+test('改期保留旧时间，两轮面试不覆盖岗位进度，编辑岗位也保留记录', () => {
+  const original = { ...job('a'), stage: 'interview', note: '旧备注', followUp: '2026-12-01' }
+  const first = saveInterview(original, round('earlier'))
+  const feedback = saveInterview(first, round('second', { date: '2026-12-02', time: '' }))
+  const moved = saveInterview(feedback, round('earlier', { date: '2026-11-30', time: '09:00', result: '已另约' }))
+  assert.equal(moved.stage, original.stage)
+  assert.equal(moved.note, original.note)
+  assert.equal(moved.followUp, original.followUp)
+  assert.deepEqual(moved.interviews[0].reschedules, [{ date: '2026-11-28', time: '14:30' }])
+  assert.equal(moved.interviews[1].id, 'second')
+  assert.deepEqual(updateJobDetails([moved], 'a', { ...moved, title: '新标题' })[0].interviews, moved.interviews)
+  assert.equal(saveInterview(moved, round('earlier', {
+    date: '2026-11-30', time: '09:00', state: 'awaiting', result: '已结束',
+  })).interviews[0].reschedules.length, 1)
+})
+
+test('从回复新建面试只追加一轮并关联精确投递，不改进度、备注、原面试或其他岗位', () => {
+  const previous = round('old', { label: '原安排', date: '2026-11-27' })
+  const target = { ...job('a'), stage: 'saved', note: '原岗位备注', followUp: '2026-12-03', interviews: [previous] }
+  const source = manual({ replyOn: '2026-11-28' })
+  const other = job('b')
+  const input = { ...emptyWorkspace(), jobs: [target, other], manualActions: [source, manual({ jobId: 'b', channel: 'email' })] }
+  const newRound = round('from-reply', { label: '业务一面', date: '2026-12-02', time: '15:00' })
+  const updated = addInterviewFromReply(input, source, newRound)
+  const expected = { ...target, interviews: [previous, { ...newRound, applicationKey: manualActionKey(source) }] }
+  assert.deepEqual(updated, { ...input, jobs: [expected, other] })
+  assert.deepEqual(parseWorkspace(JSON.stringify(updated)), updated)
+  assert.deepEqual(interviewAgenda(updated.jobs, '2026-11-28').upcoming.map(item => item.round.id), ['from-reply'])
+  assert.throws(() => addInterviewFromReply(updated, source, newRound), /未重复保存/)
+  assert.throws(() => addInterviewFromReply(updated, source, { ...newRound, id: 'duplicate', label: ' 业务一面 ' }), /已有同名同时间/)
+  assert.equal(updated.jobs[0].interviews.length, 2)
+})
+
+test('从回复新建面试拒绝撤销、改期过的来源、跨岗位、归档和无日期，不留下半条面试', () => {
+  const target = job('a')
+  const source = manual({ replyOn: '2026-11-28' })
+  const next = round('new')
+  const input = { ...emptyWorkspace(), jobs: [target, job('b')], manualActions: [source] }
+  for (const row of [{ ...source, replyOn: undefined }, { ...source, replyOn: '2026-11-29' },
+    { ...source, result: 'review' }, { ...source, jobId: 'b' }]) {
+    assert.throws(() => addInterviewFromReply({ ...input, manualActions: [row] }, source, next), /回复已在别处更新或无法找到/)
+  }
+  for (const jobs of [[], [{ ...target, stage: 'closed' }]]) {
+    assert.throws(() => addInterviewFromReply({ ...input, jobs }, source, next), /移除或归档/)
+  }
+  assert.throws(() => addInterviewFromReply(input, source, { ...next, date: '' }), /有效日期/)
+  assert.deepEqual(input.jobs, [target, job('b')])
+  assert.deepEqual(input.manualActions, [source])
+})
+
+test('面试提醒分开近期、超期未更新和待回复，不推断取消或归档的面试', () => {
+  let tracked = job('tracked')
+  for (const item of [
+    round('today', { time: '09:00' }), round('late-day', { time: '18:00' }),
+    round('missed', { date: '2026-11-26' }), round('reply', { state: 'awaiting', followUp: '2026-11-27' }),
+    round('done', { state: 'completed' }), round('cancelled', { state: 'cancelled' }),
+  ]) tracked = saveInterview(tracked, item)
+  const agenda = interviewAgenda([tracked, { ...tracked, id: 'archive', stage: 'closed' }], '2026-11-28')
+  assert.deepEqual(agenda.upcoming.map(item => item.round.id), ['today', 'late-day'])
+  assert.deepEqual(agenda.overdue.map(item => item.round.id), ['missed'])
+  assert.deepEqual(agenda.awaiting.map(item => item.round.id), ['reply'])
+})
+
+test('本机导入只构造回环地址和专用只读历史入口', () => {
+  assert.equal(localListUrl('http://127.0.0.1:9527', 'boss'), 'http://127.0.0.1:9527/api/workspace/history/boss?page=1&size=60')
+  assert.throws(() => localListUrl('http://localhost.example.com', 'boss'), /本机/)
+  assert.throws(() => localListUrl('https://example.com', 'liepin'), /本机/)
+  assert.throws(() => localListUrl('http://localhost/other', 'boss'), /本机/)
+})
+
+test('四个平台历史按统一字段导入，保留长 ID 与来源线索，不复制联系人', () => {
+  const samples = {
+    boss: { id: '23', title: '岗位 A', company: '甲公司', description: '负责数据质量', sourceApplied: false, hrName: '不应复制' },
+    liepin: { id: '9007199254740993', title: '岗位 B', company: '乙公司', salary: '20-30K', sourceApplied: true, hrName: '不应复制' },
+    '51job': { id: '23', title: '岗位 C', company: '丙公司', url: 'javascript:1', sourceApplied: true },
+    zhilian: { id: '23', title: '岗位 D', company: '丁公司', sourceApplied: 'true' },
+  }
+  for (const [source, row] of Object.entries(samples)) {
+    const result = readPlatformJobs(source, { available: true, items: [row, { id: null }], total: 88 }, NOW)
+    assert.equal(result.jobs.length, 1)
+    assert.equal(result.skipped, 1)
+    assert.equal(result.total, 88)
+    assert.equal(result.jobs[0].id, `${source}:${row.id}`)
+    assert.equal(result.jobs[0].stage, ['liepin','51job'].includes(source) ? 'applied' : 'inbox')
+    assert.equal(result.jobs[0].appliedOn, '')
+    assert.equal(result.jobs[0].url, '')
+    assert.equal(JSON.stringify(result.jobs).includes('不应复制'), false)
+  }
+  assert.deepEqual(readPlatformJobs('boss', { available: false, items: [], total: 0 }, NOW),
+    { available: false, jobs: [], skipped: 0, total: 0 })
+  assert.throws(() => readPlatformJobs('boss', { available: false, items: [samples.boss] }, NOW), /格式/)
+  assert.throws(() => readPlatformJobs('boss', { error: 'offline' }, NOW), /格式/)
+})
+
+test('来源岗位只提取可查看的显式技能，准备材料时区分已有与缺失线索', () => {
+  const row = { title: '数据质量工程师', company: '示例公司', location: '深圳', salary: '22-30K' }
+  const description = '岗位：不能覆盖标题\n薪资：99K\n技能关键词：Java、SQL、Airflow\n技能：不能替换首个标签'
+  const { jobs: [explicit, prose, clipped] } = readPlatformJobs('boss', { available: true, items: [
+    { ...row, id: '31', description },
+    { ...row, id: '32', description: '维护使用 Java 和 SQL 编写的检查。' },
+    { ...row, id: '33', description: `${'甲'.repeat(3990)}\n技能：Java、SQL` },
+  ] }, NOW)
+  assert.equal(explicit.description, description)
+  assert.equal(explicit.title, row.title)
+  assert.equal(explicit.salary, row.salary)
+  assert.equal(explicit.skills, 'Java、SQL、Airflow')
+  assert.deepEqual(resumeEvidence(explicit, { skills: 'Java、SQL', summary: '', evidence: '' }), [
+    { skill: 'Java', found: true }, { skill: 'SQL', found: true }, { skill: 'Airflow', found: false },
+  ])
+  assert.equal(prose.skills, '')
+  assert.equal(clipped.skills, '')
+})
+
+test('采用核对版本保留来源身份，不复制原件和联系字段', () => {
+  const sourceId = 'abcdef01-0000-4000-8000-000000000001'
+  const versionId = 'abcdef01-0000-4000-8000-000000000002'
+  const input = {
+    id: versionId, label: '合成岗位版', createdAt: Date.parse(NOW),
+    fields: { fullName: '合成姓名', email: 'fixture@example.invalid', phone: '012345678', target: '后端工程师', skills: 'SQL', evidence: '验证示例接口' },
+  }
+  const written = adoptReviewedVersion(emptyWorkspace(), sourceId, input)
+  assert.deepEqual(reviewedSource(written.resumes[0].id), { sourceId, versionId })
+  assert.deepEqual(parseWorkspace(JSON.stringify(written)), written)
+  assert.doesNotMatch(JSON.stringify(written), /fixture@example|012345678|合成姓名|original/)
+  assert.equal(written.resumes[0].evidence, '项目：验证示例接口')
+  assert.equal(adoptReviewedVersion(written, sourceId, input), written)
+  assert.throws(() => adoptReviewedVersion(written, 'bad-source', input), /来源/)
+  assert.throws(() => adoptReviewedVersion(written, sourceId, { ...input, id: sourceId }), /同名/)
+})
+
+test('岗位简历对照链接只带本机岗位与可核对简历 ID，不接收重复、无效或多余参数', () => {
+  const jobId = 'boss:123-erp'
+  const resumeId = 'rv_abcdef01-0000-4000-8000-000000000001_abcdef01-0000-4000-8000-000000000002'
+  assert.equal(jobAdviceHash(jobId, resumeId), `#job-advice?job=boss%3A123-erp&resume=${resumeId}`)
+  assert.deepEqual(readJobAdviceHash(jobAdviceHash(jobId, resumeId)), { kind: 'job', jobId, resumeId })
+  assert.deepEqual(readJobAdviceHash(jobAdviceHash(jobId, 'hand-edited')), { kind: 'job', jobId, resumeId: '' })
+  assert.equal(jobAdviceHash('x&job=y'), '')
+  assert.equal(readJobAdviceHash('#offer-decision'), null)
+  for (const hash of ['#job-advice', '#job-advice?job=', `#job-advice?resume=${resumeId}`, '#job-advice?job=x&job=y',
+    '#job-advice?job=x&redirect=https%3A%2F%2Fexample.invalid', '#job-advice?job=x&resume=hand-edited',
+    `#job-advice?job=x&resume=${resumeId}&resume=${resumeId}`, `#job-advice?job=${'x'.repeat(530)}`]) {
+    assert.deepEqual(readJobAdviceHash(hash), { kind: 'invalid' }, hash)
+  }
+  assert.equal(readWorkspaceJobHash(workspaceJobHash(jobId)), jobId)
+  assert.equal(workspaceJobHash('external?job=x'), '#radar')
+  for (const hash of ['#radar', '#radar?job=x&job=y', '#radar?job=x&title=y', '#radar?job=%2Fother', '#today?job=x']) {
+    assert.equal(readWorkspaceJobHash(hash), '', hash)
+  }
+})
+
+test('Offer 链接只接收一个确切的本机岗位，不把通用入口或任何参数当作确认', () => {
+  const jobId = 'boss:offer-012'
+  const fragment = offerDecisionHash(jobId)
+  assert.equal(fragment, '#offer-decision?job=boss%3Aoffer-012')
+  assert.deepEqual(readOfferDecisionHash(fragment), { kind: 'job', jobId })
+  assert.equal(offerDecisionHash('x&job=other'), '#offer-decision')
+  for (const hash of ['', '#offer-decision', '#radar?job=x', jobAdviceHash(jobId)]) {
+    assert.equal(readOfferDecisionHash(hash), null, hash)
+  }
+  for (const hash of ['#offer-decision?', '#offer-decision?job=', '#offer-decision?job=%2Fother',
+    `${fragment}&job=other`, `${fragment}&confirmed=true`, `${fragment}&title=other`,
+    `#offer-decision?job=${'x'.repeat(101)}`, `#offer-decision?job=${'%41'.repeat(190)}`]) {
+    assert.deepEqual(readOfferDecisionHash(hash), { kind: 'invalid' }, hash)
+  }
+})
+
+test('显式关联核对新版只更新目标岗位的材料，保护原版本、跟进与人工记录', () => {
+  const source = 'abcdef01-0000-4000-8000-000000000001'
+  const version = { id: 'abcdef01-0000-4000-8000-000000000002', label: 'ERP 核对版', createdAt: Date.parse(NOW),
+    fields: { skills: 'ERP、SQL', fullName: '合成人名', email: 'fixture@example.invalid' } }
+  const original = { id: 'baseline', name: '手工底稿', target: '', summary: '', skills: 'SQL', evidence: '' }
+  const target = { ...job('a', { description: '需要 ERP' }), stage: 'interview', note: '等待反馈', followUp: '2026-12-05',
+    resumeId: original.id, prep: ['confirmed', 'tailored', 'reviewed'], interviews: [round('first')] }
+  const state = { ...emptyWorkspace(), jobs: [target, job('b')], resumes: [original], manualActions: [manual()] }
+  const next = attachReviewedVersionToJob(state, target, source, version)
+  const id = next.resumes[0].id
+  assert.deepEqual(reviewedSource(id), { sourceId: source, versionId: version.id })
+  assert.deepEqual(next.jobs, [{ ...target, resumeId: id, prep: ['confirmed'] }, state.jobs[1]])
+  assert.deepEqual(next.manualActions, state.manualActions)
+  assert.deepEqual(next.resumes[1], original)
+  assert.doesNotMatch(JSON.stringify(next), /合成人名|fixture@example/)
+  assert.deepEqual(parseWorkspace(JSON.stringify(next)), next)
+  assert.equal(attachReviewedVersionToJob(next, next.jobs[0], source, version), next)
+  for (const observed of [{ ...target, title: '改了标题' }, { ...target, description: '改了岗位要求' },
+    { ...target, resumeId: 'another-resume' }]) {
+    assert.throws(() => attachReviewedVersionToJob({ ...state, jobs: [observed] }, target, source, version), /在别处变更/)
+  }
+  for (const jobs of [[], [{ ...target, stage: 'closed' }]]) {
+    assert.throws(() => attachReviewedVersionToJob({ ...state, jobs }, target, source, version), /移除或归档/)
+  }
+})
+
+test('跨标签页保存独立的跟进改动，拒绝覆盖同一字段，保留已登记的阶段日期', () => {
+  const opened = { ...job('a'), stage: 'saved', note: '最初的备注' }
+  const current = { ...opened, stage: 'applied', appliedOn: '2026-11-27', followUp: '2026-12-07', resumeId: 'new' }
+  const draft = { ...opened, note: '当前标签页的新备注' }
+  assert.deepEqual(mergeJobProgress(current, opened, draft, '2026-11-28'), { ...current, note: draft.note })
+  assert.deepEqual(mergeJobProgress(opened, opened, { ...opened, stage: 'applied' }, '2026-11-28'),
+    { ...opened, stage: 'applied', appliedOn: '2026-11-28' })
+  assert.deepEqual(mergeJobProgress(current, opened, { ...draft, stage: 'applied' }, '2026-11-28'), { ...current, note: draft.note })
+  assert.throws(() => mergeJobProgress({ ...current, note: '另一页改了同一字段' }, opened, draft, '2026-11-28'), /跟进备注.*未保存/)
+  assert.throws(() => mergeJobProgress(current, opened, { ...draft, stage: 'closed' }, '2026-11-28'), /求职进度.*未保存/)
+})
+
+test('投递附件链接必须绑定确切的已核对版本，不从普通简历或其他页面猜测底稿', () => {
+  const jobId = 'boss:attachment-test'
+  const resumeId = 'rv_abcdef01-0000-4000-8000-000000000001_abcdef01-0000-4000-8000-000000000002'
+  const fragment = jobAttachmentHash(jobId, resumeId)
+  assert.equal(fragment, `#resume-attachment?job=boss%3Aattachment-test&resume=${resumeId}`)
+  assert.deepEqual(readJobAttachmentHash(fragment), { kind: 'job', jobId, resumeId })
+  assert.equal(jobAttachmentHash(jobId, 'typed-resume'), '')
+  assert.equal(jobAttachmentHash('invalid?job=other', resumeId), '')
+  assert.equal(readJobAdviceHash(fragment), null)
+  assert.equal(readJobAttachmentHash(jobAdviceHash(jobId, resumeId)), null)
+  for (const hash of ['#resume-attachment', '#resume-attachment?job=a', '#resume-attachment?job=a&resume=typed-resume',
+    `${fragment}&resume=${resumeId}`, `${fragment}&job=b`, `${fragment}&email=fixture@example.invalid`]) {
+    assert.deepEqual(readJobAttachmentHash(hash), { kind: 'invalid' }, hash)
+  }
+})
+
+test('投递成稿保留完整核对正文，只包含明确选中的独立个人字段', () => {
+  const longExperience = `第一份记录\n${'核实单据与账目。\n'.repeat(450)}最后一份记录`
+  const fields = { fullName: '合成样本用户', phone: '000-0000-0000', email: 'attachment@example.invalid', target: '业务系统实施',
+    experience: longExperience, skills: 'ERP、SQL', education: '  ', evidence: '实施上线\n跟进反馈', note: '岗位跟进备注不应出现' }
+  const anonymous = applicationResume(fields)
+  assert.equal(anonymous.heading, '个人简历')
+  assert.deepEqual(anonymous.contacts, [])
+  assert.deepEqual(anonymous.sections.map(row => row.field), ['target', 'skills', 'experience', 'evidence'])
+  assert.equal(anonymous.sections.find(row => row.field === 'experience').value, longExperience)
+  assert.doesNotMatch(applicationResumeText(anonymous), /合成样本用户|000-0000|example\.invalid|跟进备注/)
+  const withEmail = applicationResume(fields, ['email', 'email'])
+  assert.deepEqual(withEmail.sections, anonymous.sections)
+  assert.deepEqual(withEmail.contacts, [{ field: 'email', label: '邮箱', value: fields.email }])
+  assert.match(applicationResumeText(withEmail), /邮箱：attachment@example\.invalid/)
+  assert.doesNotMatch(applicationResumeText(withEmail), /合成样本用户|000-0000/)
+  assert.equal(applicationResume(fields, ['fullName']).heading, fields.fullName)
+  assert.equal(applicationResume({ fullName: '  ' }, ['fullName']).heading, '个人简历')
+  assert.deepEqual(applicationResume({ phone: fields.phone }, ['phone']).sections, [])
+})
+
+test('今日必跟进按岗位ID合并三类事项，保留多轮面试，按逾期到待安排排序且排除未来日程与未投岗位', () => {
+  const today = '2026-11-30'
+  const overdueCombined = {
+    ...job('job-overdue', { title: '平台后端', company: '沧溟科技' }),
+    stage: 'interview',
+    followUp: '2026-11-29',
+    interviews: [
+      round('r1', { label: '技术一面', date: '2026-11-27', state: 'awaiting', followUp: '2026-11-28', nextStep: '催一面结果' }),
+      round('r2', { label: '技术二面', date: '2026-11-28', state: 'scheduled', followUp: '' }),
+    ],
+  }
+  const sameTitleOtherId = {
+    ...job('job-today-reply', { title: '平台后端', company: '沧溟科技' }),
+    stage: 'interview',
+    followUp: '2026-12-05',
+    interviews: [round('r3', { label: '一面', date: '2026-11-28', state: 'awaiting', followUp: today })],
+  }
+  const unscheduledOld = { ...job('job-unscheduled', { title: '服务研发', company: '远山物联' }), stage: 'applied', followUp: '' }
+  const futureInterviewOnly = {
+    ...job('job-future-interview', { title: '未来面试岗', company: '明日科技' }),
+    stage: 'interview',
+    interviews: [round('r4', { label: '复试', date: '2026-12-02', state: 'scheduled' })],
+  }
+  const failedUnsubmitted = { ...job('job-failed', { title: '失败投递岗', company: '澄澜云' }), stage: 'inbox' }
+  const closedStale = { ...job('job-closed', { title: '已归档岗', company: '素问医疗' }), stage: 'closed', followUp: '2026-11-20' }
+  const records = [
+    manual({ jobId: unscheduledOld.id, day: '2026-11-18', channel: 'zhilian', kind: 'application', result: 'confirmed' }),
+    manual({ jobId: failedUnsubmitted.id, day: '2026-11-28', channel: 'boss', kind: 'application', result: 'failed' }),
+  ]
+
+  const items = todayFollowUps({
+    jobs: [unscheduledOld, futureInterviewOnly, failedUnsubmitted, closedStale, sameTitleOtherId, overdueCombined],
+    manualActions: records,
+  }, today)
+
+  assert.deepEqual(items.map(i => i.job.id), ['job-overdue', 'job-today-reply', 'job-unscheduled'])
+  assert.equal(items[0].reasons.length, 3)
+  assert.deepEqual(items[0].reasons.map(r => r.kind), ['overdue_follow_up', 'overdue_interview', 'overdue_reply'])
+  assert.equal(items[1].action, 'interview')
+  assert.equal(items[2].action, 'schedule')
+})
+
+test('岗位筛选排除关键词同时支持空格和顿号逗号分隔', () => {
+  const jobs = [
+    job('keep', { title: '数据质量工程师', location: '深圳', salary: '24-32K' }),
+    job('outsource', { title: '数据质量工程师（外包）', location: '深圳', salary: '24-32K' }),
+    job('intern', { title: '数据质量实习生', location: '深圳', salary: '24-32K' }),
+  ]
+  const base = { query: '数据质量', exclude: '外包 实习', location: '深圳', source: 'any', stage: 'any', workplace: 'any', minimumK: '22', includeUnknownSalary: false, order: 'newest' }
+  const pref = { roles: '', location: '', skills: '', minimumK: '', workplace: 'any' }
+  assert.deepEqual(filterJobs(jobs, base, pref).map(x => x.id), ['keep'])
+})
+
+test('同公司同类型岗位被某位 HR 拒绝后，自动跳过同司同类其他岗位且不误伤其他方向或公司', () => {
+  const today = '2026-11-30'
+  assert.equal(roleFamily('高级Java开发工程师（深圳·急招）'), 'java后端')
+  assert.equal(roleFamily('Java后端研发工程师 20-35K'), 'java后端')
+  assert.notEqual(roleFamily('高级Java开发工程师'), roleFamily('高级产品经理'))
+
+  const rejectedHrA = { ...job('hr-a', { title: '高级Java开发工程师（深圳）', company: '星辰科技' }), stage: 'rejected', followUp: '2026-11-29' }
+  const siblingHrB = { ...job('hr-b', { title: 'Java后端研发工程师 20-30K', company: '星辰科技', url: 'https://example.invalid/hr-b' }), stage: 'saved', resumeId: 'r1', prep: ['confirmed', 'tailored', 'reviewed'] }
+  const diffRoleSameComp = { ...job('pm-same', { title: '高级产品经理', company: '星辰科技', url: 'https://example.invalid/pm' }), stage: 'saved', followUp: '2026-11-30', resumeId: 'r1', prep: ['confirmed', 'tailored', 'reviewed'] }
+  const sameRoleDiffComp = { ...job('java-other', { title: 'Java后端开发', company: '银河科技', url: 'https://example.invalid/other' }), stage: 'saved', followUp: '2026-11-30', resumeId: 'r1', prep: ['confirmed', 'tailored', 'reviewed'] }
+  const resume = { id: 'r1', name: '后端主简历', target: 'Java', summary: 's', skills: 'Java', evidence: 'e' }
+
+  const jobs = [rejectedHrA, siblingHrB, diffRoleSameComp, sameRoleDiffComp]
+  const findRejected = indexRejectedCompanyRoles(jobs)
+  assert.equal(findRejected(siblingHrB).length, 1)
+  assert.equal(findRejected(diffRoleSameComp).length, 0)
+  assert.equal(findRejected(sameRoleDiffComp).length, 0)
+
+  const board = applicationWorklist({ jobs, resumes: [resume], manualActions: [] }, today)
+  assert.deepEqual(board.ready.map(x => x.job.id).sort(), ['java-other', 'pm-same'])
+
+  const followUps = todayFollowUps({ jobs, manualActions: [] }, today)
+  assert.deepEqual(followUps.map(x => x.job.id).sort(), ['java-other', 'pm-same'])
+
+  const archived = archiveSameCompanyRoleSiblings(jobs, 'hr-a')
+  assert.equal(archived.archivedCount, 1)
+  assert.equal(archived.jobs.find(x => x.id === 'hr-b')?.stage, 'closed')
+  assert.equal(archived.jobs.find(x => x.id === 'hr-b')?.followUp, '')
+  assert.equal(archived.jobs.find(x => x.id === 'pm-same')?.stage, 'saved')
+})
+
+test('同司另一岗位被拒不隐藏明确跟进或活跃面试，也不能将它们归档', () => {
+  const today = '2026-11-30'
+  const make = (id, details) => ({ ...job(id, { title: 'Java后端开发', company: '合成科技' }), ...details })
+  const declined = make('declined', { stage: 'rejected' })
+  const due = make('due', { stage: 'saved', followUp: today, note: '已约定回访' })
+  const scheduled = make('meeting', { stage: 'applied', interviews: [round('s', { date: '2026-12-02' })] })
+  const awaiting = make('reply', { stage: 'applied', interviews: [round('r', { state: 'awaiting', followUp: today })] })
+  const cold = make('cold', { stage: 'saved' })
+  const jobs = [declined, due, scheduled, awaiting, cold]
+
+  assert.deepEqual(todayFollowUps({ jobs, manualActions: [] }, today).map(item => item.job.id), ['due', 'reply'])
+  assert.deepEqual(interviewAgenda(jobs, today).upcoming.map(item => item.job.id), ['meeting'])
+
+  const archived = archiveSameCompanyRoleSiblings(jobs, declined.id)
+  assert.equal(archived.archivedCount, 1)
+  assert.deepEqual(archived.jobs.slice(0, -1), jobs.slice(0, -1))
+  assert.equal(archived.jobs.at(-1).stage, 'closed')
+  assert.deepEqual(archiveSameCompanyRoleSiblings(jobs, declined.id, awaiting.id), { jobs, archivedCount: 0 })
+  assert.equal(archiveSameCompanyRoleSiblings(jobs, declined.id, cold.id).archivedCount, 1)
+})

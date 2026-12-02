@@ -2,6 +2,7 @@ package com.getjobs.application.service;
 
 import com.getjobs.application.entity.AiEntity;
 import com.getjobs.application.mapper.AiMapper;
+import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.json.JSONArray;
@@ -9,15 +10,19 @@ import org.json.JSONObject;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * AI 服务（Spring 管理）
@@ -27,8 +32,56 @@ import java.time.format.DateTimeFormatter;
 @Slf4j
 @RequiredArgsConstructor
 public class AiService {
+    private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(60);
+    private static final Pattern RESPONSES_ONLY_MODEL = Pattern.compile("(^|/)o[134](-|$)|(^|/)gpt-5|codex");
+    private static final Pattern VERSIONED_SUFFIX = Pattern.compile("/v\\d+(?:beta\\d*)?(?:/openai)?$|/openai$");
+
     private final ConfigService configService;
     private final AiMapper aiMapper;
+    private final HttpClient httpClient = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(30))
+            .build();
+
+    @PreDestroy
+    public void closeHttpClient() {
+        httpClient.close();
+    }
+
+    /** 校验 AI Base URL：仅允许 http/https，禁止凭证段与链路本地/云元数据地址，兼容本机 Ollama 与 HTTPS 代理。 */
+    public static boolean isSafeBaseUrl(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(raw.trim());
+            String scheme = uri.getScheme();
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+                return false;
+            }
+            if (uri.getUserInfo() != null) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null || host.isBlank()) {
+                return false;
+            }
+            String lower = host.toLowerCase(Locale.ROOT);
+            if ("0.0.0.0".equals(lower) || lower.startsWith("169.254.") || lower.startsWith("fe80:") || lower.startsWith("[fe80:")) {
+                return false;
+            }
+            try {
+                InetAddress addr = InetAddress.getByName(host);
+                if (addr.isLinkLocalAddress() || addr.isAnyLocalAddress() || addr.isMulticastAddress()) {
+                    return false;
+                }
+            } catch (Exception ignored) {
+                // 离线或域名未解析时放行常规域名，仅阻止明确非法的地址字面量。
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
 
     /**
      * 发送 AI 请求（非流式）并返回回复内容。
@@ -36,35 +89,23 @@ public class AiService {
      * @return AI 回复文本
      */
     public String sendRequest(String content) {
-        // 读取并校验配置
         var cfg = configService.getAiConfigs();
         String baseUrl = cfg.get("BASE_URL");
         String apiKey = cfg.get("API_KEY");
         String model = cfg.get("MODEL");
-        // 根据模型类型选择兼容的端点（部分“推理/Reasoning”模型需要使用 Responses API）
+        if (!isSafeBaseUrl(baseUrl)) {
+            throw new IllegalArgumentException("AI Base URL 无效或不受支持，请检查 AI 供应商配置");
+        }
         String endpoint = isResponsesModel(model)
                 ? buildResponsesEndpoint(baseUrl)
                 : buildChatCompletionsEndpoint(baseUrl);
 
-        int timeoutInSeconds = 60;
-
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(timeoutInSeconds))
-                .build();
-
-        // 构建 JSON 请求体
         JSONObject requestData = new JSONObject();
         requestData.put("model", model);
         requestData.put("temperature", 0.5);
         if (endpoint.endsWith("/responses")) {
-            // Responses API 采用 input 字段
             requestData.put("input", content);
-            // 如需显式控制推理强度，可按需开启：
-            // JSONObject reasoning = new JSONObject();
-            // reasoning.put("effort", "medium");
-            // requestData.put("reasoning", reasoning);
         } else {
-            // Chat Completions API 使用 messages
             JSONArray messages = new JSONArray();
             JSONObject message = new JSONObject();
             message.put("role", "user");
@@ -75,136 +116,164 @@ public class AiService {
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(endpoint))
-                .header("Content-Type", "application/json")
+                .timeout(REQUEST_TIMEOUT)
+                .header("Content-Type", "application/json; charset=UTF-8")
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer " + apiKey)
-                // 某些服务（例如 Azure OpenAI）需要 api-key 头，额外加一层兼容
                 .header("api-key", apiKey)
-                .POST(HttpRequest.BodyPublishers.ofString(requestData.toString()))
+                .POST(HttpRequest.BodyPublishers.ofString(requestData.toString(), StandardCharsets.UTF_8))
                 .build();
 
         try {
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) {
-                JSONObject responseObject = new JSONObject(response.body());
+                return extractContent(response.body(), endpoint.endsWith("/responses"));
+            }
+            log.error("AI请求失败: status={}, endpoint={}", response.statusCode(), endpoint);
+            if (!endpoint.endsWith("/responses") && containsReasoningParamError(response.body())) {
+                String fallbackEndpoint = buildResponsesEndpoint(baseUrl);
+                log.warn("检测到 reasoning 相关参数错误，自动切换到 Responses API 重试: {}", fallbackEndpoint);
+                return sendRequestViaResponses(content, apiKey, model, fallbackEndpoint);
+            }
+            if (endpoint.endsWith("/responses") && (response.statusCode() == 404 || response.statusCode() == 405)) {
+                String fallbackEndpoint = buildChatCompletionsEndpoint(baseUrl);
+                log.warn("Responses API 返回 {}，自动回退到 Chat Completions 重试: {}", response.statusCode(), fallbackEndpoint);
+                return sendRequestViaChatCompletions(content, apiKey, model, fallbackEndpoint);
+            }
+            throw new RuntimeException("AI请求失败，状态码: " + response.statusCode());
+        } catch (Exception e) {
+            log.error("调用AI服务异常 ({})", e.getClass().getSimpleName());
+            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+        }
+    }
 
-                String requestId = responseObject.optString("id");
-                long created = responseObject.optLong("created", 0);
-                String usedModel = responseObject.optString("model");
+    private String extractContent(String rawBody, boolean isResponses) {
+        JSONObject responseObject = new JSONObject(rawBody);
+        String requestId = responseObject.optString("id");
+        long created = responseObject.optLong("created", 0);
+        String usedModel = responseObject.optString("model");
 
-                String responseContent;
-                if (endpoint.endsWith("/responses")) {
-                    // Responses API：优先读取 output_text
-                    responseContent = responseObject.optString("output_text", null);
-                    if (responseContent == null || responseContent.isEmpty()) {
-                        // 兜底：尝试从通用 choices/message 结构读取（部分代理/兼容层会返回该结构）
-                        try {
-                            JSONObject messageObject = responseObject.getJSONArray("choices")
-                                    .getJSONObject(0)
-                                    .getJSONObject("message");
-                            responseContent = messageObject.getString("content");
-                        } catch (Exception ignore) {
-                            responseContent = response.body(); // 最后兜底：返回原始文本，避免空值
-                        }
-                    }
-                } else {
-                    // Chat Completions API
+        String responseContent;
+        if (isResponses) {
+            responseContent = responseObject.optString("output_text", null);
+            if (responseContent == null || responseContent.isEmpty()) {
+                try {
                     JSONObject messageObject = responseObject.getJSONArray("choices")
                             .getJSONObject(0)
                             .getJSONObject("message");
                     responseContent = messageObject.getString("content");
+                } catch (Exception ignore) {
+                    responseContent = rawBody;
                 }
-
-                JSONObject usageObject = responseObject.optJSONObject("usage");
-                int promptTokens = usageObject != null ? usageObject.optInt("prompt_tokens", -1) : -1;
-                int completionTokens = usageObject != null ? usageObject.optInt("completion_tokens", -1) : -1;
-                int totalTokens = usageObject != null ? usageObject.optInt("total_tokens", -1) : -1;
-
-                LocalDateTime createdTime = created > 0
-                        ? Instant.ofEpochSecond(created).atZone(ZoneId.systemDefault()).toLocalDateTime()
-                        : LocalDateTime.now();
-                DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
-
-                log.info("AI响应: id={}, time={}, model={}, promptTokens={}, completionTokens={}, totalTokens={}",
-                        requestId, createdTime.format(formatter), usedModel, promptTokens, completionTokens, totalTokens);
-
-                return responseContent;
-            } else {
-                // 更详细的错误日志，便于定位 400 问题
-                log.error("AI请求失败: status={}, endpoint={}, body={}", response.statusCode(), endpoint, response.body());
-                // 针对 Responses-only 模型误用 Chat Completions 的常见错误做一次自动重试
-                if (!endpoint.endsWith("/responses") && containsReasoningParamError(response.body())) {
-                    String fallbackEndpoint = buildResponsesEndpoint(baseUrl);
-                    log.warn("检测到 reasoning 相关参数错误，自动切换到 Responses API 重试: {}", fallbackEndpoint);
-                    return sendRequestViaResponses(content, apiKey, model, fallbackEndpoint);
-                }
-                throw new RuntimeException("AI请求失败，状态码: " + response.statusCode() + ", 详情: " + response.body());
             }
-        } catch (Exception e) {
-            log.error("调用AI服务异常", e);
-            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+        } else {
+            JSONObject messageObject = responseObject.getJSONArray("choices")
+                    .getJSONObject(0)
+                    .getJSONObject("message");
+            responseContent = messageObject.getString("content");
         }
+
+        JSONObject usageObject = responseObject.optJSONObject("usage");
+        int promptTokens = usageObject != null ? usageObject.optInt("prompt_tokens", -1) : -1;
+        int completionTokens = usageObject != null ? usageObject.optInt("completion_tokens", -1) : -1;
+        int totalTokens = usageObject != null ? usageObject.optInt("total_tokens", -1) : -1;
+
+        LocalDateTime createdTime = created > 0
+                ? Instant.ofEpochSecond(created).atZone(ZoneId.systemDefault()).toLocalDateTime()
+                : LocalDateTime.now();
+        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");
+
+        log.info("AI响应: id={}, time={}, model={}, promptTokens={}, completionTokens={}, totalTokens={}",
+                requestId, createdTime.format(formatter), usedModel, promptTokens, completionTokens, totalTokens);
+
+        return responseContent;
     }
 
     private String normalizeBaseUrl(String baseUrl) {
         if (baseUrl == null) return "";
         String trimmed = baseUrl.trim();
-        return trimmed.endsWith("/") ? trimmed.substring(0, trimmed.length() - 1) : trimmed;
+        while (trimmed.endsWith("/")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 1);
+        }
+        return trimmed;
     }
 
-    /**
-     * 根据配置构造 chat/completions 端点，避免重复拼接 /v1
-     */
-    private String buildChatCompletionsEndpoint(String baseUrl) {
+    private boolean hasVersionPrefix(String normalized) {
+        String lower = normalized.toLowerCase(Locale.ROOT);
+        return VERSIONED_SUFFIX.matcher(lower).find()
+                || lower.contains("/v1/")
+                || lower.contains("/v1beta/")
+                || lower.contains("/compatible-mode/");
+    }
+
+    /** 根据配置构造 chat/completions 端点，兼容 /v1、/v1beta/openai、/compatible-mode/v1 等路径。 */
+    String buildChatCompletionsEndpoint(String baseUrl) {
         String normalized = normalizeBaseUrl(baseUrl);
-        // 如果 baseUrl 已经包含 /v1（常见配置为 https://api.openai.com/v1），则只拼接 /chat/completions
-        if (normalized.endsWith("/v1") || normalized.contains("/v1/")) {
+        if (normalized.endsWith("/chat/completions")) {
+            return normalized;
+        }
+        if (hasVersionPrefix(normalized)) {
             return normalized + "/chat/completions";
         }
         return normalized + "/v1/chat/completions";
     }
 
-    /**
-     * 构造 Responses API 端点
-     */
-    private String buildResponsesEndpoint(String baseUrl) {
+    /** 构造 Responses API 端点。 */
+    String buildResponsesEndpoint(String baseUrl) {
         String normalized = normalizeBaseUrl(baseUrl);
-        if (normalized.endsWith("/v1") || normalized.contains("/v1/")) {
+        if (normalized.endsWith("/responses")) {
+            return normalized;
+        }
+        if (hasVersionPrefix(normalized)) {
             return normalized + "/responses";
         }
         return normalized + "/v1/responses";
     }
 
-    /**
-     * 粗略识别需要使用 Responses API 的模型（o-系列、4.1、reasoner 等）
-     */
-    private boolean isResponsesModel(String model) {
-        if (model == null) return false;
-        String m = model.toLowerCase();
-        return m.contains("o1") || m.contains("o3") || m.contains("o4")
-                || m.contains("4.1") || m.contains("reasoner")
-                || m.contains("4o-mini") || m.contains("gpt-4o-mini");
+    /** 精确识别优先走 OpenAI Responses API 的模型（避免误伤 deepseek-reasoner 或 gpt-4o-mini）。 */
+    boolean isResponsesModel(String model) {
+        if (model == null || model.isBlank()) return false;
+        String m = model.trim().toLowerCase(Locale.ROOT);
+        return RESPONSES_ONLY_MODEL.matcher(m).find();
     }
 
-    /**
-     * 检查错误响应中是否包含 reasoning 相关参数错误（如 reasoning.summary unsupported_value）
-     */
     private boolean containsReasoningParamError(String body) {
         if (body == null) return false;
-        String s = body.toLowerCase();
+        String s = body.toLowerCase(Locale.ROOT);
         return (s.contains("reasoning") && s.contains("unsupported_value"))
                 || s.contains("reasoning.summary");
     }
 
-    /**
-     * 使用 Responses API 发送一次请求（用于自动降级/重试）
-     */
-    private String sendRequestViaResponses(String content, String apiKey, String model, String endpoint) {
-        int timeoutInSeconds = 60;
-        HttpClient client = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofSeconds(timeoutInSeconds))
+    private String sendRequestViaChatCompletions(String content, String apiKey, String model, String endpoint) {
+        JSONObject requestData = new JSONObject();
+        requestData.put("model", model);
+        requestData.put("temperature", 0.5);
+        requestData.put("messages", new JSONArray().put(
+                new JSONObject().put("role", "user").put("content", content)
+        ));
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(URI.create(endpoint))
+                .timeout(REQUEST_TIMEOUT)
+                .header("Content-Type", "application/json; charset=UTF-8")
+                .header("Accept", "application/json")
+                .header("Authorization", "Bearer " + apiKey)
+                .header("api-key", apiKey)
+                .POST(HttpRequest.BodyPublishers.ofString(requestData.toString(), StandardCharsets.UTF_8))
                 .build();
+        try {
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() == 200) {
+                return extractContent(response.body(), false);
+            }
+            log.error("Chat Completions 回退调用失败: status={}, endpoint={}", response.statusCode(), endpoint);
+            throw new RuntimeException("AI请求失败，状态码: " + response.statusCode());
+        } catch (Exception e) {
+            log.error("Chat Completions 回退调用异常 ({})", e.getClass().getSimpleName());
+            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+        }
+    }
 
+    private String sendRequestViaResponses(String content, String apiKey, String model, String endpoint) {
         JSONObject requestData = new JSONObject();
         requestData.put("model", model);
         requestData.put("temperature", 0.5);
@@ -212,36 +281,23 @@ public class AiService {
 
         HttpRequest request = HttpRequest.newBuilder()
                 .uri(URI.create(endpoint))
-                .header("Content-Type", "application/json")
+                .timeout(REQUEST_TIMEOUT)
+                .header("Content-Type", "application/json; charset=UTF-8")
                 .header("Accept", "application/json")
                 .header("Authorization", "Bearer " + apiKey)
                 .header("api-key", apiKey)
-                .POST(HttpRequest.BodyPublishers.ofString(requestData.toString()))
+                .POST(HttpRequest.BodyPublishers.ofString(requestData.toString(), StandardCharsets.UTF_8))
                 .build();
 
         try {
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) {
-                JSONObject resp = new JSONObject(response.body());
-                String outputText = resp.optString("output_text", null);
-                if (outputText != null && !outputText.isEmpty()) {
-                    return outputText;
-                }
-                // 兜底解析：部分兼容层可能返回 choices/message 结构
-                try {
-                    JSONObject messageObject = resp.getJSONArray("choices")
-                            .getJSONObject(0)
-                            .getJSONObject("message");
-                    return messageObject.getString("content");
-                } catch (Exception ignore) {
-                }
-                // 无法解析则直接返回原始体，避免空值中断流程
-                return response.body();
+                return extractContent(response.body(), true);
             }
-            log.error("Responses API 调用失败: status={}, endpoint={}, body={}", response.statusCode(), endpoint, response.body());
-            throw new RuntimeException("AI请求失败，状态码: " + response.statusCode() + ", 详情: " + response.body());
+            log.error("Responses API 调用失败: status={}, endpoint={}", response.statusCode(), endpoint);
+            throw new RuntimeException("AI请求失败，状态码: " + response.statusCode());
         } catch (Exception e) {
-            log.error("Responses API 调用异常", e);
+            log.error("Responses API 调用异常 ({})", e.getClass().getSimpleName());
             throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
         }
     }
@@ -251,7 +307,7 @@ public class AiService {
     /**
      * 获取AI配置（获取最新一条，如果不存在则创建默认配置）
      */
-    @Transactional(readOnly = true)
+    @Transactional
     public AiEntity getAiConfig() {
         var list = aiMapper.selectList(null);
         AiEntity aiEntity = (list == null || list.isEmpty()) ? null : list.get(list.size() - 1);

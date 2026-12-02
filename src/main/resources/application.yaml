@@ -12,7 +12,7 @@ spring:
     charset: UTF-8
     location: classpath:banner.txt
   datasource:
-    url: jdbc:sqlite:./db/getjobs.db
+    url: jdbc:sqlite:./db/getjobs.db?busy_timeout=5000&foreign_keys=on&synchronous=NORMAL
     driver-class-name: org.sqlite.JDBC
     hikari:
       maximum-pool-size: 5
@@ -23,10 +23,29 @@ spring:
   output:
     ansi:
       enabled: always
+  mvc:
+    async:
+      request-timeout: 10m
 
 # 服务器配置
 server:
   port: 9527  # 后端 API 固定端口（别用 9679：落在 Windows Hyper-V 保留段 9628-9727 里，绑不上）
+  address: 127.0.0.1
+  forward-headers-strategy: none
+  servlet:
+    session:
+      timeout: 30m
+      tracking-modes: cookie
+      cookie:
+        name: GETJOBSSESSION
+        path: /api
+        http-only: true
+        same-site: strict
+
+getjobs:
+  local-access:
+    code: ${GETJOBS_LOCAL_ACCESS_CODE:}
+    dev-proxy-enabled: ${GETJOBS_LOCAL_DEV_PROXY:false}
 
 # 日志配置
 logging:

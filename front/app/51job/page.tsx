@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { BiLogOut, BiSave, BiBriefcase, BiPlay, BiStop } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
@@ -42,7 +42,7 @@ export default function Job51Page() {
   const [loadingConfig, setLoadingConfig] = useState(true)
   const [isCustomArea, setIsCustomArea] = useState(false)
   const [backendAvailable, setBackendAvailable] = useState(false)
-  const [cookieSavedAfterLogin, setCookieSavedAfterLogin] = useState(false)
+  const cookieSavedAfterLoginRef = useRef(false)
   // 薪资多选状态：存储选中的code数组
   const [selectedSalaries, setSelectedSalaries] = useState<string[]>([])
   // 薪资下拉面板开关状态
@@ -53,10 +53,6 @@ export default function Job51Page() {
       setCheckingLogin(false)
       return
     }
-    console.log('[51job] useEffect 开始执行')
-    console.log('[51job] window:', typeof window)
-    console.log('[51job] EventSource:', typeof EventSource)
-
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
       console.warn('[51job] EventSource 不可用，无法连接SSE')
       setCheckingLogin(false)
@@ -75,13 +71,12 @@ export default function Job51Page() {
         {
           name: 'connected',
           handler: (event) => {
-            console.log('[51job SSE] ✅ 收到 connected 事件:', event.data)
             try {
               const data = JSON.parse(event.data)
               setIsLoggedIn(data.job51LoggedIn || false)
-              if (data.job51LoggedIn && !cookieSavedAfterLogin) {
+              if (data.job51LoggedIn && !cookieSavedAfterLoginRef.current) {
+                cookieSavedAfterLoginRef.current = true
                 fetch(`${API}/api/cookie/save?platform=51job`, { method: 'POST' }).catch(() => {})
-                setCookieSavedAfterLogin(true)
               }
               setCheckingLogin(false)
             } catch (error) {
@@ -96,9 +91,9 @@ export default function Job51Page() {
               const data = JSON.parse(event.data)
               if (data.platform === '51job') {
                 setIsLoggedIn(data.isLoggedIn)
-                if (data.isLoggedIn && !cookieSavedAfterLogin) {
+                if (data.isLoggedIn && !cookieSavedAfterLoginRef.current) {
+                  cookieSavedAfterLoginRef.current = true
                   fetch(`${API}/api/cookie/save?platform=51job`, { method: 'POST' }).catch(() => {})
-                  setCookieSavedAfterLogin(true)
                 }
                 setCheckingLogin(false)
               }
@@ -109,18 +104,15 @@ export default function Job51Page() {
         },
         {
           name: 'ping',
-          handler: () => {
-            // 心跳事件，无需处理，可以用于调试：console.debug('[51job SSE] ♥ ping')
-          },
+          handler: () => {},
         },
       ],
     })
 
     return () => {
-      console.log('[51job SSE] 🔌 关闭SSE连接')
       client.close()
     }
-  }, [backendAvailable])
+  }, [API, backendAvailable])
 
   // 点击外部关闭薪资下拉面板
   useEffect(() => {
@@ -177,7 +169,7 @@ export default function Job51Page() {
         if (Array.isArray(arr) && arr.length > 0) {
           return String(arr[0] ?? '').trim()
         }
-      } catch (_) {
+      } catch {
         // ignore, fall through
       }
     }
@@ -196,7 +188,7 @@ export default function Job51Page() {
         if (Array.isArray(arr)) {
           return arr.map(v => String(v ?? '').trim()).filter(Boolean)
         }
-      } catch (_) {
+      } catch {
         // ignore, fall through
       }
     }
@@ -209,10 +201,12 @@ export default function Job51Page() {
       const res = await fetch(`${API}/api/51job/config`)
       if (!res.ok) {
         console.warn(`[51job] 获取配置失败: ${res.status}`)
+        setBackendAvailable(false)
         setConfig({ keywords: '', jobArea: '', salary: '' })
         setOptions({ jobArea: [], salary: [] })
         return
       }
+      setBackendAvailable(true)
       const data = await res.json()
       if (data.config || data.options) {
         const opts: Job51Options = data.options || { jobArea: [], salary: [] }
@@ -247,30 +241,18 @@ export default function Job51Page() {
         setIsCustomArea(false)
       }
     } catch (e) {
+      setBackendAvailable(false)
       console.warn('[51job] 获取配置异常（可能后端未启动）:', e)
     } finally {
       setLoadingConfig(false)
     }
   }
 
-  // 后端可用性探测：成功则加载配置，否则停止加载并禁用SSE
+  // 启动时加载一次配置，同时完成后端可用性探测
   useEffect(() => {
-    (async () => {
-      try {
-        const res = await fetch(`${API}/api/51job/config`, { method: 'GET' })
-        const ok = !!res && res.ok
-        setBackendAvailable(ok)
-        if (ok) {
-          await fetchAllData()
-        } else {
-          setLoadingConfig(false)
-        }
-      } catch (e) {
-        setBackendAvailable(false)
-        setLoadingConfig(false)
-      }
-    })()
-  }, [])
+    void fetchAllData()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [API])
 
   const handleStartDelivery = async () => {
     try {
@@ -323,21 +305,9 @@ export default function Job51Page() {
       setIsLoggedIn(false)
       setLogoutResult({ success: data.success, message: data.success ? '已退出登录，Cookie已清空。' : data.message })
       setShowLogoutResultDialog(true)
-    } catch (error) {
+    } catch {
       setLogoutResult({ success: false, message: '退出登录失败：网络或服务异常。' })
       setShowLogoutResultDialog(true)
-    }
-  }
-
-  const handleSaveCookie = async () => {
-    try {
-      const response = await fetch(`${API}/api/cookie/save?platform=51job`, { method: 'POST' })
-      const data = await response.json()
-      setSaveResult({ success: data.success, message: data.success ? '配置保存成功。' : data.message })
-      setShowSaveDialog(true)
-    } catch (error) {
-      setSaveResult({ success: false, message: '配置保存失败：网络或服务异常。' })
-      setShowSaveDialog(true)
     }
   }
 
@@ -494,7 +464,7 @@ export default function Job51Page() {
                     </div>
                     {isCustomArea ? (
                       <Input
-                        placeholder="请输入城市码，例如：410"
+                        placeholder="请输入城市码，例如：010000"
                         value={config.jobArea || ''}
                         onChange={(e) => setConfig((c) => ({ ...c, jobArea: e.target.value }))}
                       />
@@ -511,18 +481,19 @@ export default function Job51Page() {
                       </Select>
                     )}
                     <p className="text-xs text-muted-foreground">
-                      {isCustomArea ? '手动输入城市码（例如：410代表北京）' : '从列表选择城市，或点击"手动输入"自定义'}
+                      {isCustomArea ? '手动输入城市码（例如：010000 代表北京）' : '从列表选择城市，或点击「手动输入」自定义'}
                     </p>
                   </div>
                   <div className="space-y-2">
                     <Label>薪资范围（最多选择5个）</Label>
                     <div className="relative salary-dropdown-container">
                       {/* 下拉多选框 */}
-                      <div
-                        className="flex h-10 w-full rounded-full px-4 py-2 text-sm border border-white/40 bg-white/5 shadow-[inset_0_1px_0_rgba(255,255,255,.25)] cursor-pointer hover:bg-white/10 transition-all duration-200"
+                      <button
+                        type="button"
+                        className="flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 py-2 text-left text-sm text-foreground shadow-[var(--shadow-xs)] transition-colors duration-150 hover:border-foreground/30 focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/20"
                         onClick={() => setSalaryDropdownOpen(!salaryDropdownOpen)}
                       >
-                        <span className="truncate text-sm">
+                        <span className={`min-w-0 flex-1 truncate text-sm ${selectedSalaries.length === 0 ? 'text-muted-foreground' : ''}`}>
                           {selectedSalaries.length > 0
                             ? selectedSalaries
                                 .map((code) => options.salary.find((o) => o.code === code)?.name)
@@ -530,21 +501,33 @@ export default function Job51Page() {
                                 .join(', ')
                             : '请选择薪资范围'}
                         </span>
-                      </div>
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                          strokeWidth="2"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-150 ${salaryDropdownOpen ? 'rotate-180 text-foreground' : ''}`}
+                        >
+                          <path d="m6 9 6 6 6-6" />
+                        </svg>
+                      </button>
                       {/* 下拉选项面板 */}
                       {salaryDropdownOpen && (
-                        <div className="dropdown-panel" style={{ position: 'absolute', marginTop: '8px', width: '100%' }}>
-                          <ul className="py-1">
+                        <div className="dropdown-panel" style={{ position: 'absolute', marginTop: '6px', width: '100%' }}>
+                          <ul className="space-y-0.5">
                             {options.salary.map((o) => {
                               const isSelected = selectedSalaries.includes(o.code)
                               const canSelect = selectedSalaries.length < MAX_SALARY_SELECTIONS || isSelected
                               return (
                                 <li
                                   key={o.code}
-                                  className={`group flex items-center gap-3 px-3 py-2 cursor-pointer transition-all border-b border-white/12 last:border-b-0 ${
-                                    !canSelect ? 'opacity-50 cursor-not-allowed' : 'hover:bg-white/12'
+                                  className={`group flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${
+                                    !canSelect ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:bg-muted'
                                   } ${
-                                    isSelected ? 'bg-gradient-to-r from-emerald-500/12 to-cyan-500/12' : ''
+                                    isSelected ? 'bg-accent font-medium text-accent-foreground' : 'text-popover-foreground'
                                   }`}
                                   onClick={() => {
                                     if (!canSelect) return
@@ -563,17 +546,17 @@ export default function Job51Page() {
                                   }}
                                 >
                                   <span
-                                    className={`inline-flex h-4 w-4 items-center justify-center rounded-md border border-white/30 bg-white/10 shadow-inner transition-all ${
-                                      isSelected ? 'bg-emerald-400/60 border-emerald-300/80' : ''
+                                    className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
+                                      isSelected ? 'border-primary bg-primary text-primary-foreground' : 'border-input bg-card'
                                     }`}
                                   >
                                     {isSelected && (
-                                      <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                      <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
                                       </svg>
                                     )}
                                   </span>
-                                  <span className="text-sm truncate">{o.name}</span>
+                                  <span className="truncate">{o.name}</span>
                                 </li>
                               )
                             })}

@@ -1,6 +1,5 @@
 package com.getjobs.application.controller;
 
-import com.getjobs.application.entity.CookieEntity;
 import com.getjobs.application.entity.ZhilianConfigEntity;
 import com.getjobs.application.service.CookieService;
 import com.getjobs.application.service.ZhilianService;
@@ -24,7 +23,6 @@ import java.util.stream.Collectors;
 @Slf4j
 @RestController
 @RequestMapping("/api/zhilian")
-@CrossOrigin(origins = "*")
 public class ZhilianController {
 
     @Autowired
@@ -170,28 +168,10 @@ public class ZhilianController {
      */
     @GetMapping("/cookie")
     public ResponseEntity<Map<String, Object>> getZhilianCookieRecord() {
-        Map<String, Object> response = new HashMap<>();
         try {
-            CookieEntity cookie = cookieService.getCookieByPlatform("zhilian");
-            Map<String, Object> data = new HashMap<>();
-            if (cookie != null) {
-                data.put("platform", cookie.getPlatform());
-                data.put("cookie_value", cookie.getCookieValue());
-                data.put("remark", cookie.getRemark());
-                data.put("created_at", cookie.getCreatedAt());
-                data.put("updated_at", cookie.getUpdatedAt());
-            } else {
-                data.put("platform", "zhilian");
-                data.put("cookie_value", null);
-                data.put("message", "未找到智联招聘Cookie记录");
-            }
-            response.put("success", true);
-            response.put("data", data);
-            return ResponseEntity.ok(response);
+            return ResponseEntity.ok(Map.of("success", true, "data", cookieService.status("zhilian")));
         } catch (Exception e) {
-            response.put("success", false);
-            response.put("message", "读取Cookie记录失败: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "读取会话配置状态失败"));
         }
     }
 

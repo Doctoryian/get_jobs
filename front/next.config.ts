@@ -1,22 +1,24 @@
 import type { NextConfig } from "next";
+import { PHASE_DEVELOPMENT_SERVER } from "next/constants";
+import serverConfig from "./server.config.js";
 
-// 读取服务器配置
-const serverConfig = require('./server.config.js');
-
-const nextConfig: NextConfig = {
-  // 将API配置暴露给客户端
-  env: {
-    API_BASE_URL: serverConfig.api.baseUrl,
-    APP_NAME: serverConfig.app.name,
-    APP_VERSION: serverConfig.app.version,
-  },
-
-  // 静态导出配置
-  output: 'export',
-  // 禁用图片优化（静态导出不支持）
-  images: {
-    unoptimized: true,
-  },
-};
-
-export default nextConfig;
+export default function nextConfig(phase: string): NextConfig {
+  const desktop = phase !== PHASE_DEVELOPMENT_SERVER && process.env.GETJOBS_DESKTOP_EXPORT === "1";
+  const config: NextConfig = {
+    env: {
+      APP_NAME: serverConfig.app.name,
+      APP_VERSION: serverConfig.app.version,
+      GETJOBS_DESKTOP_WORKSPACE: desktop ? "1" : "0",
+    },
+    images: { unoptimized: true },
+  }
+  if (phase === PHASE_DEVELOPMENT_SERVER) {
+    config.rewrites = async () => [
+      { source: '/api/:path*', destination: serverConfig.api.baseUrl + '/api/:path*' },
+    ]
+  } else {
+    config.output = 'export'
+    if (desktop) config.distDir = 'build/desktop-export'
+  }
+  return config
+}

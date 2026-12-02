@@ -65,6 +65,8 @@ type PagedResult = {
 }
 
 import { API_BASE } from "@/lib/api"
+import { exportCsvFile, safeHttpUrl } from "@/lib/utils"
+import type { Chart as ChartInstance } from "chart.js"
 // 通用分类颜色（用于柱状/饼状图每个分类不同颜色）
 const CATEGORY_COLORS = [
   "#3b82f6",
@@ -99,28 +101,8 @@ function ChartCanvas({
   colors?: string[]
 }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
-  const chartRef = useRef<any | null>(null)
-  // 颜色统一使用纯色（不透明）
-  const toSolid = (hex: string) => hex
+  const chartRef = useRef<ChartInstance<"pie" | "bar" | "line"> | null>(null)
 
-  async function ensureChart(): Promise<any> {
-    if (typeof window !== "undefined" && (window as any).Chart) return (window as any).Chart
-    return new Promise((resolve, reject) => {
-      const existing = document.querySelector("script[data-chartjs-cdn='true']") as HTMLScriptElement | null
-      if (existing) {
-        existing.addEventListener("load", () => resolve((window as any).Chart))
-        existing.addEventListener("error", () => reject(new Error("Chart.js CDN load error")))
-        return
-      }
-      const script = document.createElement("script")
-      script.src = "https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"
-      script.async = true
-      script.setAttribute("data-chartjs-cdn", "true")
-      script.addEventListener("load", () => resolve((window as any).Chart))
-      script.addEventListener("error", () => reject(new Error("Chart.js CDN load error")))
-      document.head.appendChild(script)
-    })
-  }
 
   useEffect(() => {
     const ctx = canvasRef.current?.getContext("2d")
@@ -149,15 +131,15 @@ function ChartCanvas({
 
     const backgroundColor = (() => {
       if (type === "pie") {
-        const arr = (colors && colors.length ? colors : pieColorsBase).slice(0, labels.length)
+        const arr = (colors?.length ? colors : pieColorsBase).slice(0, labels.length)
         return arr
       }
-      if (type === "bar" && colors && colors.length) {
+      if (type === "bar" && colors?.length) {
         // 柱状图每个分类使用纯色
-        return colors.slice(0, data.length).map((c) => toSolid(c))
+        return colors.slice(0, data.length)
       }
       // 折线图/默认均使用纯色
-      return toSolid(color ?? "#3b82f6")
+      return color ?? "#3b82f6"
     })()
 
     const borderColor = (() => {
@@ -165,29 +147,27 @@ function ChartCanvas({
         // 饼图无需边框或统一边框
         return undefined
       }
-      if (type === "bar" && colors && colors.length) {
+      if (type === "bar" && colors?.length) {
         return colors.slice(0, data.length)
       }
       return color
     })()
 
-    const dataset: any = {
+    const dataset = {
       label: title || "",
       data,
       backgroundColor,
       borderColor,
-    }
-
-    // 线形图不使用区域填充，点与线均为纯色
-    if (type === "line") {
-      dataset.fill = false
-      dataset.pointBackgroundColor = toSolid(color)
-      dataset.pointBorderColor = toSolid(color)
+      ...(type === "line" ? {
+        fill: false,
+        pointBackgroundColor: color,
+        pointBorderColor: color,
+      } : {}),
     }
 
     ;(async () => {
       try {
-        const Chart = await ensureChart()
+        const Chart = (await import("chart.js/auto")).default
         // 检查组件是否已卸载
         if (cancelled) return
 
@@ -246,6 +226,8 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
   const [loadingList, setLoadingList] = useState(false)
   const [reloading, setReloading] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [copyFeedback, setCopyFeedback] = useState<string | null>(null)
   const [filterHeadhunter, setFilterHeadhunter] = useState<boolean>(false)
 
   // 查看全文弹窗
@@ -257,6 +239,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
   const openTextDialog = (title: string, content?: string) => {
     setTextDialogTitle(title)
     setTextDialogContent(content || "")
+    setCopyFeedback(null)
     setShowTextDialog(true)
   }
 
@@ -268,8 +251,8 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
   const copyDialogText = async () => {
     try {
       await navigator.clipboard.writeText(textDialogContent || "")
-      alert("已复制到剪贴板")
-    } catch (e) {
+      setCopyFeedback("已复制到剪贴板")
+    } catch {
       try {
         const ta = document.createElement("textarea")
         ta.value = textDialogContent || ""
@@ -277,19 +260,14 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
         ta.select()
         document.execCommand("copy")
         document.body.removeChild(ta)
-        alert("已复制到剪贴板")
-      } catch (e2) {
-        alert("复制失败，请手动选中复制")
+        setCopyFeedback("已复制到剪贴板")
+      } catch {
+        setCopyFeedback("复制失败，请手动选中复制")
       }
     }
   }
 
   const statusOptions = ["未投递", "已投递", "已过滤", "投递失败"]
-
-  useEffect(() => {
-    // 初次加载统计（应用当前筛选条件）
-    loadStats()
-  }, [])
 
   // 当实际页码/每页条数变化时，同步到输入框
   useEffect(() => {
@@ -299,10 +277,10 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
     setInputSize(size)
   }, [size])
 
-  // 勾选“过滤猎头岗位”后自动刷新列表（从第1页开始）
+  // 初次加载与切换「过滤猎头岗位」时刷新一次列表和统计
   useEffect(() => {
-    loadList(1, size)
-    loadStats()
+    void loadList(1, size)
+    void loadStats()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filterHeadhunter])
 
@@ -320,22 +298,33 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
     return s.slice(0, 10)
   }
 
-  const loadList = async (toPage = page, toSize = size) => {
+  const buildFilterParams = () => {
     const params = new URLSearchParams()
     if (statuses.length) params.set("statuses", statuses.join(","))
     if (location) params.set("location", location)
     if (experience) params.set("experience", experience)
     if (degree) params.set("degree", degree)
-    if (minK) params.set("minK", String(Number(minK)))
-    if (maxK) params.set("maxK", String(Number(maxK)))
+    const minNum = Number(minK)
+    if (minK.trim() !== "" && Number.isFinite(minNum)) params.set("minK", String(minNum))
+    const maxNum = Number(maxK)
+    if (maxK.trim() !== "" && Number.isFinite(maxNum)) params.set("maxK", String(maxNum))
     if (keyword) params.set("keyword", keyword)
     if (filterHeadhunter) params.set("filterHeadhunter", "true")
-    params.set("page", String(toPage))
-    params.set("size", String(toSize))
+    return params
+  }
+
+  const loadList = async (toPage = page, toSize = size) => {
+    const safePage = Math.max(1, Math.floor(Number(toPage) || 1))
+    const safeSize = Math.max(1, Math.min(1000, Math.floor(Number(toSize) || 20)))
+    const params = buildFilterParams()
+    params.set("page", String(safePage))
+    params.set("size", String(safeSize))
 
     try {
       setLoadingList(true)
+      setErrorMsg(null)
       const res = await fetch(`${API_BASE}/api/boss/list?${params.toString()}`)
+      if (!res.ok) throw new Error(`列表加载失败（HTTP ${res.status}）`)
       const data: PagedResult = await res.json()
       // 前端兜底过滤猎头（避免后端未更新导致的显示异常）
       const filteredItems = (data.items || []).filter(it => {
@@ -344,11 +333,12 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
         return !(hp.includes("猎头") || hp.includes("獵頭"))
       })
       setItems(filteredItems)
-      setTotal(data.total || 0)
-      setPage(data.page || toPage)
-      setSize(data.size || toSize)
+      setTotal(typeof data?.total === "number" ? data.total : 0)
+      setPage(data?.page || safePage)
+      setSize(data?.size || safeSize)
     } catch (e) {
       console.error("fetch list failed", e)
+      setErrorMsg(e instanceof Error ? e.message : "加载岗位列表失败，请确认本机服务已启动")
     } finally {
       setLoadingList(false)
     }
@@ -356,43 +346,36 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
 
   // 统计图加载：与列表共享相同筛选条件
   const loadStats = async () => {
-    const params = new URLSearchParams()
-    if (statuses.length) params.set("statuses", statuses.join(","))
-    if (location) params.set("location", location)
-    if (experience) params.set("experience", experience)
-    if (degree) params.set("degree", degree)
-    if (minK) params.set("minK", String(Number(minK)))
-    if (maxK) params.set("maxK", String(Number(maxK)))
-    if (keyword) params.set("keyword", keyword)
-    if (filterHeadhunter) params.set("filterHeadhunter", "true")
+    const params = buildFilterParams()
 
     try {
       setLoadingStats(true)
+      setErrorMsg(null)
       const res = await fetch(`${API_BASE}/api/boss/stats?${params.toString()}`)
+      if (!res.ok) throw new Error(`统计加载失败（HTTP ${res.status}）`)
       const data: StatsResponse = await res.json()
+      if (!data?.charts || !data?.kpi) throw new Error("统计接口返回数据格式异常")
       setStats(data)
     } catch (e) {
       console.error("fetch stats failed", e)
+      setErrorMsg(e instanceof Error ? e.message : "加载统计数据失败，请确认本机服务已启动")
     } finally {
       setLoadingStats(false)
     }
   }
 
-  useEffect(() => {
-    loadList(1, size)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
-
   const onReload = async () => {
     try {
       setReloading(true)
+      setErrorMsg(null)
       const res = await fetch(`${API_BASE}/api/boss/reload`)
-      const data = await res.json()
-      console.log("reload", data)
+      if (!res.ok) throw new Error(`刷新失败（HTTP ${res.status}）`)
+      await res.json()
       await loadList(1, size)
       await loadStats()
     } catch (e) {
       console.error("reload failed", e)
+      setErrorMsg(e instanceof Error ? e.message : "刷新数据失败")
     } finally {
       setReloading(false)
     }
@@ -401,16 +384,9 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
   const exportCSV = async () => {
     try {
       setExporting(true)
+      setErrorMsg(null)
       // 组装当前筛选条件
-      const baseParams = new URLSearchParams()
-      if (statuses.length) baseParams.set("statuses", statuses.join(","))
-      if (location) baseParams.set("location", location)
-      if (experience) baseParams.set("experience", experience)
-      if (degree) baseParams.set("degree", degree)
-      if (minK) baseParams.set("minK", String(Number(minK)))
-      if (maxK) baseParams.set("maxK", String(Number(maxK)))
-      if (keyword) baseParams.set("keyword", keyword)
-      if (filterHeadhunter) baseParams.set("filterHeadhunter", "true")
+      const baseParams = buildFilterParams()
 
       // 分页抓取，直到获取全部数据
       const pageSize = 1000
@@ -423,6 +399,7 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
         params.set("page", String(currentPage))
         params.set("size", String(pageSize))
         const res = await fetch(`${API_BASE}/api/boss/list?${params.toString()}`)
+        if (!res.ok) throw new Error(`导出失败（HTTP ${res.status}）`)
         const data: PagedResult = await res.json()
         let chunk = data.items || []
         // 导出也做兜底过滤，确保CSV不含猎头岗位
@@ -462,19 +439,10 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
         it.jobUrl || "",
         it.createdAt || "",
       ])
-      const csv = [header, ...rows]
-        .map((r) => r.map((v) => (String(v).includes(",") ? `"${String(v).replace(/"/g, '""')}"` : String(v))).join(","))
-        .join("\n")
-      const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" })
-      const url = URL.createObjectURL(blob)
-      const a = document.createElement("a")
-      a.href = url
-      a.download = `boss_jobs_${new Date().toISOString().slice(0, 10)}.csv`
-      a.click()
-      URL.revokeObjectURL(url)
+      exportCsvFile(`boss_jobs_${new Date().toISOString().slice(0, 10)}.csv`, header, rows)
     } catch (e) {
       console.error("export CSV failed", e)
-      alert("导出失败，请稍后重试")
+      setErrorMsg(e instanceof Error ? e.message : "导出失败，请稍后重试")
     } finally {
       setExporting(false)
     }
@@ -525,6 +493,12 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
         />
       )}
 
+      {errorMsg && (
+        <div role="alert" className="rounded-lg border border-destructive/30 bg-destructive/10 px-4 py-3 text-sm text-destructive">
+          {errorMsg}
+        </div>
+      )}
+
       {/* KPI 卡片 */}
       <div className="grid grid-cols-2 md:grid-cols-6 gap-4">
         {kpiCards.map((c, idx) => (
@@ -545,45 +519,60 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
               <CardTitle className="text-base">筛选与操作</CardTitle>
               <CardDescription>按状态、地区、经验、学历与薪资区间过滤列表</CardDescription>
             </div>
-            <div className="flex flex-wrap gap-3 rounded-full px-3 py-2 border border-white/20 bg-white/5 backdrop-blur-md shadow-sm">
-              {statusOptions.map((s) => (
+            <div className="flex flex-wrap gap-2 rounded-lg border border-border bg-muted/50 p-1.5">
+              {statusOptions.map((s) => {
+                const checked = statuses.includes(s)
+                return (
                 <label
                   key={s}
-                  className={`group inline-flex items-center gap-2 text-sm rounded-full px-3 py-1.5 transition-all border backdrop-blur-sm ${
-                    statuses.includes(s)
-                      ? "border-cyan-300/60 bg-gradient-to-r from-cyan-500/15 to-violet-500/15 text-cyan-900 dark:text-cyan-200 shadow"
-                      : "border-white/20 bg-white/8 text-foreground/80 hover:bg-white/12"
+                  className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                    checked
+                      ? "border-primary/40 bg-accent text-accent-foreground"
+                      : "border-transparent bg-card text-muted-foreground hover:border-border hover:text-foreground"
                   }`}
                 >
                   <input
                     type="checkbox"
-                    checked={statuses.includes(s)}
+                    checked={checked}
                     onChange={(e) => {
                       setStatuses((prev) => {
                         if (e.target.checked) return Array.from(new Set([...prev, s]))
                         return prev.filter((x) => x !== s)
                       })
                     }}
-                    className="sr-only peer"
+                    className="sr-only"
                   />
-                  <span className="inline-flex h-4 w-4 items-center justify-center rounded-md border border-white/30 bg-white/10 shadow-inner transition-all peer-checked:bg-cyan-400/60 peer-checked:border-cyan-300/80"></span>
+                  <span className={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border transition-colors ${checked ? "border-primary bg-primary text-primary-foreground" : "border-input bg-card"}`}>
+                    {checked && (
+                      <svg aria-hidden="true" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="h-2.5 w-2.5">
+                        <path d="M2.5 6.3 5 8.8 9.6 3.4" />
+                      </svg>
+                    )}
+                  </span>
                   {s}
                 </label>
-              ))}
+                )
+              })}
               <label
-                className={`group inline-flex items-center gap-2 text-sm rounded-full px-3 py-1.5 transition-all border backdrop-blur-sm ${
+                className={`inline-flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
                   filterHeadhunter
-                    ? "border-teal-300/60 bg-gradient-to-r from-teal-500/15 to-emerald-500/15 text-teal-900 dark:text-teal-200 shadow"
-                    : "border-white/20 bg-white/8 text-foreground/80 hover:bg-white/12"
+                    ? "border-primary/40 bg-accent text-accent-foreground"
+                    : "border-transparent bg-card text-muted-foreground hover:border-border hover:text-foreground"
                 }`}
               >
                 <input
                   type="checkbox"
                   checked={filterHeadhunter}
                   onChange={(e) => setFilterHeadhunter(e.target.checked)}
-                  className="sr-only peer"
+                  className="sr-only"
                 />
-                <span className="inline-flex h-4 w-4 items-center justify-center rounded-md border border-white/30 bg-white/10 shadow-inner transition-all peer-checked:bg-teal-400/60 peer-checked:border-teal-300/80"></span>
+                <span className={`inline-flex h-3.5 w-3.5 items-center justify-center rounded border transition-colors ${filterHeadhunter ? "border-primary bg-primary text-primary-foreground" : "border-input bg-card"}`}>
+                  {filterHeadhunter && (
+                    <svg aria-hidden="true" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" className="h-2.5 w-2.5">
+                      <path d="M2.5 6.3 5 8.8 9.6 3.4" />
+                    </svg>
+                  )}
+                </span>
                 过滤猎头岗位
               </label>
             </div>
@@ -623,9 +612,9 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                 await loadList(1, size)
                 await loadStats()
               }}
-              disabled={loadingList}
+              disabled={loadingList || loadingStats}
             >
-              <BiBarChart className="mr-2" /> 应用筛选
+              <BiBarChart className="mr-2" /> {loadingList || loadingStats ? "加载中..." : "应用筛选"}
             </Button>
             <Button variant="success" onClick={exportCSV} disabled={exporting}>
               <BiDownload className="mr-2" /> {exporting ? "导出中..." : "导出CSV"}
@@ -821,11 +810,14 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                         <button className={badgeClass("recruitment", it.recruitmentStatus)} title={it.recruitmentStatus} onClick={() => openTextDialog("招聘状态", it.recruitmentStatus)}>{it.recruitmentStatus || "-"}</button>
                       </td>
                       <td className="px-4 py-3 text-sm leading-6 whitespace-nowrap align-top border-r border-gray-200 dark:border-gray-700">
-                        {it.jobUrl ? (
-                          <a href={it.jobUrl} className="text-primary underline hover:text-primary/80 transition-colors" target="_blank" rel="noreferrer">链接</a>
-                        ) : (
-                          "-"
-                        )}
+                        {(() => {
+                          const safeHref = safeHttpUrl(it.jobUrl)
+                          return safeHref ? (
+                            <a href={safeHref} className="text-primary underline hover:text-primary/80 transition-colors" target="_blank" rel="noopener noreferrer">链接</a>
+                          ) : (
+                            "-"
+                          )
+                        })()}
                       </td>
                       <td className="px-4 py-3 text-sm leading-6 align-top border-r border-gray-200 dark:border-gray-700">
                         <div className="truncate cursor-pointer hover:text-primary transition-colors" title={it.companyAddress || '-'} onClick={() => openTextDialog("公司地址", it.companyAddress)}>{it.companyAddress || '-'}</div>
@@ -911,10 +903,13 @@ export default function AnalysisContent({ showHeader = false }: { showHeader?: b
                   value={textDialogContent || ''}
                   className="w-full h-[50vh] text-sm leading-6 rounded-md border p-2 bg-muted/30 dark:bg-neutral-800"
                 />
-                <div className="flex justify-end gap-2 mt-4">
-                  <Button variant="outline" onClick={selectDialogText} className="rounded-full px-4">全选</Button>
-                  <Button variant="success" onClick={copyDialogText} className="rounded-full px-4">复制</Button>
-                  <Button onClick={() => setShowTextDialog(false)} className="rounded-full px-4">关闭</Button>
+                <div className="flex items-center justify-between gap-2 mt-4">
+                  <span className="text-xs text-muted-foreground">{copyFeedback || ""}</span>
+                  <div className="flex items-center gap-2">
+                    <Button variant="outline" onClick={selectDialogText} className="rounded-full px-4">全选</Button>
+                    <Button variant="success" onClick={copyDialogText} className="rounded-full px-4">复制</Button>
+                    <Button onClick={() => setShowTextDialog(false)} className="rounded-full px-4">关闭</Button>
+                  </div>
                 </div>
               </CardContent>
             </Card>

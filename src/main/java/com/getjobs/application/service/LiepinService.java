@@ -10,16 +10,11 @@ import com.getjobs.application.mapper.LiepinMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.*;
 import jakarta.annotation.PostConstruct;
-import javax.sql.DataSource;
-import java.sql.Connection;
-import java.sql.Statement;
-import java.sql.PreparedStatement;
-import java.sql.Timestamp;
-import java.sql.Types;
 import java.util.stream.Collectors;
 
 /**
@@ -35,44 +30,18 @@ public class LiepinService {
     private final LiepinOptionMapper liepinOptionMapper;
     // 记录持久化相关依赖（整合自 LiepinRecordService）
     private final LiepinMapper liepinMapper;
-    private final DataSource dataSource;
 
     // ==================== 记录表初始化与快照保存 ====================
 
     @PostConstruct
     public void ensureTableExists() {
-        String createSql = "CREATE TABLE IF NOT EXISTS liepin_data (" +
-                " job_id            BIGINT PRIMARY KEY," +
-                " job_title         VARCHAR(200)," +
-                " job_link          VARCHAR(300)," +
-                " job_salary_text   VARCHAR(100)," +
-                " job_area          VARCHAR(100)," +
-                " job_edu_req       VARCHAR(50)," +
-                " job_exp_req       VARCHAR(50)," +
-                " job_publish_time  VARCHAR(50)," +
-                " comp_id           BIGINT," +
-                " comp_name         VARCHAR(200)," +
-                " comp_industry     VARCHAR(100)," +
-                " comp_scale        VARCHAR(50)," +
-                " hr_id             VARCHAR(64)," +
-                " hr_name           VARCHAR(50)," +
-                " hr_title          VARCHAR(100)," +
-                " hr_im_id          VARCHAR(64)," +
-                " delivered         INTEGER DEFAULT 0," +
-                " create_time       DATETIME," +
-                " update_time       DATETIME" +
-                ")";
-        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
-            stmt.execute(createSql);
-            // 兼容旧库：尝试添加 delivered 列（如已存在则忽略错误）
-            try {
-                stmt.execute("ALTER TABLE liepin_data ADD COLUMN delivered INTEGER DEFAULT 0");
-            } catch (Exception ignored) {}
-            // 兼容旧库：尝试移除无数据列（SQLite 3.35+ 支持；不支持则忽略错误）
-            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_function"); } catch (Exception ignored) {}
-            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN job_city"); } catch (Exception ignored) {}
-            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_full_name"); } catch (Exception ignored) {}
-            try { stmt.execute("ALTER TABLE liepin_data DROP COLUMN comp_kind"); } catch (Exception ignored) {}
+        try {
+            liepinMapper.createLiepinDataTableIfNotExists();
+            try { liepinMapper.addDeliveredColumnIfMissing(); } catch (Exception ignored) {}
+            try { liepinMapper.dropJobFunctionColumnIfPresent(); } catch (Exception ignored) {}
+            try { liepinMapper.dropJobCityColumnIfPresent(); } catch (Exception ignored) {}
+            try { liepinMapper.dropCompFullNameColumnIfPresent(); } catch (Exception ignored) {}
+            try { liepinMapper.dropCompKindColumnIfPresent(); } catch (Exception ignored) {}
             log.info("确保 liepin_data 表已存在");
         } catch (Exception e) {
             log.warn("创建 liepin_data 表失败: {}", e.getMessage());
@@ -152,6 +121,7 @@ public class LiepinService {
     /**
      * 批量插入岗位快照（仅不存在时），减少单次网络响应后的数据库操作时间
      */
+    @Transactional(rollbackFor = Exception.class)
     public void insertSnapshotsIfNotExistsBatch(java.util.List<LiepinEntity> entities) {
         if (entities == null || entities.isEmpty()) return;
 
@@ -175,12 +145,13 @@ public class LiepinService {
             }
         }
 
-        // 过滤出需要插入的记录
+        // 过滤出需要插入的记录（同时按批内 jobId 去重）
         java.util.List<LiepinEntity> toInsert = new java.util.ArrayList<>();
+        java.util.Set<Long> seenBatchIds = new java.util.HashSet<>(existingIds);
         LocalDateTime now = LocalDateTime.now();
         for (LiepinEntity e : entities) {
             if (e == null || e.getJobId() == null) continue;
-            if (existingIds.contains(e.getJobId())) continue;
+            if (!seenBatchIds.add(e.getJobId())) continue;
             if (e.getCreateTime() == null) e.setCreateTime(now);
             e.setUpdateTime(now);
             if (e.getDelivered() == null) e.setDelivered(0);
@@ -188,60 +159,8 @@ public class LiepinService {
         }
         if (toInsert.isEmpty()) return;
 
-        // 使用JDBC批量插入以提升性能
-        String sql = "INSERT INTO liepin_data (" +
-                "job_id, job_title, job_link, job_salary_text, job_area, job_edu_req, job_exp_req, job_publish_time, " +
-                "comp_id, comp_name, comp_industry, comp_scale, " +
-                "hr_id, hr_name, hr_title, hr_im_id, delivered, create_time, update_time) " +
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)";
-        try (Connection conn = dataSource.getConnection(); PreparedStatement ps = conn.prepareStatement(sql)) {
-            conn.setAutoCommit(false);
-            for (LiepinEntity e : toInsert) {
-                // 1 job_id
-                if (e.getJobId() == null) ps.setNull(1, Types.BIGINT); else ps.setLong(1, e.getJobId());
-                // 2 job_title
-                if (e.getJobTitle() == null) ps.setNull(2, Types.VARCHAR); else ps.setString(2, e.getJobTitle());
-                // 3 job_link
-                if (e.getJobLink() == null) ps.setNull(3, Types.VARCHAR); else ps.setString(3, e.getJobLink());
-                // 4 job_salary_text
-                if (e.getJobSalaryText() == null) ps.setNull(4, Types.VARCHAR); else ps.setString(4, e.getJobSalaryText());
-                // 5 job_area
-                if (e.getJobArea() == null) ps.setNull(5, Types.VARCHAR); else ps.setString(5, e.getJobArea());
-                // 6 job_edu_req
-                if (e.getJobEduReq() == null) ps.setNull(6, Types.VARCHAR); else ps.setString(6, e.getJobEduReq());
-                // 7 job_exp_req
-                if (e.getJobExpReq() == null) ps.setNull(7, Types.VARCHAR); else ps.setString(7, e.getJobExpReq());
-                // 8 job_publish_time
-                if (e.getJobPublishTime() == null) ps.setNull(8, Types.VARCHAR); else ps.setString(8, e.getJobPublishTime());
-                // 9 comp_id
-                if (e.getCompId() == null) ps.setNull(9, Types.BIGINT); else ps.setLong(9, e.getCompId());
-                // 10 comp_name
-                if (e.getCompName() == null) ps.setNull(10, Types.VARCHAR); else ps.setString(10, e.getCompName());
-                // 11 comp_industry
-                if (e.getCompIndustry() == null) ps.setNull(11, Types.VARCHAR); else ps.setString(11, e.getCompIndustry());
-                // 12 comp_scale
-                if (e.getCompScale() == null) ps.setNull(12, Types.VARCHAR); else ps.setString(12, e.getCompScale());
-                // 13 hr_id
-                if (e.getHrId() == null) ps.setNull(13, Types.VARCHAR); else ps.setString(13, e.getHrId());
-                // 14 hr_name
-                if (e.getHrName() == null) ps.setNull(14, Types.VARCHAR); else ps.setString(14, e.getHrName());
-                // 15 hr_title
-                if (e.getHrTitle() == null) ps.setNull(15, Types.VARCHAR); else ps.setString(15, e.getHrTitle());
-                // 16 hr_im_id
-                if (e.getHrImId() == null) ps.setNull(16, Types.VARCHAR); else ps.setString(16, e.getHrImId());
-                // 17 delivered
-                if (e.getDelivered() == null) ps.setNull(17, Types.INTEGER); else ps.setInt(17, e.getDelivered());
-                // 18 create_time
-                if (e.getCreateTime() == null) ps.setNull(18, Types.TIMESTAMP); else ps.setTimestamp(18, Timestamp.valueOf(e.getCreateTime()));
-                // 19 update_time
-                if (e.getUpdateTime() == null) ps.setNull(19, Types.TIMESTAMP); else ps.setTimestamp(19, Timestamp.valueOf(e.getUpdateTime()));
-
-                ps.addBatch();
-            }
-            ps.executeBatch();
-            conn.commit();
-        } catch (Exception e) {
-            log.warn("批量插入猎聘岗位快照失败: {}", e.getMessage());
+        for (LiepinEntity e : toInsert) {
+            liepinMapper.insertIgnore(e);
         }
     }
 
@@ -376,9 +295,9 @@ public class LiepinService {
             try { months = Integer.parseInt(mMonths.group(1)); } catch (Exception ignored) {}
         }
 
-        String cleaned = s.replaceAll("[·\u00B7\u00D7xX*].*$", "");
+        String cleaned = s.replaceAll("[·\u00B7\u00D7xX*].*$", "").trim();
         Integer minK = null, maxK = null;
-        java.util.regex.Matcher mRange = java.util.regex.Pattern.compile("(\\d+)[Kk].*?(\\d+)[Kk]").matcher(cleaned);
+        java.util.regex.Matcher mRange = java.util.regex.Pattern.compile("(\\d+)[Kk]?\\s*[-~–—]\\s*(\\d+)[Kk]").matcher(cleaned);
         java.util.regex.Matcher mSingle = java.util.regex.Pattern.compile("^(\\d+)[Kk]$").matcher(cleaned);
         if (mRange.find()) {
             try { minK = Integer.parseInt(mRange.group(1)); maxK = Integer.parseInt(mRange.group(2)); } catch (Exception ignored) {}
@@ -661,15 +580,18 @@ public class LiepinService {
             }
         }
 
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size, 1000));
         int total = filtered.size();
-        int from = Math.max(0, (page - 1) * size);
-        int to = Math.min(total, from + size);
+        long fromLong = (long) (safePage - 1) * safeSize;
+        int from = fromLong >= total ? total : (int) fromLong;
+        int to = (int) Math.min((long) total, (long) from + safeSize);
 
         PagedResult pr = new PagedResult();
-        pr.items = filtered.subList(from, to);
+        pr.items = from >= to ? Collections.emptyList() : filtered.subList(from, to);
         pr.total = total;
-        pr.page = page;
-        pr.size = size;
+        pr.page = safePage;
+        pr.size = safeSize;
         return pr;
     }
 }

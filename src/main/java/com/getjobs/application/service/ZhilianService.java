@@ -17,11 +17,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 import jakarta.annotation.PostConstruct;
-import javax.sql.DataSource;
-import java.sql.Connection;
-import java.sql.Statement;
 import java.util.*;
-import java.util.stream.Collectors;
 
 @Service
 @Slf4j
@@ -30,7 +26,6 @@ public class ZhilianService {
     private final ZhilianConfigMapper zhilianConfigMapper;
     private final ZhilianOptionMapper zhilianOptionMapper;
     private final ZhilianJobDataMapper zhilianJobDataMapper;
-    private final DataSource dataSource;
 
     /** 获取第一条配置（通常只有一条） */
     public ZhilianConfigEntity getFirstConfig() {
@@ -110,6 +105,7 @@ public class ZhilianService {
     public ZhilianConfigEntity updateConfig(ZhilianConfigEntity config) {
         if (config == null) return null;
         if (config.getId() != null) {
+            config.setUpdatedAt(java.time.LocalDateTime.now());
             zhilianConfigMapper.updateById(config);
             return zhilianConfigMapper.selectById(config.getId());
         }
@@ -182,22 +178,8 @@ public class ZhilianService {
 
     @PostConstruct
     public void ensureZhilianDataTableExists() {
-        String createSql = "CREATE TABLE IF NOT EXISTS zhilian_data (" +
-                " id INTEGER PRIMARY KEY AUTOINCREMENT," +
-                " job_id VARCHAR(64)," +
-                " job_title VARCHAR(200)," +
-                " job_link VARCHAR(300)," +
-                " salary VARCHAR(100)," +
-                " location VARCHAR(100)," +
-                " experience VARCHAR(100)," +
-                " degree VARCHAR(100)," +
-                " company_name VARCHAR(200)," +
-                " delivery_status VARCHAR(20) DEFAULT '未投递'," +
-                " create_time DATETIME," +
-                " update_time DATETIME" +
-                ")";
-        try (Connection conn = dataSource.getConnection(); Statement stmt = conn.createStatement()) {
-            stmt.execute(createSql);
+        try {
+            zhilianJobDataMapper.createZhilianDataTableIfNotExists();
             log.info("确保 zhilian_data 表已存在");
         } catch (Exception e) {
             log.warn("创建 zhilian_data 表失败: {}", e.getMessage());
@@ -509,15 +491,18 @@ public class ZhilianService {
             }
         }
 
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size, 1000));
         int total = filtered.size();
-        int from = Math.max(0, (page - 1) * size);
-        int to = Math.min(total, from + size);
+        long fromLong = (long) (safePage - 1) * safeSize;
+        int from = fromLong >= total ? total : (int) fromLong;
+        int to = (int) Math.min((long) total, (long) from + safeSize);
 
         PagedResult pr = new PagedResult();
-        pr.items = filtered.subList(from, to);
+        pr.items = from >= to ? java.util.Collections.emptyList() : filtered.subList(from, to);
         pr.total = total;
-        pr.page = page;
-        pr.size = size;
+        pr.page = safePage;
+        pr.size = safeSize;
         return pr;
     }
 

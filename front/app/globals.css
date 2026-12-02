@@ -4,70 +4,75 @@
 
 @layer base {
   :root {
-    /* shadcn/ui 原有颜色 - 保留 */
-    --background: 0 0% 100%;
-    --foreground: 222.2 84% 4.9%;
+    --background: 210 20% 97%;
+    --foreground: 218 26% 14%;
     --card: 0 0% 100%;
-    --card-foreground: 222.2 84% 4.9%;
+    --card-foreground: var(--foreground);
     --popover: 0 0% 100%;
-    --popover-foreground: 222.2 84% 4.9%;
-    --primary: 221.2 83.2% 53.3%;
-    --primary-foreground: 210 40% 98%;
-    --secondary: 210 40% 96.1%;
-    --secondary-foreground: 222.2 47.4% 11.2%;
-    --muted: 210 40% 96.1%;
-    --muted-foreground: 215.4 16.3% 46.9%;
-    --accent: 210 40% 96.1%;
-    --accent-foreground: 222.2 47.4% 11.2%;
-    --destructive: 0 84.2% 60.2%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 214.3 31.8% 91.4%;
-    --input: 214.3 31.8% 91.4%;
-    --ring: 221.2 83.2% 53.3%;
+    --popover-foreground: var(--foreground);
+    --primary: 168 72% 28%;
+    --primary-foreground: 0 0% 100%;
+    --secondary: 210 18% 93%;
+    --secondary-foreground: var(--foreground);
+    --muted: 210 18% 94%;
+    --muted-foreground: 215 14% 41%;
+    --accent: 166 56% 94%;
+    --accent-foreground: 168 74% 24%;
+    --destructive: 348 70% 42%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 214 16% 88%;
+    --input: 214 15% 78%;
+    --ring: 168 72% 32%;
     --radius: 0.5rem;
+    --app-panel-radius: 0.75rem;
+    --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+    --shadow-md: 0 8px 24px -4px rgba(15, 23, 42, 0.1), 0 2px 6px -2px rgba(15, 23, 42, 0.05);
 
-    /* Solid Next.js 模板颜色系统 */
-    --color-stroke: #eeeeee;
-    --color-strokedark: #2d2f40;
-    --color-hoverdark: #252a42;
-    --color-titlebg: #adfff8;
-    --color-titlebg2: #ffeac2;
-    --color-titlebgdark: #46495a;
-    --color-btndark: #292e45;
+    --color-stroke: hsl(var(--border));
+    --color-strokedark: hsl(var(--border));
+    --color-hoverdark: #1e2936;
+    --color-titlebg: #ccfbf1;
+    --color-titlebg2: #fef3c7;
+    --color-titlebgdark: #334155;
+    --color-btndark: #1e293b;
     --color-white: #ffffff;
-    --color-black: #181c31;
-    --color-blackho: #2c3149;
-    --color-blacksection: #1c2136;
-    --color-primary: #006bff;
-    --color-primaryho: #0063ec;
-    --color-meta: #20c5a8;
-    --color-waterloo: #757693;
-    --color-manatee: #999aa1;
-    --color-alabaster: #fbfbfb;
-    --color-zumthor: #edf5ff;
-    --color-socialicon: #d1d8e0;
+    --color-black: #111827;
+    --color-blackho: #1f2937;
+    --color-blacksection: #161d24;
+    --color-primary: hsl(var(--primary));
+    --color-primaryho: hsl(var(--accent-foreground));
+    --color-meta: #14b8a6;
+    --color-waterloo: hsl(var(--muted-foreground));
+    --color-manatee: hsl(var(--muted-foreground));
+    --color-alabaster: #f8fafc;
+    --color-zumthor: #f1f5f9;
+    --color-socialicon: #cbd5e1;
   }
 
   .dark {
-    --background: 222.2 84% 4.9%;
-    --foreground: 210 40% 98%;
-    --card: 222.2 84% 4.9%;
-    --card-foreground: 210 40% 98%;
-    --popover: 222.2 84% 4.9%;
-    --popover-foreground: 210 40% 98%;
-    --primary: 217.2 91.2% 59.8%;
-    --primary-foreground: 222.2 47.4% 11.2%;
-    --secondary: 217.2 32.6% 17.5%;
-    --secondary-foreground: 210 40% 98%;
-    --muted: 217.2 32.6% 17.5%;
-    --muted-foreground: 215 20.2% 65.1%;
-    --accent: 217.2 32.6% 17.5%;
-    --accent-foreground: 210 40% 98%;
-    --destructive: 0 62.8% 30.6%;
-    --destructive-foreground: 210 40% 98%;
-    --border: 217.2 32.6% 17.5%;
-    --input: 217.2 32.6% 17.5%;
-    --ring: 224.3 76.3% 48%;
+    --background: 216 24% 9%;
+    --foreground: 210 24% 94%;
+    --card: 216 22% 13%;
+    --card-foreground: var(--foreground);
+    --popover: 216 22% 15%;
+    --popover-foreground: var(--foreground);
+    --primary: 166 64% 52%;
+    --primary-foreground: 216 32% 10%;
+    --secondary: 216 18% 18%;
+    --secondary-foreground: var(--foreground);
+    --muted: 216 18% 17%;
+    --muted-foreground: 214 14% 68%;
+    --accent: 168 38% 18%;
+    --accent-foreground: 166 68% 76%;
+    --destructive: 350 62% 48%;
+    --destructive-foreground: 0 0% 100%;
+    --border: 216 16% 23%;
+    --input: 215 15% 32%;
+    --ring: 166 64% 56%;
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+    --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 12px 32px -4px rgba(0, 0, 0, 0.55);
   }
 }
 
@@ -76,42 +81,188 @@
     @apply border-border;
   }
   body {
-    @apply bg-background text-foreground;
+    @apply bg-background text-foreground antialiased;
+    font-family: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Segoe UI", system-ui, -apple-system, sans-serif;
     font-feature-settings: "rlig" 1, "calt" 1;
   }
 }
 
-/* 主题柔和背景辅助类：让右侧内容区与组件更自然融合 */
-.accent-teal { --accent-rgb: 20 184 166; }
-.accent-orange { --accent-rgb: 234 88 12; }
-.accent-amber { --accent-rgb: 245 158 11; }
-.accent-sky { --accent-rgb: 2 132 199; }
+@layer components {
+  .app-main {
+    flex: 1 1 0%;
+    min-width: 0;
+    padding: clamp(1rem, 2.6vw, 2rem) clamp(.75rem, 2.8vw, 2.25rem);
+    background: hsl(var(--background));
+  }
 
-.content-bg {
-  background-image:
-    radial-gradient(ellipse at top, rgb(var(--accent-rgb) / 0.12) 0%, transparent 60%),
-    linear-gradient(to bottom right, rgb(var(--accent-rgb) / 0.06), transparent);
+  .app-frame { max-width: 1240px; min-width: 0; margin-inline: auto; }
+
+  :where(.app-surface, .ws-panel, .ws-job) {
+    background: hsl(var(--card));
+    color: hsl(var(--card-foreground));
+    border: 1px solid hsl(var(--border));
+    border-radius: var(--app-panel-radius);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .app-sidebar {
+    color: hsl(var(--foreground));
+    background: hsl(var(--card));
+    box-shadow: var(--shadow-xs);
+  }
+  .app-sidebar :where(p, small), .app-sidebar-note { color: hsl(var(--muted-foreground)); }
+  .app-brand { color: hsl(var(--foreground)); }
+  .app-brand-mark {
+    background: linear-gradient(135deg, hsl(var(--primary)) 0%, hsl(168 78% 22%) 100%);
+    color: hsl(var(--primary-foreground));
+    box-shadow: 0 2px 6px hsl(var(--primary) / 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+  }
+  .app-menu a, .app-nav-control {
+    border-radius: var(--radius);
+    color: hsl(var(--muted-foreground));
+    transition: background-color .15s ease, color .15s ease, transform .12s ease;
+  }
+  .app-menu a:hover, .app-nav-control:hover {
+    background: hsl(var(--muted));
+    color: hsl(var(--foreground));
+  }
+  .app-menu a[aria-current] {
+    color: hsl(var(--accent-foreground));
+    background: hsl(var(--accent));
+    font-weight: 600;
+  }
+  .app-nav-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 1.35rem;
+    height: 1.25rem;
+    padding-inline: .38rem;
+    border-radius: 99px;
+    font-size: .7rem;
+    font-weight: 650;
+    font-variant-numeric: tabular-nums;
+    background: hsl(var(--muted));
+    color: hsl(var(--muted-foreground));
+  }
+  .app-nav-badge.is-urgent {
+    background: hsl(var(--primary));
+    color: hsl(var(--primary-foreground));
+  }
+  .app-nav-dot {
+    position: absolute;
+    top: .42rem;
+    right: .42rem;
+    width: .45rem;
+    height: .45rem;
+    border-radius: 99px;
+    background: hsl(var(--primary));
+    box-shadow: 0 0 0 2px hsl(var(--card));
+  }
+  .app-nav-rail-item[data-tooltip]:hover::after {
+    content: attr(data-tooltip);
+    position: absolute;
+    left: calc(100% + .6rem);
+    top: 50%;
+    transform: translateY(-50%);
+    z-index: 60;
+    white-space: nowrap;
+    pointer-events: none;
+    padding: .3rem .6rem;
+    border-radius: .45rem;
+    background: hsl(var(--foreground));
+    color: hsl(var(--background));
+    font-size: .76rem;
+    font-weight: 600;
+    box-shadow: var(--shadow-md);
+  }
+  .app-sidebar :where(button, summary) { cursor: pointer; }
+  .app-mobile-menu summary { list-style: none; }
+  .app-mobile-menu summary::-webkit-details-marker { display: none; }
+  .app-skip:focus {
+    z-index: 70; position: fixed; top: .5rem; left: .5rem; width: auto; height: auto;
+    clip: auto; clip-path: none; margin: 0; overflow: visible; white-space: normal;
+    border-radius: var(--radius); padding: .6rem 1rem; background: hsl(var(--card)); color: hsl(var(--foreground));
+    box-shadow: var(--shadow-md);
+  }
+  .app-sidebar :where(a, button, summary):focus-visible,
+  .app-page-header :where(a, button):focus-visible { outline: 2px solid hsl(var(--ring)); outline-offset: 2px; }
+
+  .app-page-header {
+    display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+    gap: .75rem 1.25rem; padding-block: 0 .9rem; border-bottom: 1px solid hsl(var(--border));
+  }
+  .app-page-heading { display: flex; flex: 1 1 18rem; min-width: 0; align-items: center; gap: .75rem; }
+  .app-page-icon {
+    display: grid; place-items: center; flex-shrink: 0;
+    width: 2.5rem; height: 2.5rem;
+    border-radius: var(--radius);
+    background: hsl(var(--accent));
+    color: hsl(var(--accent-foreground));
+    border: 1px solid hsl(var(--primary) / 0.14);
+  }
+  .app-page-icon svg { width: 1.2rem; height: 1.2rem; }
+  .app-page-section {
+    color: hsl(var(--muted-foreground));
+    font-size: .75rem;
+    font-weight: 600;
+    letter-spacing: .02em;
+  }
+  .app-page-header h1 {
+    font-size: clamp(1.3rem, 1.12rem + .7vw, 1.65rem);
+    line-height: 1.3;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    overflow-wrap: anywhere;
+  }
+  .app-page-description {
+    margin-top: .2rem;
+    color: hsl(var(--muted-foreground));
+    font-size: .875rem;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+  }
+  .app-page-actions { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; min-width: 0; max-width: 100%; }
+  .app-page-actions > div { min-width: 0; flex-wrap: wrap; }
+  .app-page-actions :is(button, a) { min-height: 2.5rem; max-width: 100%; }
+
+  @media (max-width: 640px) {
+    .app-page-actions :is(button, a) { min-height: 2.75rem; }
+    /* Compact cards wrap action and pagination rows, not the scrollable data tables. */
+    .app-surface .flex:has(> :is(button, input, select) ~ :is(button, input, select)) {
+      flex-wrap: wrap;
+    }
+    .app-surface .flex:has(> :is(button, input, select) ~ :is(button, input, select)) > .flex {
+      min-width: 0;
+      max-width: 100%;
+      margin-inline-start: 0;
+      flex-wrap: wrap;
+    }
+  }
 }
 
-/* Solid Next.js 模板工具类 */
+@media (prefers-reduced-motion: reduce) {
+  html:root body .app-shell * { scroll-behavior: auto; transition: none; animation: none; }
+}
+
 @layer utilities {
   .dropdown-panel {
-    @apply fixed z-[99999] max-h-56 overflow-y-auto rounded-md border shadow-lg;
-    background-color: rgba(255, 255, 255, 0.98);
+    @apply fixed z-[99999] max-h-60 overflow-y-auto rounded-lg border border-border bg-popover p-1 text-popover-foreground;
+    box-shadow: var(--shadow-md);
   }
 
-  .dark .dropdown-panel {
-    @apply bg-neutral-900 border-neutral-700;
-  }
-
-  /* 强制覆盖 input 自动填充样式 */
+  /* 保留自动填充的背景过渡，不提高它的优先级。 */
   input:-webkit-autofill,
   input:-webkit-autofill:hover,
   input:-webkit-autofill:focus,
   input:-webkit-autofill:active {
-    -webkit-box-shadow: 0 0 0 1000px rgba(255, 255, 255, 0.05) inset !important;
-    -webkit-text-fill-color: inherit !important;
     transition: background-color 5000s ease-in-out 0s;
+  }
+
+  :root input:-webkit-autofill,
+  :root input:-webkit-autofill:is(:hover, :focus, :active) {
+    -webkit-box-shadow: 0 0 0 1000px hsl(var(--card)) inset;
+    -webkit-text-fill-color: hsl(var(--foreground));
   }
 
   .no-scrollbar::-webkit-scrollbar {
@@ -122,49 +273,20 @@
     scrollbar-width: none;
   }
 
-  /* Framer Motion 动画辅助类 */
-  .animate_top {
-    animation: animateTop 0.6s ease-out;
-  }
-
-  .animate_left {
-    animation: animateLeft 0.6s ease-out;
-  }
-
-  .animate_right {
-    animation: animateRight 0.6s ease-out;
-  }
+  .animate_top { animation: animateTop 0.35s ease-out; }
+  .animate_left { animation: animateLeft 0.35s ease-out; }
+  .animate_right { animation: animateRight 0.35s ease-out; }
 
   @keyframes animateTop {
-    0% {
-      opacity: 0;
-      transform: translateY(-20px);
-    }
-    100% {
-      opacity: 1;
-      transform: translateY(0);
-    }
+    0% { opacity: 0; transform: translateY(-10px); }
+    100% { opacity: 1; transform: translateY(0); }
   }
-
   @keyframes animateLeft {
-    0% {
-      opacity: 0;
-      transform: translateX(-20px);
-    }
-    100% {
-      opacity: 1;
-      transform: translateX(0);
-    }
+    0% { opacity: 0; transform: translateX(-10px); }
+    100% { opacity: 1; transform: translateX(0); }
   }
-
   @keyframes animateRight {
-    0% {
-      opacity: 0;
-      transform: translateX(20px);
-    }
-    100% {
-      opacity: 1;
-      transform: translateX(0);
-    }
+    0% { opacity: 0; transform: translateX(10px); }
+    100% { opacity: 1; transform: translateX(0); }
   }
 }

@@ -2,6 +2,7 @@ package com.getjobs.application.init;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.CommandLineRunner;
@@ -26,6 +27,16 @@ public class DefaultPageConfigInitializer implements CommandLineRunner {
             "boss_config", "liepin_config", "job51_config", "zhilian_config", "ai", "boss_blacklist");
     private final JdbcTemplate jdbc;
     private final ObjectMapper objectMapper;
+
+    @PostConstruct
+    public void enableWalModeOnce() {
+        try {
+            String mode = jdbc.queryForObject("PRAGMA journal_mode=WAL", String.class);
+            log.info("SQLite 日志模式已确认: {}", mode);
+        } catch (Exception e) {
+            log.warn("启用 SQLite WAL 模式失败（继续使用当前模式）: {}", e.getClass().getSimpleName());
+        }
+    }
 
     @Override
     @Transactional

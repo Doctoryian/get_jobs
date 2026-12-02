@@ -17,10 +17,7 @@ import com.getjobs.worker.boss.BossConfig;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-
-import java.sql.Connection;
-import java.sql.ResultSet;
-import java.sql.Statement;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -49,29 +46,27 @@ public class BossService {
     private final BossConfigMapper bossConfigMapper;
     private final BlacklistMapper blacklistMapper;
     private final BossJobDataMapper bossJobDataMapper;
-    private final javax.sql.DataSource dataSource;
+    private final TransactionTemplate transactionTemplate;
 
     /** 为旧数据库补充开关，不覆盖已有配置；新空库也会在首次启动时补齐。 */
     @jakarta.annotation.PostConstruct
     public void ensureRepeatChatColumn() {
-        try (Connection connection = dataSource.getConnection();
-             Statement statement = connection.createStatement()) {
-            boolean tableExists = false;
+        try {
+            List<Map<String, Object>> columns = bossJobDataMapper.describeBossConfigColumns();
+            if (columns == null || columns.isEmpty()) return;
             Set<String> names = new java.util.HashSet<>();
-            try (ResultSet columns = statement.executeQuery("PRAGMA table_info('boss_config')")) {
-                while (columns.next()) {
-                    tableExists = true;
-                    names.add(columns.getString("name"));
-                }
+            for (Map<String, Object> col : columns) {
+                Object name = col.get("name");
+                if (name != null) names.add(String.valueOf(name));
             }
-            if (tableExists && !names.contains("allow_repeat_chat")) {
-                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN allow_repeat_chat INTEGER NOT NULL DEFAULT 0");
+            if (!names.contains("allow_repeat_chat")) {
+                bossJobDataMapper.addAllowRepeatChatColumn();
                 log.info("已添加Boss重复沟通开关，默认关闭");
             }
-            if (tableExists && !names.contains("repeat_chat_messages")) {
-                statement.executeUpdate("ALTER TABLE boss_config ADD COLUMN repeat_chat_messages TEXT");
+            if (!names.contains("repeat_chat_messages")) {
+                bossJobDataMapper.addRepeatChatMessagesColumn();
             }
-        } catch (java.sql.SQLException e) {
+        } catch (Exception e) {
             throw new IllegalStateException("无法初始化Boss重复沟通配置", e);
         }
     }
@@ -312,6 +307,13 @@ public class BossService {
 
         if (entity == null) {
             log.warn("boss_config 表为空，使用默认空配置");
+            config.setKeywords(Collections.emptyList());
+            config.setCityCode(Collections.emptyList());
+            config.setIndustry(Collections.emptyList());
+            config.setExperience(Collections.emptyList());
+            config.setDegree(Collections.emptyList());
+            config.setScale(Collections.emptyList());
+            config.setStage(Collections.emptyList());
             return config;
         }
 
@@ -484,6 +486,31 @@ public class BossService {
     }
 
     /**
+     * 获取所有「同公司同类型岗位被拒」拦截规则（格式：公司::岗位族）
+     */
+    public Set<String> getBlackCompanyRoles() {
+        return getBlacklistByType("company_role");
+    }
+
+    /**
+     * 记录「同公司同类型岗位被拒」规则，避免继续向同一公司的同类岗位其他 HR 投递。
+     */
+    public boolean addCompanyRoleRejection(String company, String jobTitle) {
+        String key = RoleFamilyNormalizer.buildCompanyRoleKey(company, jobTitle);
+        if (key.isEmpty()) {
+            return false;
+        }
+        return addBlacklist("company_role", key);
+    }
+
+    /**
+     * 检查目标岗位是否命中已记录的「同公司同类型岗位被拒」规则。
+     */
+    public boolean isCompanyRoleRejected(String company, String jobTitle) {
+        return RoleFamilyNormalizer.matchesAny(getBlackCompanyRoles(), company, jobTitle);
+    }
+
+    /**
      * 添加黑名单
      *
      * @param type  类型
@@ -547,82 +574,38 @@ public class BossService {
      * 若不满足，则进行一次在线迁移：创建新表、复制数据、替换旧表。
      */
     public void ensureBossDataColumnOrder() {
-        java.sql.Connection conn = null;
-        try {
-            conn = dataSource.getConnection();
-            try (java.sql.Statement stmt = conn.createStatement()) {
-                java.util.List<String> cols = new java.util.ArrayList<>();
-                try (java.sql.ResultSet rs = stmt.executeQuery("PRAGMA table_info('boss_data')")) {
-                    while (rs.next()) {
-                        cols.add(rs.getString("name"));
-                    }
-                }
-                if (cols.isEmpty()) return; // 表不存在或无列
-                boolean needMigrate = true;
-                if (cols.size() >= 3) {
-                    String c0 = cols.get(0) == null ? "" : cols.get(0).toLowerCase();
-                    String c1 = cols.get(1) == null ? "" : cols.get(1).toLowerCase();
-                    String c2 = cols.get(2) == null ? "" : cols.get(2).toLowerCase();
-                    // 允许第一列是 id 或 encrypt_id，但要求前两列满足 encrypt_id、encrypt_user_id 顺序
-                    if ("id".equals(c0) && "encrypt_id".equals(c1) && "encrypt_user_id".equals(c2)) {
-                        needMigrate = false;
-                    } else if ("encrypt_id".equals(c0) && "encrypt_user_id".equals(c1)) {
-                        needMigrate = false;
-                    }
-                }
-                if (!needMigrate) return;
+        // reloadBossData calls this on the same bean. An explicit transaction also covers that path.
+        boolean migrated = Boolean.TRUE.equals(transactionTemplate.execute(status -> migrateBossDataIfNeeded()));
+        if (migrated) log.info("已调整 boss_data 表列顺序：将 encrypt_id、encrypt_user_id 前置");
+    }
 
-                stmt.execute("BEGIN TRANSACTION");
-                // 新表：将 encrypt_id、encrypt_user_id 移到最前（紧随 id）
-                String createSql = "CREATE TABLE boss_data_new (" +
-                        "id INTEGER PRIMARY KEY AUTOINCREMENT, " +
-                        "encrypt_id TEXT, " +
-                        "encrypt_user_id TEXT, " +
-                        "company_name TEXT, " +
-                        "job_name TEXT, " +
-                        "salary TEXT, " +
-                        "location TEXT, " +
-                        "experience TEXT, " +
-                        "degree TEXT, " +
-                        "hr_name TEXT, " +
-                        "hr_position TEXT, " +
-                        "hr_active_status TEXT, " +
-                        "delivery_status TEXT, " +
-                        "job_description TEXT, " +
-                        "job_url TEXT, " +
-                        "recruitment_status TEXT, " +
-                        "company_address TEXT, " +
-                        "industry TEXT, " +
-                        "introduce TEXT, " +
-                        "financing_stage TEXT, " +
-                        "company_scale TEXT, " +
-                        "created_at TEXT, " +
-                        "updated_at TEXT" +
-                        ")";
-                stmt.execute(createSql);
-
-                String copySql = "INSERT INTO boss_data_new (" +
-                        "id, encrypt_id, encrypt_user_id, company_name, job_name, salary, location, experience, degree, " +
-                        "hr_name, hr_position, hr_active_status, delivery_status, job_description, job_url, recruitment_status, " +
-                        "company_address, industry, introduce, financing_stage, company_scale, created_at, updated_at" +
-                        ") SELECT " +
-                        "id, encrypt_id, encrypt_user_id, company_name, job_name, salary, location, experience, degree, " +
-                        "hr_name, hr_position, hr_active_status, delivery_status, job_description, job_url, recruitment_status, " +
-                        "company_address, industry, introduce, financing_stage, company_scale, created_at, updated_at " +
-                        "FROM boss_data";
-                stmt.execute(copySql);
-
-                stmt.execute("DROP TABLE boss_data");
-                stmt.execute("ALTER TABLE boss_data_new RENAME TO boss_data");
-                stmt.execute("COMMIT");
-                log.info("已调整 boss_data 表列顺序：将 encrypt_id、encrypt_user_id 前置");
-            }
-        } catch (Exception e) {
-            log.warn("调整 boss_data 列顺序失败：{}", e.getMessage());
-            try { if (conn != null) conn.createStatement().execute("ROLLBACK"); } catch (Exception ignore) {}
-        } finally {
-            try { if (conn != null) conn.close(); } catch (Exception ignore) {}
+    private boolean migrateBossDataIfNeeded() {
+        List<Map<String, Object>> rows = bossJobDataMapper.describeBossDataColumns();
+        if (rows == null || rows.isEmpty()) return false; // 表不存在或无列
+        List<String> cols = new ArrayList<>();
+        for (Map<String, Object> row : rows) {
+            Object name = row.get("name");
+            cols.add(name == null ? "" : String.valueOf(name));
         }
+        boolean needMigrate = true;
+        if (cols.size() >= 3) {
+            String c0 = cols.get(0).toLowerCase();
+            String c1 = cols.get(1).toLowerCase();
+            String c2 = cols.get(2).toLowerCase();
+            // 允许第一列是 id 或 encrypt_id，但要求前两列满足 encrypt_id、encrypt_user_id 顺序
+            if ("id".equals(c0) && "encrypt_id".equals(c1) && "encrypt_user_id".equals(c2)) {
+                needMigrate = false;
+            } else if ("encrypt_id".equals(c0) && "encrypt_user_id".equals(c1)) {
+                needMigrate = false;
+            }
+        }
+        if (!needMigrate) return false;
+
+        bossJobDataMapper.createBossDataNewTable();
+        bossJobDataMapper.copyBossDataToNewTable();
+        bossJobDataMapper.dropBossDataTable();
+        bossJobDataMapper.renameBossDataNewTable();
+        return true;
     }
 
     /**
@@ -819,81 +802,45 @@ public class BossService {
         charts.dailyTrend = new ArrayList<>();
         charts.hrActivity = new ArrayList<>();
 
-        try (Connection conn = dataSource.getConnection()) {
+        try {
             // KPI 基本计数
-            resp.kpi.total = scalarCount(conn, "SELECT COUNT(*) FROM boss_data");
-            resp.kpi.delivered = scalarCount(conn, "SELECT COUNT(*) FROM boss_data WHERE delivery_status='已投递'");
-            resp.kpi.pending = scalarCount(conn, "SELECT COUNT(*) FROM boss_data WHERE delivery_status='未投递'");
-            resp.kpi.filtered = scalarCount(conn, "SELECT COUNT(*) FROM boss_data WHERE delivery_status='已过滤'");
-            resp.kpi.failed = scalarCount(conn, "SELECT COUNT(*) FROM boss_data WHERE delivery_status='投递失败'");
+            resp.kpi.total = bossJobDataMapper.countAllBossData();
+            resp.kpi.delivered = bossJobDataMapper.countByDeliveryStatusValue("已投递");
+            resp.kpi.pending = bossJobDataMapper.countByDeliveryStatusValue("未投递");
+            resp.kpi.filtered = bossJobDataMapper.countByDeliveryStatusValue("已过滤");
+            resp.kpi.failed = bossJobDataMapper.countByDeliveryStatusValue("投递失败");
 
-            // 平均中位数K（忽略面议）
-            double sumMedian = 0.0; long countMedian = 0;
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT salary FROM boss_data WHERE salary IS NOT NULL")) {
-                while (rs.next()) {
-                    String s = rs.getString(1);
+            // 平均中位数K（忽略面议）与 salaryBuckets
+            double sumMedian = 0.0;
+            long countMedian = 0;
+            double maxMedian = 0.0;
+            List<Double> medians = new ArrayList<>();
+            List<String> salaries = bossJobDataMapper.listNonNullSalaries();
+            if (salaries != null) {
+                for (String s : salaries) {
                     SalaryInfo info = parseSalary(s);
                     if (info != null && info.medianK != null) {
-                        sumMedian += info.medianK;
+                        double m = info.medianK;
+                        sumMedian += m;
                         countMedian++;
+                        medians.add(m);
+                        if (m > maxMedian) maxMedian = m;
                     }
                 }
             }
             resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
 
-            // byStatus
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT delivery_status, COUNT(*) AS cnt FROM boss_data GROUP BY delivery_status")) {
-                while (rs.next()) charts.byStatus.add(new NameValue(nullSafe(rs.getString(1)), rs.getLong(2)));
-            }
-
-            // byCity TOP10（保留）
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT location, COUNT(*) AS cnt FROM boss_data GROUP BY location ORDER BY cnt DESC LIMIT 10")) {
-                while (rs.next()) charts.byCity.add(new NameValue(nullSafe(rs.getString(1)), rs.getLong(2)));
-            }
-
-            // byIndustry TOP10（新增）
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT industry, COUNT(*) AS cnt FROM boss_data GROUP BY industry ORDER BY cnt DESC LIMIT 10")) {
-                while (rs.next()) charts.byIndustry.add(new NameValue(nullSafe(rs.getString(1)), rs.getLong(2)));
-            }
-
-            // byCompany TOP10
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT company_name, COUNT(*) AS cnt FROM boss_data GROUP BY company_name ORDER BY cnt DESC LIMIT 10")) {
-                while (rs.next()) charts.byCompany.add(new NameValue(nullSafe(rs.getString(1)), rs.getLong(2)));
-            }
-
-            // byExperience
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT experience, COUNT(*) AS cnt FROM boss_data GROUP BY experience")) {
-                while (rs.next()) charts.byExperience.add(new NameValue(nullSafe(rs.getString(1)), rs.getLong(2)));
-            }
-
-            // byDegree
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT degree, COUNT(*) AS cnt FROM boss_data GROUP BY degree")) {
-                while (rs.next()) charts.byDegree.add(new NameValue(nullSafe(rs.getString(1)), rs.getLong(2)));
-            }
-
-            // dailyTrend（按日期聚合）
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT substr(created_at,1,10) AS d, COUNT(*) AS cnt FROM boss_data GROUP BY d ORDER BY d")) {
-                while (rs.next()) charts.dailyTrend.add(new NameValue(nullSafe(rs.getString(1)), rs.getLong(2)));
-            }
-
-            // hrActivity（仅统计活跃状态非空的 hr_name 计数）
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT hr_name, COUNT(*) AS cnt FROM boss_data WHERE hr_active_status IS NOT NULL AND TRIM(hr_active_status) <> '' GROUP BY hr_name")) {
-                while (rs.next()) charts.hrActivity.add(new NameValue(nullSafe(rs.getString(1)), rs.getLong(2)));
-            }
+            appendNameCounts(charts.byStatus, bossJobDataMapper.groupByDeliveryStatus());
+            appendNameCounts(charts.byCity, bossJobDataMapper.topLocations());
+            appendNameCounts(charts.byIndustry, bossJobDataMapper.topIndustries());
+            appendNameCounts(charts.byCompany, bossJobDataMapper.topCompanies());
+            appendNameCounts(charts.byExperience, bossJobDataMapper.groupByExperience());
+            appendNameCounts(charts.byDegree, bossJobDataMapper.groupByDegree());
+            appendNameCounts(charts.dailyTrend, bossJobDataMapper.groupByDailyTrend());
+            appendNameCounts(charts.hrActivity, bossJobDataMapper.groupByHrActivity());
 
             // salaryBuckets（基于中位数K按档统计，动态上限）
-            long b0_10=0,b10_15=0,b15_20=0,b20_top=0,b_ge_top=0;
-            double maxMedian = 0.0;
-            List<Double> medians = new ArrayList<>();
-            try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery("SELECT salary FROM boss_data WHERE salary IS NOT NULL")) {
-                while (rs.next()) {
-                    SalaryInfo info = parseSalary(rs.getString(1));
-                    if (info == null || info.medianK == null) continue;
-                    double m = info.medianK;
-                    medians.add(m);
-                    if (m > maxMedian) maxMedian = m;
-                }
-            }
+            long b0_10 = 0, b10_15 = 0, b15_20 = 0, b20_top = 0, b_ge_top = 0;
             int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5; // 向上取整到5的倍数
             if (topEdge <= 20) topEdge = 25; // 避免区间过窄
             for (double m : medians) {
@@ -1084,9 +1031,11 @@ public class BossService {
         }
     }
 
-    private long scalarCount(Connection conn, String sql) throws Exception {
-        try (Statement st = conn.createStatement(); ResultSet rs = st.executeQuery(sql)) {
-            return rs.next() ? rs.getLong(1) : 0L;
+    private void appendNameCounts(List<NameValue> target, List<BossJobDataMapper.NameCount> rows) {
+        if (rows == null) return;
+        for (BossJobDataMapper.NameCount row : rows) {
+            if (row == null) continue;
+            target.add(new NameValue(nullSafe(row.name()), row.cnt()));
         }
     }
 
@@ -1148,16 +1097,19 @@ public class BossService {
             }
         }
 
+        int safePage = Math.max(1, page);
+        int safeSize = Math.max(1, Math.min(size, 1000));
         int total = filtered.size();
-        int from = Math.max(0, (page - 1) * size);
-        int to = Math.min(total, from + size);
+        long fromLong = (long) (safePage - 1) * safeSize;
+        int from = fromLong >= total ? total : (int) fromLong;
+        int to = (int) Math.min((long) total, (long) from + safeSize);
         List<BossJobDataEntity> pageItems = from >= to ? Collections.emptyList() : filtered.subList(from, to);
 
         PagedResult result = new PagedResult();
         result.items = pageItems;
         result.total = total;
-        result.page = page;
-        result.size = size;
+        result.page = safePage;
+        result.size = safeSize;
         return result;
     }
 
@@ -1166,15 +1118,11 @@ public class BossService {
      */
     public Map<String, Object> reloadBossData() {
         Map<String, Object> resp = new HashMap<>();
-        Connection conn = null;
         try {
             ensureBossDataColumnOrder();
-            conn = dataSource.getConnection();
-            try (Statement st = conn.createStatement()) {
-                try { st.execute("PRAGMA wal_checkpoint(TRUNCATE)"); } catch (Exception ignore) {}
-                try { st.execute("VACUUM"); } catch (Exception ignore) {}
-            }
-            long total = scalarCount(conn, "SELECT COUNT(*) FROM boss_data");
+            try { bossJobDataMapper.walCheckpoint(); } catch (Exception ignore) {}
+            try { bossJobDataMapper.vacuum(); } catch (Exception ignore) {}
+            long total = bossJobDataMapper.countAllBossData();
             resp.put("success", true);
             resp.put("message", "刷新完成");
             resp.put("total", total);
@@ -1182,8 +1130,6 @@ public class BossService {
             log.warn("刷新boss_data失败: {}", e.getMessage());
             resp.put("success", false);
             resp.put("message", "刷新失败: " + e.getMessage());
-        } finally {
-            try { if (conn != null) conn.close(); } catch (Exception ignore) {}
         }
         return resp;
     }

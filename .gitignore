@@ -14,7 +14,6 @@ CLAUDE.md
 .claude
 nul
 dist.zip
-db/
 # Playwright
 .playwright/
 ms-playwright/
@@ -31,7 +30,6 @@ playwright-*
 ### NetBeans ###
 /nbproject/private/
 /nbbuild/
-/dist/
 /nbdist/
 /.nb-gradle/
 build/
@@ -60,9 +58,17 @@ chromedriver
 # Database files
 db/
 *.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # Frontend build output
 dist/
+
+# Python / Ruff cache
+.ruff_cache/
+__pycache__/
+*.pyc
 
 # Gradle cache
 .gradle/

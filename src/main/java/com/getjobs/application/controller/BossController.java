@@ -28,7 +28,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 @Slf4j
 @RestController
 @RequestMapping("/api/boss")
-@CrossOrigin(origins = "*")
 @RequiredArgsConstructor
 public class BossController {
     private static final ObjectMapper objectMapper = new ObjectMapper();
@@ -42,7 +41,7 @@ public class BossController {
     /** SSE - Boss投递任务进度推送 */
     @GetMapping(value = "/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamBossProgress() {
-        SseEmitter emitter = new SseEmitter(0L); // 永不超时
+        SseEmitter emitter = new SseEmitter();
         bossProgressEmitters.add(emitter);
 
         emitter.onCompletion(() -> {
@@ -59,9 +58,13 @@ public class BossController {
         });
 
         try {
-            emitter.send(SseEmitter.event().name("connected").data(Map.of("message", "已连接到Boss投递进度推送")));
+            synchronized (emitter) {
+                emitter.send(SseEmitter.event().name("connected").data(Map.of("message", "已连接到Boss投递进度推送")));
+            }
         } catch (IOException e) {
-            log.error("发送SSE连接消息失败", e);
+            bossProgressEmitters.remove(emitter);
+            try { emitter.completeWithError(e); } catch (Exception ignored) {}
+            log.debug("发送SSE连接消息失败: {}", e.getMessage());
         }
         return emitter;
     }
@@ -69,6 +72,12 @@ public class BossController {
     /** POST - 启动Boss投递任务 */
     @PostMapping("/execute")
     public ResponseEntity<Map<String, Object>> executeBoss() {
+        if (!playwrightManager.isLoggedIn("boss")) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "not_logged_in",
+                    "message", "请先登录Boss直聘"
+            ));
+        }
         if (bossJobService.isRunning()) {
             return ResponseEntity.ok(Map.of(
                     "status", "already_running",
@@ -115,10 +124,9 @@ public class BossController {
             log.info("通过API启动Boss任务成功");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
-            log.error("启动Boss任务失败", e);
+            log.error("启动Boss任务失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "启动Boss任务失败: " + e.getMessage());
-            response.put("error", e.getClass().getSimpleName());
+            response.put("message", "启动Boss任务失败，请检查登录与配置后重试");
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -139,9 +147,9 @@ public class BossController {
             log.info("通过API停止Boss任务");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
-            log.error("停止Boss任务失败", e);
+            log.error("停止Boss任务失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "停止Boss任务失败: " + e.getMessage());
+            response.put("message", "停止Boss任务失败");
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -162,9 +170,9 @@ public class BossController {
             response.put("message", "Boss已退出登录，数据库Cookie和上下文Cookie均已清理");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
-            log.error("退出登录失败", e);
+            log.error("退出登录失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "退出登录失败: " + e.getMessage());
+            response.put("message", "退出登录失败");
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -177,19 +185,28 @@ public class BossController {
 
     private void sendBossProgress(JobProgressMessage message) {
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
+        String serialized;
+        try {
+            serialized = objectMapper.writeValueAsString(message);
+        } catch (Exception e) {
+            log.warn("序列化Boss进度消息失败: {}", e.getMessage());
+            return;
+        }
         for (SseEmitter emitter : bossProgressEmitters) {
             try {
-                emitter.send(SseEmitter.event().name("progress").data(objectMapper.writeValueAsString(message)));
+                synchronized (emitter) {
+                    emitter.send(SseEmitter.event().name("progress").data(serialized));
+                }
             } catch (Exception e) {
                 if (e instanceof AsyncRequestNotUsableException ||
                         e instanceof ClientAbortException ||
                         (e.getCause() instanceof ClientAbortException) ||
                         (e instanceof IOException && String.valueOf(e.getMessage()).contains("中止了一个已建立的连接"))) {
                     log.debug("Boss进度 SSE 客户端已断开，移除连接: {}", e.getMessage());
-                    try { emitter.complete(); } catch (Exception ignored) {}
                 } else {
-                    log.error("发送Boss进度消息失败", e);
+                    log.warn("发送Boss进度消息失败: {}", e.getMessage());
                 }
+                try { emitter.complete(); } catch (Exception ignored) {}
                 deadEmitters.add(emitter);
             }
         }
@@ -203,17 +220,12 @@ public class BossController {
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
         for (SseEmitter emitter : bossProgressEmitters) {
             try {
-                emitter.send(SseEmitter.event().name("ping").data("keep-alive"));
-            } catch (Exception e) {
-                if (e instanceof AsyncRequestNotUsableException ||
-                        e instanceof ClientAbortException ||
-                        (e.getCause() instanceof ClientAbortException) ||
-                        (e instanceof IOException && String.valueOf(e.getMessage()).contains("中止了一个已建立的连接"))) {
-                    log.debug("Boss进度 SSE 客户端已断开（心跳），移除连接: {}", e.getMessage());
-                    try { emitter.complete(); } catch (Exception ignored) {}
-                } else {
-                    log.error("发送Boss进度心跳失败", e);
+                synchronized (emitter) {
+                    emitter.send(SseEmitter.event().name("ping").data("keep-alive"));
                 }
+            } catch (Exception e) {
+                log.debug("Boss进度 SSE 心跳失败，移除连接: {}", e.getMessage());
+                try { emitter.complete(); } catch (Exception ignored) {}
                 deadEmitters.add(emitter);
             }
         }

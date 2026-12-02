@@ -1,7 +1,6 @@
 package com.getjobs.application.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
-import com.getjobs.application.entity.CookieEntity;
 import com.getjobs.application.entity.Job51ConfigEntity;
 import com.getjobs.application.entity.Job51OptionEntity;
 import com.getjobs.application.service.CookieService;
@@ -27,6 +26,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
 /**
@@ -36,7 +36,6 @@ import java.util.stream.Collectors;
 @Slf4j
 @RestController
 @RequestMapping("/api")
-@CrossOrigin(origins = "*")
 @RequiredArgsConstructor
 public class JobController {
     private static final ObjectMapper objectMapper = new ObjectMapper();
@@ -50,13 +49,14 @@ public class JobController {
     // SSE emitter lists
     private final List<SseEmitter> job51ProgressEmitters = new CopyOnWriteArrayList<>();
     private final List<SseEmitter> loginStatusEmitters = new CopyOnWriteArrayList<>();
+    private final AtomicBoolean loginStatusListenerRegistered = new AtomicBoolean();
 
     // ==================== 51job 投递进度 SSE ====================
 
     /** SSE - 51job投递任务进度推送 */
     @GetMapping(value = "/51job/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamJob51Progress() {
-        SseEmitter emitter = new SseEmitter(0L); // 0 = 永不超时
+        SseEmitter emitter = new SseEmitter();
         job51ProgressEmitters.add(emitter);
 
         emitter.onCompletion(() -> {
@@ -75,11 +75,13 @@ public class JobController {
         });
 
         try {
-            emitter.send(SseEmitter.event()
+            sendSseEvent(emitter, SseEmitter.event()
                     .name("connected")
                     .data(Map.of("message", "已连接到51job投递进度推送")));
-        } catch (IOException e) {
+        } catch (Exception e) {
             log.error("发送SSE连接消息失败", e);
+            job51ProgressEmitters.remove(emitter);
+            try { emitter.complete(); } catch (Exception ignored) {}
         }
 
         return emitter;
@@ -88,10 +90,12 @@ public class JobController {
     /** SSE - 登录状态变化推送 */
     @GetMapping(value = "/jobs/login-status/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamLoginStatus() {
-        SseEmitter emitter = new SseEmitter(0L);
+        SseEmitter emitter = new SseEmitter();
         loginStatusEmitters.add(emitter);
 
-        playwrightManager.addLoginStatusListener(this::sendLoginStatusChange);
+        if (loginStatusListenerRegistered.compareAndSet(false, true)) {
+            playwrightManager.addLoginStatusListener(this::sendLoginStatusChange);
+        }
 
         emitter.onCompletion(() -> {
             log.info("登录状态SSE连接已完成");
@@ -114,7 +118,7 @@ public class JobController {
             boolean job51LoggedIn = playwrightManager.isLoggedIn("51job");
             boolean zhilianLoggedIn = playwrightManager.isLoggedIn("zhilian");
 
-            emitter.send(SseEmitter.event()
+            sendSseEvent(emitter, SseEmitter.event()
                     .name("connected")
                     .data(Map.of(
                             "message", "已连接到登录状态推送",
@@ -123,18 +127,26 @@ public class JobController {
                             "job51LoggedIn", job51LoggedIn,
                             "zhilianLoggedIn", zhilianLoggedIn
                     )));
-        } catch (IOException e) {
+        } catch (Exception e) {
             log.error("发送SSE连接消息失败", e);
+            loginStatusEmitters.remove(emitter);
+            try { emitter.complete(); } catch (Exception ignored) {}
         }
 
         return emitter;
+    }
+
+    private void sendSseEvent(SseEmitter emitter, SseEmitter.SseEventBuilder event) throws IOException {
+        synchronized (emitter) {
+            emitter.send(event);
+        }
     }
 
     private void sendJob51Progress(JobProgressMessage message) {
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
         for (SseEmitter emitter : job51ProgressEmitters) {
             try {
-                emitter.send(SseEmitter.event()
+                sendSseEvent(emitter, SseEmitter.event()
                         .name("progress")
                         .data(objectMapper.writeValueAsString(message)));
             } catch (Exception e) {
@@ -157,7 +169,7 @@ public class JobController {
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
         for (SseEmitter emitter : loginStatusEmitters) {
             try {
-                emitter.send(SseEmitter.event()
+                sendSseEvent(emitter, SseEmitter.event()
                         .name("login-status")
                         .data(objectMapper.writeValueAsString(Map.of(
                                 "platform", change.platform(),
@@ -187,7 +199,7 @@ public class JobController {
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
         for (SseEmitter emitter : loginStatusEmitters) {
             try {
-                emitter.send(SseEmitter.event().name("ping").data("keep-alive"));
+                sendSseEvent(emitter, SseEmitter.event().name("ping").data("keep-alive"));
             } catch (Exception e) {
                 if (e instanceof AsyncRequestNotUsableException ||
                         e instanceof ClientAbortException ||
@@ -204,14 +216,14 @@ public class JobController {
         loginStatusEmitters.removeAll(deadEmitters);
     }
 
-    /** 心跳 - Boss进度 SSE */
+    /** 心跳 - 51job进度 SSE */
     @Scheduled(fixedRate = 30000)
     public void heartbeatJob51Progress() {
         if (job51ProgressEmitters.isEmpty()) return;
         List<SseEmitter> deadEmitters = new CopyOnWriteArrayList<>();
         for (SseEmitter emitter : job51ProgressEmitters) {
             try {
-                emitter.send(SseEmitter.event().name("ping").data("keep-alive"));
+                sendSseEvent(emitter, SseEmitter.event().name("ping").data("keep-alive"));
             } catch (Exception e) {
                 if (e instanceof AsyncRequestNotUsableException ||
                         e instanceof ClientAbortException ||
@@ -337,28 +349,10 @@ public class JobController {
     /** 读取数据库中的 51job Cookie 记录 */
     @GetMapping("/51job/cookie")
     public ResponseEntity<Map<String, Object>> get51jobCookieRecord() {
-        Map<String, Object> response = new HashMap<>();
         try {
-            CookieEntity cookie = cookieService.getCookieByPlatform("51job");
-            Map<String, Object> data = new HashMap<>();
-            if (cookie != null) {
-                data.put("platform", cookie.getPlatform());
-                data.put("cookie_value", cookie.getCookieValue());
-                data.put("remark", cookie.getRemark());
-                data.put("created_at", cookie.getCreatedAt());
-                data.put("updated_at", cookie.getUpdatedAt());
-            } else {
-                data.put("platform", "51job");
-                data.put("cookie_value", null);
-                data.put("message", "未找到51job Cookie记录");
-            }
-            response.put("success", true);
-            response.put("data", data);
-            return ResponseEntity.ok(response);
+            return ResponseEntity.ok(Map.of("success", true, "data", cookieService.status("51job")));
         } catch (Exception e) {
-            response.put("success", false);
-            response.put("message", "读取Cookie记录失败: " + e.getMessage());
-            return ResponseEntity.internalServerError().body(response);
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "读取会话配置状态失败"));
         }
     }
 
