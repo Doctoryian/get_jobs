@@ -42,6 +42,7 @@ public class Liepin {
     private final List<String> resultList = new ArrayList<>();
     private final List<LiepinEntity> lastApiEntities = new ArrayList<>();
     private boolean monitoringRegistered = false;
+    private java.util.function.Consumer<Response> responseListener;
     @Setter
     private LiepinConfig config;
     @Getter
@@ -50,6 +51,11 @@ public class Liepin {
     private Page page;
     @Autowired
     private LiepinService liepinService;
+    @Autowired(required = false)
+    private com.getjobs.application.service.BossService bossService;
+    @Autowired(required = false)
+    private com.getjobs.application.service.NotificationService notificationService;
+    private com.getjobs.worker.common.DeliverySafetyGuard safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
 
     public interface ProgressCallback {
         void onProgress(String message, Integer current, Integer total);
@@ -63,20 +69,11 @@ public class Liepin {
     public void prepare() {
         this.startDate = new Date();
         this.resultList.clear();
+        this.safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
 
-        // 监控猎聘接口请求与返回，输出被拦截的URL（精确匹配PC搜索相关接口）
+        // 监控猎聘接口返回，并在 execute() 结束时解绑避免原型 Bean 在单例 Page 上泄漏监听器
         if (page != null && !monitoringRegistered) {
-            // 请求拦截日志（仅搜索岗位接口）
-            page.onRequest(req -> {
-                try {
-                    String url = req.url();
-                    if (url != null && url.contains("com.liepin.searchfront4c.pc-search-job")
-                            && !url.contains("com.liepin.searchfront4c.pc-search-job-cond-init")) {
-                        // log.info("[拦截][请求] {}", url);
-                    }
-                } catch (Exception ignored) {}
-            });
-            page.onResponse((Response response) -> {
+            responseListener = (Response response) -> {
                 try {
                     String url = response.url();
                     if (url != null && response.status() == 200 &&
@@ -88,7 +85,6 @@ public class Liepin {
                         if (contentType == null || contentType.contains("application/json")) {
                             String text = response.text();
                             if (text != null && !text.isEmpty()) {
-                                // 尝试解析，若结构不符合则在方法内直接返回
                                 parseAndPersistLiepinData(text);
                             }
                         }
@@ -96,8 +92,20 @@ public class Liepin {
                 } catch (Exception e) {
                     log.warn("监控猎聘接口响应时发生错误: {}", e.getMessage());
                 }
-            });
+            };
+            page.onResponse(responseListener);
             monitoringRegistered = true;
+        }
+    }
+
+    private void detachListeners() {
+        if (page != null && responseListener != null) {
+            try {
+                page.offResponse(responseListener);
+            } catch (Exception ignored) {
+            }
+            responseListener = null;
+            monitoringRegistered = false;
         }
     }
 
@@ -109,23 +117,25 @@ public class Liepin {
             throw new IllegalStateException("Liepin.config 未设置");
         }
 
-        // 在开始执行前确保已注册接口监听
         prepare();
-
-        List<String> keywords = config.getKeywords();
-        if (keywords == null || keywords.isEmpty()) {
-            log.warn("未配置关键词，执行结束");
-            return 0;
-        }
-
-        for (String keyword : keywords) {
-            if (shouldStop()) {
-                info("收到停止指令，提前结束关键词循环");
-                break;
+        try {
+            List<String> keywords = config.getKeywords();
+            if (keywords == null || keywords.isEmpty()) {
+                log.warn("未配置关键词，执行结束");
+                return 0;
             }
-            submit(keyword);
+
+            for (String keyword : keywords) {
+                if (shouldStop()) {
+                    info("收到停止指令，提前结束关键词循环");
+                    break;
+                }
+                submit(keyword);
+            }
+            return resultList.size();
+        } finally {
+            detachListeners();
         }
-        return resultList.size();
     }
 
     // ========== 解析接口JSON并保存到数据库 ==========
@@ -230,7 +240,8 @@ public class Liepin {
         // 清洗关键词：去掉前后引号与多余空白
         String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
         lastApiEntities.clear();
-        page.navigate(getSearchUrl() + "&key=" + cleanKeyword);
+        String encodedKeyword = java.net.URLEncoder.encode(cleanKeyword, java.nio.charset.StandardCharsets.UTF_8);
+        page.navigate(getSearchUrl() + "&key=" + encodedKeyword);
         
         // 等待分页元素加载
         page.waitForSelector(PAGINATION_BOX, new Page.WaitForSelectorOptions().setTimeout(10000));
@@ -513,6 +524,18 @@ public class Liepin {
 
             // 检查按钮文本并点击
             if (button != null && buttonText.contains("聊一聊")) {
+                java.util.Set<String> rejectedRoles = bossService != null ? bossService.getBlackCompanyRoles() : java.util.Collections.emptySet();
+                com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
+                        safetyGuard.checkBeforeDelivery(companyName, jobName, rejectedRoles);
+                if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
+                    log.info("[猎聘] {}", guard.reason());
+                    continue;
+                }
+                if (guard.shouldStopRun()) {
+                    log.warn("[猎聘] {}", guard.reason());
+                    if (progressCallback != null) progressCallback.onProgress(guard.reason(), resultList.size(), null);
+                    break;
+                }
                 try {
                     // 在点击按钮前进行鼠标微调，先向右移动2像素，再向左移动2像素
                     try {
@@ -564,6 +587,8 @@ public class Liepin {
                         if (jobIdForUpdate != null) {
                             liepinService.markDelivered(jobIdForUpdate);
                         }
+                        safetyGuard.recordDeliverySuccess();
+                        safetyGuard.humanPacedWait(this::shouldStop);
                         
                     } catch (Exception e) {
                         log.warn("关闭聊天窗口失败，但投递可能已成功: {}", e.getMessage());
@@ -573,10 +598,16 @@ public class Liepin {
                         if (jobIdForUpdate != null) {
                             liepinService.markDelivered(jobIdForUpdate);
                         }
+                        safetyGuard.recordDeliverySuccess();
+                        safetyGuard.humanPacedWait(this::shouldStop);
                     }
                     
                 } catch (Exception e) {
                     log.error("点击按钮失败: {}", e.getMessage());
+                    if (safetyGuard.recordErrorAndCheckBreaker("猎聘", e.getMessage(), notificationService)) {
+                        if (progressCallback != null) progressCallback.onProgress(safetyGuard.getTrippedReason(), resultList.size(), null);
+                        break;
+                    }
                 }
             } else {
                 // 如果按钮是“继续聊”，视为已投递

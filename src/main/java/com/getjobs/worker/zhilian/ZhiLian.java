@@ -47,6 +47,11 @@ public class ZhiLian {
     private static final String HOME_URL = "https://www.zhaopin.com/sou/";
 
     private final ZhilianService zhilianService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.getjobs.application.service.BossService bossService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.getjobs.application.service.NotificationService notificationService;
+    private com.getjobs.worker.common.DeliverySafetyGuard safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
 
     private static class PageJob {
         int index;
@@ -77,6 +82,7 @@ public class ZhiLian {
         log.info("智联招聘准备工作开始...");
         resultList.clear();
         isLimit = false;
+        safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
         log.info("智联招聘准备工作完成");
     }
 
@@ -300,70 +306,87 @@ public class ZhiLian {
                 }
             }
 
-            for (PageJob pj : jobs) {
-                if (shouldStop()) {
-                    sendProgress("用户取消投递或已达上限", null, null);
-                    return false;
-                }
-
-                Locator card = page.locator("div.joblist-box__item").nth(pj.index);
-                Locator applyBtn = card.locator("button.collect-and-apply__btn");
-                if (applyBtn.count() == 0) {
-                    log.info("岗位【{}】未找到立即投递按钮，跳过", pj.jobTitle);
-                    continue;
-                }
+            // 在分页循环外层注册子窗口关闭监听器，避免 click 后立即 offPage 导致弹窗泄漏，并去除错误的 sleep(200) 秒休眠
+            java.util.function.Consumer<Page> closer = (Page newPage) -> {
                 try {
-                    // 点击前：注册监听器，统一关闭由当前页面打开的新窗口（弹出页）
-                    java.util.function.Consumer<Page> closer = (Page newPage) -> {
+                    if (newPage.opener() == page) {
                         try {
-                            // 只关闭由当前 page 打开的子窗口，避免误伤
-                            if (newPage.opener() == page) {
-                                try { newPage.waitForLoadState(); } catch (Exception ignored) {}
-                                try { PlaywrightUtil.sleep(200); } catch (Exception ignored) {}
-                                try { newPage.close(); } catch (Exception ignored) {}
-                            }
+                            newPage.waitForLoadState(com.microsoft.playwright.options.LoadState.DOMCONTENTLOADED,
+                                    new Page.WaitForLoadStateOptions().setTimeout(5000));
                         } catch (Exception ignored) {}
-                    };
-                    page.context().onPage(closer);
+                        try { newPage.close(); } catch (Exception ignored) {}
+                    }
+                } catch (Exception ignored) {}
+            };
+            page.context().onPage(closer);
+            try {
+                java.util.Set<String> rejectedRoles = bossService != null ? bossService.getBlackCompanyRoles() : java.util.Collections.emptySet();
+                for (PageJob pj : jobs) {
+                    if (shouldStop()) {
+                        sendProgress("用户取消投递或已达上限", null, null);
+                        return false;
+                    }
 
-                    // 仅通过监听器捕捉并关闭由当前页打开的新窗口，避免与 waitForPopup 产生竞态
+                    com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
+                            safetyGuard.checkBeforeDelivery(pj.companyName, pj.jobTitle, rejectedRoles);
+                    if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
+                        log.info("[智联] {}", guard.reason());
+                        continue;
+                    }
+                    if (guard.shouldStopRun()) {
+                        log.warn("[智联] {}", guard.reason());
+                        sendProgress(guard.reason(), resultList.size(), null);
+                        isLimit = true;
+                        return false;
+                    }
+
+                    Locator card = page.locator("div.joblist-box__item").nth(pj.index);
+                    Locator applyBtn = card.locator("button.collect-and-apply__btn");
+                    if (applyBtn.count() == 0) {
+                        log.info("岗位【{}】未找到立即投递按钮，跳过", pj.jobTitle);
+                        continue;
+                    }
                     try {
                         applyBtn.click(); /* 点击投递按钮（关键定位注释：delivery-click-line）*/
-                    } finally {
-                        // 取消监听，避免影响后续流程
-                        try { page.context().offPage(closer); } catch (Exception ignored) {}
-                    }
-
-                    try {
-                        if (pj.jobId != null && !pj.jobId.isEmpty()) {
-                            zhilianService.markDeliveredByJobId(pj.jobId);
-                            log.info("已标记投递：jobId={}，title={}，company={}", pj.jobId, pj.jobTitle, pj.companyName);
-                        } else if (pj.jobTitle != null && pj.companyName != null) {
-                            zhilianService.markDeliveredByTitleAndCompany(pj.jobTitle, pj.companyName);
-                            log.info("已标记投递：title={}，company={}", pj.jobTitle, pj.companyName);
+                        try {
+                            if (pj.jobId != null && !pj.jobId.isEmpty()) {
+                                zhilianService.markDeliveredByJobId(pj.jobId);
+                                log.info("已标记投递：jobId={}，title={}，company={}", pj.jobId, pj.jobTitle, pj.companyName);
+                            } else if (pj.jobTitle != null && pj.companyName != null) {
+                                zhilianService.markDeliveredByTitleAndCompany(pj.jobTitle, pj.companyName);
+                                log.info("已标记投递：title={}，company={}", pj.jobTitle, pj.companyName);
+                            }
+                        } catch (Exception ex) {
+                            log.warn("更新投递状态失败: {}", ex.getMessage());
                         }
-                    } catch (Exception ex) {
-                        log.warn("更新投递状态失败: {}", ex.getMessage());
+                        Job delivered = new Job();
+                        delivered.setJobName(pj.jobTitle != null ? pj.jobTitle : "");
+                        delivered.setCompanyName(pj.companyName != null ? pj.companyName : "");
+                        resultList.add(delivered);
+                        safetyGuard.recordDeliverySuccess();
+                        sendProgress("已投递：" + (pj.jobTitle != null ? pj.jobTitle : ""), resultList.size(), null);
+                        safetyGuard.humanPacedWait(this::shouldStop);
+                    } catch (Exception clickEx) {
+                        log.warn("投递失败，继续下一个岗位: {}", clickEx.getMessage());
+                        if (safetyGuard.recordErrorAndCheckBreaker("智联招聘", clickEx.getMessage(), notificationService)) {
+                            sendProgress(safetyGuard.getTrippedReason(), resultList.size(), null);
+                            isLimit = true;
+                            return false;
+                        }
                     }
-                } catch (Exception clickEx) {
-                    log.warn("投递失败，继续下一个岗位: {}", clickEx.getMessage());
-                }
 
-                if (checkIsLimit()) {
-                    sendProgress("用户取消投递或已达上限", null, null);
-                    return false;
+                    if (checkIsLimit()) {
+                        sendProgress("用户取消投递或已达上限", null, null);
+                        return false;
+                    }
                 }
+            } finally {
+                try { page.context().offPage(closer); } catch (Exception ignored) {}
             }
 
             return true;
         } catch (Exception e) {
-            log.error("投递当前页面失败", e);
-            try {
-                saveCurrentPageHtml();
-                log.info("已保存当前页面到 src/main/java/com/getjobs/worker/zhilian/page.html 以便排查");
-            } catch (Exception saveEx) {
-                log.warn("保存当前页面HTML失败: {}", saveEx.getMessage());
-            }
+            log.error("投递当前页面失败 ({})", e.getClass().getSimpleName());
             return false;
         }
     }

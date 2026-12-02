@@ -11,10 +11,9 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
-import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -32,21 +31,19 @@ public class LiepinJobService implements JobPlatformService {
     private final ConfigService configService;
     private final ObjectProvider<Liepin> liepinProvider;
 
-    // 运行状态标志
-    private volatile boolean isRunning = false;
-
-    // 停止请求标志
+    private final AtomicBoolean running = new AtomicBoolean(false);
     private volatile boolean shouldStop = false;
 
     @Override
     public void executeDelivery(Consumer<JobProgressMessage> progressCallback) {
-        if (isRunning) {
+        if (!running.compareAndSet(false, true)) {
             progressCallback.accept(JobProgressMessage.warning(PLATFORM, "任务已在运行中"));
             return;
         }
+        shouldStop = false;
+        boolean monitoringPaused = false;
 
         try {
-            // 浏览器可能已被手动关闭 / 崩溃，先确保可用，必要时重新拉起
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensureReady();
 
@@ -61,19 +58,13 @@ public class LiepinJobService implements JobPlatformService {
                 return;
             }
 
-            isRunning = true;
-            shouldStop = false;
-
-            // 暂停后台登录监控，避免并发访问冲突
             playwrightManager.pauseLiepinMonitoring();
+            monitoringPaused = true;
 
-            // 加载配置（统一通过 ConfigService 从专表读取）
             LiepinConfig config = configService.getLiepinConfig();
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
-
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "开始投递任务..."));
 
-            // 创建并执行 Bean
             Liepin.ProgressCallback cb = (message, current, total) -> {
                 if (current != null && total != null) {
                     progressCallback.accept(JobProgressMessage.progress(PLATFORM, message, current, total));
@@ -88,7 +79,6 @@ public class LiepinJobService implements JobPlatformService {
             liepin.setProgressCallback(cb);
             liepin.setShouldStopCallback(this::shouldStop);
 
-            // 必须跑在 Playwright 专用线程上，否则会和后台登录监控并发操作同一条连接
             int deliveredCount = playwrightManager.callOnPlaywright(liepin::execute);
 
             progressCallback.accept(JobProgressMessage.success(PLATFORM,
@@ -97,17 +87,19 @@ public class LiepinJobService implements JobPlatformService {
             log.error("猎聘投递任务执行失败", e);
             progressCallback.accept(JobProgressMessage.error(PLATFORM, "投递失败: " + e.getMessage()));
         } finally {
-            isRunning = false;
+            running.set(false);
             shouldStop = false;
-            try {
-                playwrightManager.resumeLiepinMonitoring();
-            } catch (Exception ignored) {}
+            if (monitoringPaused) {
+                try {
+                    playwrightManager.resumeLiepinMonitoring();
+                } catch (Exception ignored) {}
+            }
         }
     }
 
     @Override
     public void stopDelivery() {
-        if (!isRunning) {
+        if (!running.get()) {
             log.warn("猎聘任务未在运行，无需停止");
             return;
         }
@@ -115,14 +107,11 @@ public class LiepinJobService implements JobPlatformService {
         shouldStop = true;
     }
 
-    /**
-     * 获取任务状态
-     */
     @Override
     public Map<String, Object> getStatus() {
         Map<String, Object> status = new HashMap<>();
         status.put("platform", PLATFORM);
-        status.put("isRunning", isRunning);
+        status.put("isRunning", running.get());
         status.put("isLoggedIn", playwrightManager.isLoggedIn(PLATFORM));
         return status;
     }
@@ -134,7 +123,7 @@ public class LiepinJobService implements JobPlatformService {
 
     @Override
     public boolean isRunning() {
-        return isRunning;
+        return running.get();
     }
 
     public boolean shouldStop() {

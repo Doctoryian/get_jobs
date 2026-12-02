@@ -52,9 +52,13 @@ public class Boss {
     private final BossService bossService;
     private final AiService aiService;
     private final BossResumeImageService bossResumeImageService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.getjobs.application.service.NotificationService notificationService;
     private Set<String> blackCompanies;
     private Set<String> blackRecruiters;
     private Set<String> blackJobs;
+    private Set<String> blackCompanyRoles;
+    private com.getjobs.worker.common.DeliverySafetyGuard safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
     // 记录 encryptId -> encryptUserId 的映射，用于后续更新投递状态
     private final ConcurrentMap<String, String> encryptIdToUserId = new ConcurrentHashMap<>();
     @Setter
@@ -97,11 +101,14 @@ public class Boss {
         this.blackCompanies = bossService.getBlackCompanies();
         this.blackRecruiters = bossService.getBlackRecruiters();
         this.blackJobs = bossService.getBlackJobs();
+        this.blackCompanyRoles = bossService.getBlackCompanyRoles();
+        this.safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
 
-        log.info("黑名单加载完成: 公司({}) 招聘者({}) 职位({})",
+        log.info("黑名单加载完成: 公司({}) 招聘者({}) 职位({}) 同司同类拒投({})",
                 blackCompanies != null ? blackCompanies.size() : 0,
                 blackRecruiters != null ? blackRecruiters.size() : 0,
-                blackJobs != null ? blackJobs.size() : 0);
+                blackJobs != null ? blackJobs.size() : 0,
+                blackCompanyRoles != null ? blackCompanyRoles.size() : 0);
         // 不在页面初始化阶段入库，仅用于后续点击卡片时按需入库
     }
 
@@ -109,14 +116,22 @@ public class Boss {
      * 执行投递
      */
     public int execute() {
-        for (String cityCode : config.getCityCode()) {
+        List<String> cities = config != null ? config.getCityCode() : null;
+        if (cities == null || cities.isEmpty()) {
+            log.warn("Boss 投递配置缺少城市列表，跳过本次执行");
+            if (progressCallback != null) {
+                progressCallback.accept("配置缺少目标城市，请先在 Boss 配置页保存城市与关键词", 0, 0);
+            }
+            return 0;
+        }
+        for (String cityCode : cities) {
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                progressCallback.accept("用户取消投递", 0, 0);
+                if (progressCallback != null) progressCallback.accept("用户取消投递", 0, 0);
                 break;
             }
             postJobByCity(cityCode);
             if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                progressCallback.accept("用户取消投递", 0, 0);
+                if (progressCallback != null) progressCallback.accept("用户取消投递", 0, 0);
                 break;
             }
         }
@@ -185,16 +200,31 @@ public class Boss {
                                 || message.contains("遗憾") || message.contains("需要本") || message.contains("对不");
                         boolean nomatch = message.contains("不是") || message.contains("不生");
                         if (match && !nomatch) {
-                            if (blackCompanies.stream().anyMatch(companyName::contains)) {
-                                continue;
-                            }
-                            companyName = companyName.replaceAll("\\.{3}", "");
+                            companyName = companyName.replaceAll("\\.{3}", "").trim();
+                            String chatJobTitle = null;
+                            try {
+                                Locator jobTitleLoc = items.nth(i).locator(".name-box .job-name, .job-name, .title-box .job-name").first();
+                                if (jobTitleLoc.count() > 0) {
+                                    chatJobTitle = jobTitleLoc.textContent();
+                                }
+                            } catch (Exception ignored) {}
+
                             if (companyName.matches(".*(\\p{IsHan}{2,}|[a-zA-Z]{4,}).*")) {
-                                blackCompanies.add(companyName);
-                                // 保存到数据库
-                                bossService.addBlacklist("company", companyName);
-                                newBlacklistCount++;
-                                log.info("黑名单公司：【{}】，信息：【{}】", companyName, message);
+                                String roleKey = com.getjobs.application.service.RoleFamilyNormalizer.buildCompanyRoleKey(companyName, chatJobTitle);
+                                if (!roleKey.isEmpty()) {
+                                    if (blackCompanyRoles == null) blackCompanyRoles = new HashSet<>();
+                                    if (blackCompanyRoles.add(roleKey)) {
+                                        bossService.addCompanyRoleRejection(companyName, chatJobTitle);
+                                        newBlacklistCount++;
+                                        log.info("新增同司同类拒投规则：【{}】（原岗位：{}），信息：【{}】", roleKey, chatJobTitle, message);
+                                    }
+                                } else if (blackCompanies == null || blackCompanies.stream().noneMatch(companyName::contains)) {
+                                    if (blackCompanies == null) blackCompanies = new HashSet<>();
+                                    blackCompanies.add(companyName);
+                                    bossService.addBlacklist("company", companyName);
+                                    newBlacklistCount++;
+                                    log.info("黑名单公司：【{}】（聊天项未含岗位名，降级公司级），信息：【{}】", companyName, message);
+                                }
                             }
                         }
                     }
@@ -221,15 +251,21 @@ public class Boss {
         result.put("blackCompanies", new HashSet<>(blackCompanies != null ? blackCompanies : Collections.emptySet()));
         result.put("blackRecruiters", new HashSet<>(blackRecruiters != null ? blackRecruiters : Collections.emptySet()));
         result.put("blackJobs", new HashSet<>(blackJobs != null ? blackJobs : Collections.emptySet()));
+        result.put("blackCompanyRoles", new HashSet<>(blackCompanyRoles != null ? blackCompanyRoles : Collections.emptySet()));
         return result;
     }
 
     private void postJobByCity(String cityCode) {
+        List<String> keywords = config != null ? config.getKeywords() : null;
+        if (keywords == null || keywords.isEmpty()) {
+            log.warn("Boss 投递配置缺少关键词，跳过城市 {}", cityCode);
+            return;
+        }
         String searchUrl = getSearchUrl(cityCode);
-        for (String keyword : config.getKeywords()) {
+        for (String keyword : keywords) {
             // 检查是否需要停止
-            if (shouldStopCallback.get()) {
-                progressCallback.accept("用户取消投递", 0, 0);
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                if (progressCallback != null) progressCallback.accept("用户取消投递", 0, 0);
                 return;
             }
 
@@ -373,45 +409,46 @@ public class Boss {
                 String bossCompany = null;
                 String bossJobTitle = null;
 
-                if (detailResp != null) {
-                    try {
-                        String body = detailResp.text();
-                        // 保存原始 JSON 便于调试
-                        appendRawJson(body);
-                        // 解析并入库（仅在点击卡片触发时执行）
-                        processJobDetailJsonAndInsert(body);
+                if (detailResp == null) {
+                    log.warn("点击岗位卡片未收到详情响应，跳过当前卡片以免绕过黑名单与活跃度过滤 (index={})", i);
+                    continue;
+                }
+                try {
+                    String body = detailResp.text();
+                    // 解析并入库（仅在点击卡片触发时执行）
+                    processJobDetailJsonAndInsert(body);
 
-                        // 从 JSON 构建用于投递与过滤的字段
-                        org.json.JSONObject root = new org.json.JSONObject(body);
-                        org.json.JSONObject zpData = root.optJSONObject("zpData");
-                        org.json.JSONObject jobInfo = zpData != null ? zpData.optJSONObject("jobInfo") : null;
-                        org.json.JSONObject brand = zpData != null ? zpData.optJSONObject("brandComInfo") : null;
-                        org.json.JSONObject boss = zpData != null ? zpData.optJSONObject("bossInfo") : null;
+                    // 从 JSON 构建用于投递与过滤的字段
+                    org.json.JSONObject root = new org.json.JSONObject(body);
+                    org.json.JSONObject zpData = root.optJSONObject("zpData");
+                    org.json.JSONObject jobInfo = zpData != null ? zpData.optJSONObject("jobInfo") : null;
+                    org.json.JSONObject brand = zpData != null ? zpData.optJSONObject("brandComInfo") : null;
+                    org.json.JSONObject boss = zpData != null ? zpData.optJSONObject("bossInfo") : null;
 
-                        if (jobInfo != null) {
-                            jobName = jobInfo.optString("jobName", "");
-                            jobSalary = jobInfo.optString("salaryDesc", "");
-                            String city = jobInfo.optString("locationName", "");
-                            String exp = jobInfo.optString("experienceName", "");
-                            String deg = jobInfo.optString("degreeName", "");
-                            if (!city.isEmpty()) tags.add(city);
-                            if (!exp.isEmpty()) tags.add(exp);
-                            if (!deg.isEmpty()) tags.add(deg);
-                            jobDesc = jobInfo.optString("postDescription", "");
-                        }
-
-                        if (boss != null) {
-                            bossName = boss.optString("name", "");
-                            bossActive = boss.optString("activeTimeDesc", "");
-                            bossJobTitle = boss.optString("title", "");
-                        }
-
-                        if (brand != null) {
-                            bossCompany = brand.optString("brandName", "");
-                        }
-                    } catch (Throwable e) {
-                        log.debug("点击卡片后解析岗位详情用于过滤失败：{}", e.getMessage());
+                    if (jobInfo != null) {
+                        jobName = jobInfo.optString("jobName", "");
+                        jobSalary = jobInfo.optString("salaryDesc", "");
+                        String city = jobInfo.optString("locationName", "");
+                        String exp = jobInfo.optString("experienceName", "");
+                        String deg = jobInfo.optString("degreeName", "");
+                        if (!city.isEmpty()) tags.add(city);
+                        if (!exp.isEmpty()) tags.add(exp);
+                        if (!deg.isEmpty()) tags.add(deg);
+                        jobDesc = jobInfo.optString("postDescription", "");
                     }
+
+                    if (boss != null) {
+                        bossName = boss.optString("name", "");
+                        bossActive = boss.optString("activeTimeDesc", "");
+                        bossJobTitle = boss.optString("title", "");
+                    }
+
+                    if (brand != null) {
+                        bossCompany = brand.optString("brandName", "");
+                    }
+                } catch (Throwable e) {
+                    log.warn("点击卡片后解析岗位详情失败，跳过当前卡片以免绕过过滤：{}", e.getMessage());
+                    continue;
                 }
 
                 // 过滤（全部基于 JSON 字段），并输出过滤原因
@@ -436,6 +473,19 @@ public class Boss {
                     log.info("被过滤：招聘者黑名单命中 | 公司：{} | 岗位：{} | 招聘者：{} | 关键词：{}", bossCompany != null ? bossCompany : "", jobName != null ? jobName : "", bossJobTitle, term != null ? term : "");
                     continue;
                 }
+                com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
+                        safetyGuard.checkBeforeDelivery(bossCompany, jobName, blackCompanyRoles);
+                if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
+                    log.info("被过滤：{}", guard.reason());
+                    continue;
+                }
+                if (guard.shouldStopRun()) {
+                    log.warn("[Boss] {}", guard.reason());
+                    if (progressCallback != null) {
+                        progressCallback.accept(guard.reason(), i + 1, count);
+                    }
+                    return;
+                }
 
                 // 创建Job对象（全部基于 JSON 字段）
                 Job job = new Job();
@@ -450,6 +500,8 @@ public class Boss {
                 progressCallback.accept("正在投递：" + jobName, i + 1, count);
                 if (resumeSubmission(keyword, job)) {
                     postCount++;
+                    safetyGuard.recordDeliverySuccess();
+                    safetyGuard.humanPacedWait(() -> shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()));
                 }
 
                 // 为避免点击下面的卡片触发页面刷新：在点击5个卡片之后，每次点击后适度下滑
@@ -547,6 +599,7 @@ public class Boss {
                 if (blackCompanies != null && blackCompanies.stream().anyMatch(companyName::contains)) filtered = true;
                 if (!filtered && blackJobs != null && blackJobs.stream().anyMatch(positionName::contains)) filtered = true;
                 if (!filtered && blackRecruiters != null && blackRecruiters.stream().anyMatch(hrPosition::contains)) filtered = true;
+                if (!filtered && com.getjobs.application.service.RoleFamilyNormalizer.matchesAny(blackCompanyRoles, companyName, positionName)) filtered = true;
             } catch (Throwable ignore) {}
 
             // HR活跃状态过滤：开启过滤且活跃描述包含“年”，则标记为已过滤，但仍入库
@@ -1699,11 +1752,18 @@ public class Boss {
         String introduce = (aiConfig != null && aiConfig.getIntroduce() != null) ? aiConfig.getIntroduce() : "";
         String prompt = (aiConfig != null) ? aiConfig.getPrompt() : null;
 
-        String requestMessage = (prompt != null)
-                ? String.format(prompt, introduce, keyword, jobName, jd, config.getSayHi())
-                : buildDefaultPrompt(introduce, keyword, jobName, jd);
-
         try {
+            String requestMessage;
+            if (prompt != null && !prompt.isBlank()) {
+                try {
+                    requestMessage = String.format(prompt, introduce, keyword, jobName, jd, config.getSayHi());
+                } catch (Exception formatEx) {
+                    log.warn("自定义 AI 提示词格式无效（如未转义 %），回退默认模板: {}", formatEx.getMessage());
+                    requestMessage = buildDefaultPrompt(introduce, keyword, jobName, jd);
+                }
+            } else {
+                requestMessage = buildDefaultPrompt(introduce, keyword, jobName, jd);
+            }
             String result = aiService.sendRequest(requestMessage);
             if (result == null) {
                 return new AiMessageDecision(false, config.getSayHi());
@@ -1808,26 +1868,38 @@ public class Boss {
     }
 
     private void waitForSliderVerify(Page page) {
-        // 最多等待5分钟（防呆，防止死循环）
+        // 最多等待 5 分钟；全程轮询并响应停止信号，不再阻塞 System.in.read()
         long start = System.currentTimeMillis();
+        boolean notified = false;
         while (true) {
-            String url = page.url();
-            if (isSecurityVerifyUrl(url)) {
-                progressCallback.accept("请手动完成Boss直聘滑块验证，通过后在控制台回车继续...", 0, 0);
-                System.out.println("\n【滑块验证】请手动完成Boss直聘滑块验证，通过后在控制台回车继续…");
-                try {
-                    System.in.read();
-                } catch (Exception e) {
-                    log.error("等待滑块验证输入异常: {}", e.getMessage());
-                }
-                PlaywrightUtil.sleep(1);
-                // 验证通过后页面url会变，循环再检测一次
-                continue;
+            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                log.info("等待滑块验证期间收到停止指令，结束等待");
+                return;
             }
             if ((System.currentTimeMillis() - start) > 5 * 60 * 1000) {
+                safetyGuard.tripForHumanTakeover("BOSS直聘", "检测到滑块验证且 5 分钟未完成，已自动暂停等待人工处理", notificationService);
                 throw new RuntimeException("滑块验证超时！");
             }
-            break;
+            String url = page != null ? page.url() : "";
+            if (!isSecurityVerifyUrl(url)) {
+                if (notified) {
+                    log.info("Boss 滑块验证已通过，恢复投递");
+                }
+                return;
+            }
+            if (!notified) {
+                notified = true;
+                if (progressCallback != null) {
+                    progressCallback.accept("检测到 Boss 直聘安全验证，请在浏览器中完成滑块验证，通过后自动继续...", 0, 0);
+                }
+                if (notificationService != null) {
+                    try {
+                        notificationService.send(null, "[BOSS直聘 需人工接管] 检测到安全滑块验证，请在本地浏览器中手动完成验证，系统不会自动绕过验证码。");
+                    } catch (Exception ignored) {}
+                }
+                log.warn("检测到 Boss 滑块验证页面，等待用户在浏览器完成验证（最多 5 分钟）");
+            }
+            PlaywrightUtil.sleep(2);
         }
     }
 

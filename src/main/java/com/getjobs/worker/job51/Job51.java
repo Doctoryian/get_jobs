@@ -43,7 +43,13 @@ public class Job51 {
 
     private final List<String> resultList = new ArrayList<>();
     private final Job51Service job51Service;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.getjobs.application.service.BossService bossService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.getjobs.application.service.NotificationService notificationService;
+    private com.getjobs.worker.common.DeliverySafetyGuard safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
     private boolean networkHooked = false;
+    private java.util.function.Consumer<com.microsoft.playwright.Response> responseListener;
     private boolean reachedDailyLimit = false;
     private final java.util.Set<String> processedRequestIds = new java.util.HashSet<>();
     @Getter
@@ -67,6 +73,8 @@ public class Job51 {
      */
     public void prepare() {
         resultList.clear();
+        reachedDailyLimit = false;
+        safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
     }
 
     /**
@@ -92,8 +100,8 @@ public class Job51 {
             
             // 遍历所有关键词进行投递
             for (String keyword : config.getKeywords()) {
-                if (shouldStop()) {
-                    sendProgress("用户取消投递", null, null);
+                if (shouldStop() || reachedDailyLimit) {
+                    sendProgress(reachedDailyLimit ? "已达51job今日投递上限" : "用户取消投递", null, null);
                     break;
                 }
 
@@ -109,9 +117,22 @@ public class Job51 {
         } catch (Exception e) {
             log.error("51job投递过程出现异常", e);
             sendProgress("投递出现异常: " + e.getMessage(), null, null);
+        } finally {
+            detachNetworkListener();
         }
 
         return resultList.size();
+    }
+
+    private void detachNetworkListener() {
+        if (page != null && responseListener != null) {
+            try {
+                page.offResponse(responseListener);
+            } catch (Exception ignored) {
+            }
+            responseListener = null;
+            networkHooked = false;
+        }
     }
 
     /**
@@ -124,15 +145,12 @@ public class Job51 {
             // 在跳转前监听 51job 搜索接口，抓取 JSON 并保存到数据库 + 打印诊断日志
             if (!networkHooked) {
                 try {
-                    page.onResponse(r -> {
+                    responseListener = r -> {
                         try {
                             String url = r.url();
                             if (url != null && url.contains("/api/job/search-pc") && "GET".equalsIgnoreCase(r.request().method())) {
-                                int status = 0;
-                                try { status = r.status(); } catch (Throwable ignored) {}
                                 String text = null;
                                 try { text = r.text(); } catch (Throwable ignored) {}
-                                int len = text == null ? 0 : text.length();
                                 // 基于 URL 的 requestId 做去重，避免重复解析
                                 String requestId = null;
                                 try {
@@ -152,7 +170,6 @@ public class Job51 {
                                     return;
                                 }
                                 if (text != null) {
-                                    // 根据 Content-Type 粗判是否为 JSON
                                     boolean isJson = false;
                                     try {
                                         java.util.Map<String, String> headers = r.headers();
@@ -162,9 +179,7 @@ public class Job51 {
                                         }
                                     } catch (Throwable ignored) {}
                                     if (isJson) {
-                                        // 解析并保存到数据库
                                         job51Service.parseAndPersistJob51SearchJson(text);
-                                        // 📋 提取当前页的jobId列表并缓存
                                         List<Long> jobIds = extractJobIdsFromJson(text);
                                         if (jobIds != null && !jobIds.isEmpty()) {
                                             synchronized (currentPageJobIds) {
@@ -173,16 +188,17 @@ public class Job51 {
                                             }
                                         }
                                         if (requestId != null && !requestId.isBlank()) processedRequestIds.add(requestId);
-                                    } // 非JSON静默跳过
+                                    }
                                 }
                             }
                         } catch (Throwable e) {
-                            // 静默错误
+                            log.debug("[51job] 拦截搜索响应异常: {}", e.getMessage());
                         }
-                    });
+                    };
+                    page.onResponse(responseListener);
                     networkHooked = true;
                 } catch (Throwable e) {
-                    // 静默错误
+                    log.warn("[51job] 注册搜索接口监听失败: {}", e.getMessage());
                 }
             }
 
@@ -243,8 +259,11 @@ public class Job51 {
                 PlaywrightUtil.sleep(3);
             }
 
-            // 关键词完成不输出日志
-        } catch (Exception e) { /* 静默 */ }
+            // 关键词完成
+        } catch (Exception e) {
+            log.warn("[51job] 关键词 {} 投递异常: {}", keyword, e.getMessage());
+            sendProgress("关键词 " + keyword + " 投递异常，继续下一个", null, null);
+        }
     }
 
     /**
@@ -264,23 +283,45 @@ public class Job51 {
 
             int jobCount = checkboxes.count();
 
-            // 选中所有职位
+            // 选中未命中同司同类拒投且未超安全上限的职位
+            java.util.Set<String> rejectedRoles = bossService != null ? bossService.getBlackCompanyRoles() : java.util.Collections.emptySet();
+            int selectedCount = 0;
             for (int i = 0; i < jobCount; i++) {
                 if (shouldStop()) {
                     return;
                 }
 
                 try {
+                    String title = i < titles.count() ? titles.nth(i).textContent() : "未知职位";
+                    String company = i < companies.count() ? companies.nth(i).textContent() : "未知公司";
+
+                    com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
+                            safetyGuard.checkBeforeDelivery(company, title, rejectedRoles);
+                    if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
+                        log.info("[51job] {}", guard.reason());
+                        continue;
+                    }
+                    if (guard.shouldStopRun()) {
+                        log.warn("[51job] {}", guard.reason());
+                        sendProgress(guard.reason(), resultList.size(), null);
+                        reachedDailyLimit = true;
+                        break;
+                    }
+
                     Locator checkbox = checkboxes.nth(i);
                     // 使用JavaScript点击，避免元素被遮挡
                     checkbox.evaluate("el => el.click()");
 
-                    String title = i < titles.count() ? titles.nth(i).textContent() : "未知职位";
-                    String company = i < companies.count() ? companies.nth(i).textContent() : "未知公司";
                     String jobInfo = company + " | " + title;
                     resultList.add(jobInfo);
-//                    log.info("选中: {}", jobInfo);
+                    selectedCount++;
+                    safetyGuard.recordDeliverySuccess();
                 } catch (Exception e) { /* 静默 */ }
+            }
+
+            if (selectedCount == 0) {
+                log.info("[51job] 当前页无可投递岗位（均被规则跳过或达到保守上限），跳过批量投递");
+                return;
             }
 
             PlaywrightUtil.sleep(1);
@@ -299,6 +340,9 @@ public class Job51 {
 
             // 处理单独投递申请弹窗
             handleSeparateDeliveryDialog();
+
+            // 保守节流停顿，降低高频触达风险
+            safetyGuard.humanPacedWait(this::shouldStop);
 
         } catch (Exception e) {
             log.error("投递当前页面失败", e);
@@ -701,7 +745,9 @@ public class Job51 {
         StringBuilder url = new StringBuilder(BASE_URL);
         url.append(JobUtils.appendListParam("jobArea", config.getJobArea()));
         url.append(JobUtils.appendListParam("salary", config.getSalary()));
-        url.append("&keyword=").append(keyword);
+        String encoded = java.net.URLEncoder.encode(keyword == null ? "" : keyword.trim(),
+                java.nio.charset.StandardCharsets.UTF_8);
+        url.append("&keyword=").append(encoded);
         return url.toString();
     }
 
