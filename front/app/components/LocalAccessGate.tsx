@@ -23,7 +23,7 @@ async function readSession(signal?: AbortSignal): Promise<Stage> {
   return result.authorized === true ? 'authorized' : 'locked'
 }
 
-type Target = 'resume' | 'preview' | 'settings' | 'history'
+type Target = 'resume' | 'preview' | 'settings' | 'history' | 'desktop'
 
 function GuardedTool({ children, target }: { children: ReactNode; target: Target }) {
   const [stage, setStage] = useState<Stage>('checking')
@@ -33,6 +33,7 @@ function GuardedTool({ children, target }: { children: ReactNode; target: Target
   const forResume = target === 'resume'
   const forPreview = target === 'preview'
   const forHistory = target === 'history'
+  const forDesktop = target === 'desktop'
   const hash = useRouteHash(forResume ? RESUME_IMPORT_PATH : forHistory ? '/' : LOCAL_PREVIEW_PATH)
   const jobRoute = forResume ? readJobAttachmentHash(hash) : forPreview ? readJobAdviceHash(hash) : null
   const jobId = jobRoute?.kind === 'job' ? jobRoute.jobId : ''
@@ -92,8 +93,9 @@ function GuardedTool({ children, target }: { children: ReactNode; target: Target
 
   if (stage === 'authorized') return children
 
-  return <div className={forHistory ? 'ws-stack' : 'space-y-6'}>
-    {forHistory ? <p className="ws-muted">解锁后才能预览当前数据库的岗位历史，不会登录招聘平台。</p>
+  return <div className={forHistory || forDesktop ? 'ws-stack' : 'space-y-6'}>
+    {forDesktop ? <p className="ws-muted">在 Get Job 桌面窗口点「复制访问码」，粘贴后即可管理这台电脑的应用设置。</p>
+      : forHistory ? <p className="ws-muted">解锁后才能预览当前数据库的岗位历史，不会登录招聘平台。</p>
       : <PageHeader icon={<LockKeyhole aria-hidden="true" />} title="本地授权"
       workspaceSection={forResume || jobId ? '个人求职 / 简历材料' : forPreview ? '个人求职 / 本机试跑' : undefined}
       actions={target !== 'settings' ? <Button asChild variant="outline">
@@ -133,6 +135,10 @@ function GuardedTool({ children, target }: { children: ReactNode; target: Target
 
 export function LocalHistoryGate({ children }: { children: ReactNode }) {
   return <GuardedTool target="history">{children}</GuardedTool>
+}
+
+export function LocalDesktopSettingsGate({ children }: { children: ReactNode }) {
+  return <GuardedTool target="desktop">{children}</GuardedTool>
 }
 
 export default function LocalAccessGate({ children }: { children: ReactNode }) {

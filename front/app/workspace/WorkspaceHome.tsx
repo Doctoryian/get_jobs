@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import Link from 'next/link'
-import { ArrowUp, CirclePlay, Database, HelpCircle, Search, Settings2, ShieldCheck, X } from 'lucide-react'
+import { ArrowLeft, ArrowUp, CirclePlay, Database, HelpCircle, Search, Settings2, ShieldCheck, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
@@ -13,6 +13,7 @@ import { commitWorkspace, useWorkspace } from '@/lib/workspace-store'
 import { CareerMaterials } from './CareerMaterials'
 import { CommandPalette } from './CommandPalette'
 import { DataTools } from './DataTools'
+import { DesktopSettingsSurfaces, readDesktopSettingsTab } from './DesktopApplicationSettings'
 import { ImportJobs } from './ImportJobs'
 import { JobDetails, JobEditor, Pipeline, PreferenceEditor } from './JobFlow'
 import { CompareJobs, JobRadar } from './JobRadar'
@@ -29,7 +30,9 @@ export default function WorkspaceHome() {
   const today = useCurrentDay()
   const [demo, setDemo] = useState<Workspace | null>(null)
   const view = useWorkspaceView()
-  const requestedJob = readWorkspaceJobHash(useRouteHash('/'))
+  const routeHash = useRouteHash('/')
+  const desktopTab = DESKTOP_WORKSPACE ? readDesktopSettingsTab(routeHash) : null
+  const requestedJob = readWorkspaceJobHash(routeHash)
   const { label, description, icon: ViewIcon, section } = workspaceViews[view]
   const [version, setVersion] = useState(0)
   const [localModal, setModal] = useState<Modal>(null)
@@ -56,6 +59,7 @@ export default function WorkspaceHome() {
   }, [demo])
 
   useEffect(() => {
+    if (desktopTab) return
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'k') {
         event.preventDefault()
@@ -64,7 +68,7 @@ export default function WorkspaceHome() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+  }, [desktopTab])
 
   useEffect(() => {
     if (!feedback || feedback.error) return
@@ -101,7 +105,11 @@ export default function WorkspaceHome() {
   const goRadar = () => selectWorkspaceView('radar')
 
   return <div className="workspace ws-home">
-    <PageHeader icon={<ViewIcon />} title={label} subtitle={description} workspaceSection={section} actions={
+    {desktopTab ? <PageHeader icon={<Settings2 />} title="应用设置" workspaceSection="本机 Get Job"
+      subtitle="管理桌面启动器的关闭行为、版本和更新提醒。"
+      actions={<Button type="button" variant="outline" onClick={() => selectWorkspaceView('today')}>
+        <ArrowLeft aria-hidden="true" />返回工作台
+      </Button>} /> : <PageHeader icon={<ViewIcon />} title={label} subtitle={description} workspaceSection={section} actions={
       <>
         <Button type="button" variant="outline" className="ws-cmd-trigger" onClick={() => setModal({ kind: 'command' })} title="快捷搜索与命令 (Ctrl+K)">
           <Search aria-hidden="true" /><span>快捷搜索</span><kbd className="ws-kbd">Ctrl K</kbd>
@@ -109,8 +117,13 @@ export default function WorkspaceHome() {
         <Button type="button" variant="ghost" onClick={() => setModal({ kind: 'guide' })}><HelpCircle aria-hidden="true" />使用说明</Button>
         <Button type="button" variant={demo ? 'outline' : 'ghost'} onClick={toggleDemo}><CirclePlay aria-hidden="true" />{demo ? '退出示例' : '体验示例'}</Button>
         {!demo && <Button type="button" variant="outline" disabled={!snapshot.ready} onClick={() => setModal({ kind: 'data' })}><Database aria-hidden="true" />本机数据</Button>}
+        {DESKTOP_WORKSPACE && <Button type="button" variant="outline" onClick={() => { window.location.hash = '#settings' }}>
+          <Settings2 aria-hidden="true" />应用设置
+        </Button>}
       </>
-    } />
+    } />}
+    {DESKTOP_WORKSPACE && <DesktopSettingsSurfaces tab={desktopTab} />}
+    {!desktopTab && <>
     {demo && <Message>当前为示例模式：所有内容均为虚构，改动只保留在当前页面，不会写入本机工作台。</Message>}
     {!demo && snapshot.error && <Message error>{snapshot.error}</Message>}
     {!demo && snapshot.ready && !snapshot.error && requestedJob && !linkedJob && <Message error>这个岗位不在当前浏览器的工作台。可在岗位雷达搜索或重新录入。</Message>}
@@ -196,6 +209,7 @@ export default function WorkspaceHome() {
         onOpenGuide={() => setModal({ kind: 'guide' })}
       />
     )}
+    </>}
     <noscript><p className="ws-panel">工作台需要浏览器启用 JavaScript 才能操作和保存。</p></noscript>
   </div>
 }

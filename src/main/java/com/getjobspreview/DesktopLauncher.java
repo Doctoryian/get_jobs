@@ -1,36 +1,22 @@
 package com.getjobspreview;
 
-import org.springframework.boot.web.servlet.context.ServletWebServerApplicationContext;
 import org.springframework.core.io.ClassPathResource;
 
-import javax.swing.BorderFactory;
-import javax.swing.JButton;
-import javax.swing.JFrame;
-import javax.swing.JLabel;
 import javax.swing.JOptionPane;
-import javax.swing.JPanel;
-import javax.swing.JTextField;
 import javax.swing.SwingUtilities;
-import javax.swing.WindowConstants;
-import java.awt.BorderLayout;
-import java.awt.Desktop;
-import java.awt.FlowLayout;
 import java.awt.GraphicsEnvironment;
-import java.awt.Toolkit;
-import java.awt.datatransfer.StringSelection;
-import java.awt.event.WindowAdapter;
-import java.awt.event.WindowEvent;
-import java.io.IOException;
 import java.lang.reflect.InvocationTargetException;
 import java.net.URI;
 import java.nio.file.Path;
 import java.security.SecureRandom;
+import java.time.Clock;
 import java.time.ZoneId;
 import java.util.HexFormat;
+import java.util.concurrent.atomic.AtomicReference;
 
 /** Windows application image entry point. It never starts the ordinary recruiting application. */
 public final class DesktopLauncher {
-    private static final String TITLE = "Get Job 本机工作台";
+    static final String TITLE = "Get Job 本机工作台";
     private static final int DEFAULT_PORT = 19527;
 
     private DesktopLauncher() {}
@@ -54,24 +40,53 @@ public final class DesktopLauncher {
             int port = port(System.getenv("GETJOBS_DESKTOP_PORT"));
             Path database = database(System.getenv("LOCALAPPDATA"));
             String code = accessCode(System.getenv("GETJOBS_LOCAL_ACCESS_CODE"), headless);
-            var context = LocalPreviewApplication.openPackaged(database, port, code, ZoneId.systemDefault());
-            URI home = URI.create("http://127.0.0.1:" + context.getWebServer().getPort() + "/");
-            if (!headless) {
-                try {
-                    SwingUtilities.invokeAndWait(() -> show(context, home, code));
-                } catch (InterruptedException problem) {
-                    Thread.currentThread().interrupt();
-                    context.close();
-                    fail(false, "启动窗口时已中止。");
-                } catch (InvocationTargetException problem) {
-                    context.close();
-                    fail(false, "未能创建启动窗口。请重新启动 Get Job。");
-                }
+            if (headless) {
+                LocalPreviewApplication.openPackaged(database, port, code, ZoneId.systemDefault());
+            } else {
+                launchDesktop(database, port, code);
             }
         } catch (IllegalArgumentException problem) {
             fail(headless, problem.getMessage());
         } catch (RuntimeException problem) {
             fail(headless, "未能启动工作台。请检查端口是否被占用、资料目录是否可写，或是否已打开 Get Job。");
+        }
+    }
+
+    private static void launchDesktop(Path database, int port, String code) {
+        var window = new AtomicReference<DesktopWindow>();
+        var updates = new DesktopUpdateService(System.getProperty("getjobs.desktop.version"),
+                database.resolveSibling("desktop-settings.properties"), new DesktopReleaseCheck(),
+                Clock.systemUTC(), DesktopUpdateService.INTERVAL,
+                update -> SwingUtilities.invokeLater(() -> window.get().notifyUpdate(update.version())));
+        try {
+            var context = LocalPreviewApplication.openPackaged(database, port, code, ZoneId.systemDefault(), updates);
+            URI home = URI.create("http://127.0.0.1:" + context.getWebServer().getPort() + "/");
+            try {
+                SwingUtilities.invokeAndWait(() -> {
+                    var launcher = new DesktopWindow(home, code, updates, () -> {
+                        try {
+                            context.close();
+                        } finally {
+                            System.exit(0);
+                        }
+                    });
+                    window.set(launcher);
+                    launcher.show();
+                    updates.start();
+                });
+            } catch (InterruptedException problem) {
+                Thread.currentThread().interrupt();
+                updates.close();
+                context.close();
+                fail(false, "启动窗口时已中止。");
+            } catch (InvocationTargetException problem) {
+                updates.close();
+                context.close();
+                fail(false, "未能创建启动窗口。请重新启动 Get Job。");
+            }
+        } catch (RuntimeException problem) {
+            updates.close();
+            throw problem;
         }
     }
 
@@ -107,64 +122,6 @@ public final class DesktopLauncher {
         byte[] random = new byte[24];
         new SecureRandom().nextBytes(random);
         return HexFormat.of().formatHex(random);
-    }
-
-    private static void show(ServletWebServerApplicationContext context, URI home, String code) {
-        var frame = new JFrame(TITLE);
-        frame.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
-        frame.addWindowListener(new WindowAdapter() {
-            @Override
-            public void windowClosed(WindowEvent event) {
-                try {
-                    context.close();
-                } finally {
-                    System.exit(0);
-                }
-            }
-        });
-        var panel = new JPanel(new BorderLayout(0, 10));
-        panel.setBorder(BorderFactory.createEmptyBorder(16, 16, 16, 16));
-        var address = new JTextField(home.toString(), 28);
-        address.setEditable(false);
-        var status = new JLabel("仅在这台电脑运行。导入资料时可复制本次访问码。");
-        var controls = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        var open = new JButton("打开工作台");
-        open.addActionListener(event -> browse(home, status));
-        var copy = new JButton("复制访问码");
-        copy.addActionListener(event -> {
-            try {
-                Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(code), null);
-                status.setText("访问码已复制。下次启动需重新复制。");
-            } catch (IllegalStateException problem) {
-                status.setText("剪贴板正被占用，请稍后再试。");
-            }
-        });
-        var quit = new JButton("退出 Get Job");
-        quit.addActionListener(event -> frame.dispose());
-        controls.add(open);
-        controls.add(copy);
-        controls.add(quit);
-        panel.add(status, BorderLayout.NORTH);
-        panel.add(address, BorderLayout.CENTER);
-        panel.add(controls, BorderLayout.SOUTH);
-        frame.setContentPane(panel);
-        frame.pack();
-        frame.setLocationRelativeTo(null);
-        frame.setVisible(true);
-        browse(home, status);
-    }
-
-    private static void browse(URI home, JLabel status) {
-        try {
-            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
-                Desktop.getDesktop().browse(home);
-                return;
-            }
-        } catch (IOException | RuntimeException problem) {
-            status.setText("未能打开默认浏览器，可复制下方地址手动打开。");
-            return;
-        }
-        status.setText("未找到可用浏览器，可复制下方地址手动打开。");
     }
 
     private static void fail(boolean headless, String message) {

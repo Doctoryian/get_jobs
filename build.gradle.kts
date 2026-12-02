@@ -102,6 +102,23 @@ tasks.register<JavaExec>("testArchitectureGuard") {
     mainClass.set("com.getjobs.application.config.ArchitectureAndPolicyIntegration")
 }
 
+tasks.register<JavaExec>("testDesktopReleaseCheck") {
+    group = "verification"
+    description = "Test Windows trial update checks without GitHub traffic or local user data."
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    classpath = localAccessTest.runtimeClasspath
+    mainClass.set("com.getjobspreview.DesktopReleaseCheckIntegration")
+    jvmArgs("-Djava.awt.headless=true")
+}
+
+tasks.register<JavaExec>("testDesktopSettings") {
+    group = "verification"
+    description = "Verify desktop settings, background checks, and the protected localhost API."
+    javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
+    classpath = localAccessTest.runtimeClasspath
+    mainClass.set("com.getjobspreview.DesktopSettingsIntegration")
+}
+
 // Use the existing Next static export without the normal browser driver or resource-copy task.
 tasks.register<JavaExec>("runLocalPreview") {
     group = "application"
@@ -403,7 +420,8 @@ val desktopAppImage = tasks.register<Exec>("desktopAppImage") {
         check(jar.parentFile.listFiles()?.toList() == listOf(jar)) { "Desktop jpackage input must contain only GetJob.jar." }
         commandLine(tool.absolutePath, "--type", "app-image", "--name", "GetJob", "--input", jar.parent,
             "--main-jar", jar.name, "--dest", output.absolutePath, "--app-version", desktopVersion.get(),
-            "--add-modules", "java.se,jdk.unsupported,jdk.zipfs", "--java-options", "-Dfile.encoding=UTF-8")
+            "--add-modules", "java.se,jdk.unsupported,jdk.zipfs", "--java-options", "-Dfile.encoding=UTF-8",
+            "--java-options", "-Dgetjobs.desktop.version=${desktopVersion.get()}")
     }
 }
 

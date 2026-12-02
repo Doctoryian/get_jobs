@@ -43,6 +43,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.Clock;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.Map;
 
 /** Separate application graph: no platform worker, driver, scheduler, AI, or notification beans. */
@@ -64,16 +65,25 @@ public class LocalPreviewApplication {
     }
 
     static ServletWebServerApplicationContext open(Path database, int port, String accessCode, ZoneId zone) {
-        return open(database, port, accessCode, zone, false);
+        return open(database, port, accessCode, zone, false, null);
     }
 
     static ServletWebServerApplicationContext openPackaged(Path database, int port, String accessCode, ZoneId zone) {
-        return open(database, port, accessCode, zone, true);
+        return openPackaged(database, port, accessCode, zone, null);
+    }
+
+    static ServletWebServerApplicationContext openPackaged(Path database, int port, String accessCode, ZoneId zone,
+                                                           DesktopUpdateService desktop) {
+        return open(database, port, accessCode, zone, true, desktop);
     }
 
     private static ServletWebServerApplicationContext open(Path database, int port, String accessCode, ZoneId zone,
-                                                           boolean packagedOnly) {
+                                                           boolean packagedOnly, DesktopUpdateService desktop) {
         var app = new SpringApplication(LocalPreviewApplication.class);
+        if (desktop != null) {
+            app.addPrimarySources(List.of(DesktopSettingsController.class));
+            app.addInitializers(context -> context.getBeanFactory().registerSingleton("desktopUpdateService", desktop));
+        }
         var environment = new StandardServletEnvironment();
         environment.getPropertySources().addFirst(new MapPropertySource("previewOnly", Map.ofEntries(
                 Map.entry("spring.config.location", "optional:classpath:/getjobs-preview.properties"),
