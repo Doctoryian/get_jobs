@@ -17,7 +17,7 @@ export const workspaceViews = {
   materials: { label: '简历材料', description: '整理可核实的经历，为目标岗位准备相应的简历版本。', icon: FileText, section: '个人求职' },
   channels: {
     label: '渠道与通知',
-    description: DESKTOP_WORKSPACE ? '导入本机已有的岗位记录，投递请由本人在原渠道完成。' : '按需打开招聘平台工具，或设置 AI 和消息通知。',
+    description: DESKTOP_WORKSPACE ? '配置本机 AI 服务与微信/飞书消息通知，也可管理本机岗位历史导入。' : '按需打开招聘平台工具，或设置 AI 和消息通知。',
     icon: Settings2,
     section: '工作台设置',
   },

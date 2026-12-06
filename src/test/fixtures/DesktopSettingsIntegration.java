@@ -212,9 +212,15 @@ public final class DesktopSettingsIntegration {
             String base = "http://127.0.0.1:" + app.getWebServer().getPort();
             request(browser, base, SETTINGS, "GET", null, null, 401);
             request(browser, base, CHECK, "POST", base, null, 401);
+            request(browser, base, "/api/ai/providers", "GET", null, null, 401);
+            request(browser, base, "/api/notify/config", "GET", null, null, 401);
+            var health = request(browser, base, "/api/health", "GET", null, null, 200);
+            require("UP".equals(health.path("status").asText()) && "desktop".equals(health.path("mode").asText()),
+                    "desktop health endpoint reports UP in desktop mode");
             request(browser, base, "/api/local-access/session", "POST", base, "{\"code\":\"" + key + "\"}", 200);
             request(browser, base, SETTINGS, "PUT", "https://fixture.invalid", "{\"autoCheck\":true}", 403);
             request(browser, base, CHECK, "POST", "https://fixture.invalid", null, 403);
+            request(browser, base, "/api/ai/providers", "PUT", "https://fixture.invalid", "{\"provider\":\"deepseek\"}", 403);
             request(browser, base, SETTINGS, "PUT", base, "{\"closeAction\":\"erase\"}", 400);
             request(browser, base, SETTINGS, "PUT", base, "{\"autoCheck\":\"true\"}", 400);
             request(browser, base, SETTINGS, "PUT", base, "{\"releasePage\":\"https://fixture.invalid\"}", 400);
@@ -228,6 +234,29 @@ public final class DesktopSettingsIntegration {
             require(view.path("releasePage").asText().endsWith("/v2.0.5-trial"), "API reports only validated official URL");
             require(!view.toString().contains(key) && !view.toString().contains("test.sqlite"), "state does not expose access or job data");
             request(browser, base, DISMISS, "POST", base, "{\"version\":\"invalid\"}", 400);
+
+            var providers = request(browser, base, "/api/ai/providers", "GET", null, null, 200);
+            require(providers.path("success").asBoolean() && providers.path("providers").isArray() && !providers.path("providers").isEmpty(),
+                    "desktop exposes AI providers list after local authorization");
+            var savedProvider = request(browser, base, "/api/ai/providers", "PUT", base,
+                    "{\"provider\":\"deepseek\",\"baseUrl\":\"https://api.deepseek.com/v1\",\"model\":\"deepseek-chat\",\"apiKey\":\"fixture-desktop-key-987654\",\"activate\":\"true\"}", 200);
+            require(savedProvider.path("success").asBoolean()
+                    && "deepseek".equals(savedProvider.path("activeProvider").asText())
+                    && !savedProvider.toString().contains("fixture-desktop-key-987654"),
+                    "desktop saves AI provider durably without echoing secrets");
+            var savedContent = request(browser, base, "/api/ai/config", "POST", base,
+                    "{\"introduce\":\"后端开发\",\"prompt\":\"按岗位生成要点\"}", 200);
+            require(savedContent.path("success").asBoolean() && "后端开发".equals(savedContent.path("data").path("introduce").asText()),
+                    "desktop saves AI strategy content durably");
+            var notifyView = request(browser, base, "/api/notify/config", "GET", null, null, 200);
+            require(notifyView.path("success").asBoolean() && notifyView.path("data").isObject(),
+                    "desktop exposes unified notification settings after local authorization");
+            var savedNotify = request(browser, base, "/api/notify/config", "PUT", base,
+                    "{\"feishuEnabled\":true,\"feishuWebhook\":\"https://open.feishu.cn/open-apis/bot/v2/hook/fixture-demo\"}", 200);
+            require(savedNotify.path("success").asBoolean()
+                    && savedNotify.path("data").path("feishuConfigured").asBoolean()
+                    && !savedNotify.toString().contains("fixture-demo"),
+                    "desktop saves notification settings without echoing webhook secrets");
         }
     }
 

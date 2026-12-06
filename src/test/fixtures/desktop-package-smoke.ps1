@@ -130,11 +130,11 @@ function Connect-DesktopFixture($Client) {
 }
 
 function Test-DesktopPageRouting($Client) {
-    foreach ($path in '/resume-import', '/run-preview') {
+    foreach ($path in '/resume-import', '/run-preview', '/ai-config?from=channels') {
         $page = Send-LocalRequest -Client $Client -Method 'GET' -Path $path -Content $null
         Assert-DesktopCheck ($page.Status -eq 200 -and $page.Body.Contains('Get Jobs')) "Packaged page did not open: $path ($($page.Status))."
     }
-    foreach ($path in '/ai-config?from=channels', '/env-config', '/boss/', '/liepin', '/51job', '/zhilian', '/missing-desktop-page') {
+    foreach ($path in '/env-config', '/boss/', '/liepin', '/51job', '/zhilian', '/missing-desktop-page') {
         $missing = Send-LocalRequest -Client $Client -Method 'GET' -Path $path -Content $null
         Assert-DesktopCheck ($missing.Status -eq 404) "Missing desktop page did not return 404: $path ($($missing.Status))."
         Assert-DesktopCheck (-not $missing.Body.Contains('__next_f')) "Missing desktop page served a Next document for a different route: $path."

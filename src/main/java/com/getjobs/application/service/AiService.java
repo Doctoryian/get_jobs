@@ -1,12 +1,11 @@
 package com.getjobs.application.service;
 
 import com.getjobs.application.entity.AiEntity;
-import com.getjobs.application.mapper.AiMapper;
 import jakarta.annotation.PreDestroy;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.json.JSONArray;
 import org.json.JSONObject;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -30,17 +29,22 @@ import java.util.regex.Pattern;
  */
 @Service
 @Slf4j
-@RequiredArgsConstructor
 public class AiService {
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(60);
     private static final Pattern RESPONSES_ONLY_MODEL = Pattern.compile("(^|/)o[134](-|$)|(^|/)gpt-5|codex");
     private static final Pattern VERSIONED_SUFFIX = Pattern.compile("/v\\d+(?:beta\\d*)?(?:/openai)?$|/openai$");
 
-    private final ConfigService configService;
-    private final AiMapper aiMapper;
+    private final AppConfigStore configService;
+    private final AiContentStore aiContentStore;
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(30))
             .build();
+
+    @Autowired
+    public AiService(AppConfigStore configService, AiContentStore aiContentStore) {
+        this.configService = configService;
+        this.aiContentStore = aiContentStore;
+    }
 
     @PreDestroy
     public void closeHttpClient() {
@@ -309,7 +313,7 @@ public class AiService {
      */
     @Transactional
     public AiEntity getAiConfig() {
-        var list = aiMapper.selectList(null);
+        var list = aiContentStore.listAll();
         AiEntity aiEntity = (list == null || list.isEmpty()) ? null : list.get(list.size() - 1);
         if (aiEntity == null) {
             aiEntity = createDefaultConfig();
@@ -322,7 +326,7 @@ public class AiService {
      */
     @Transactional(readOnly = true)
     public java.util.List<AiEntity> getAllAiConfigs() {
-        return aiMapper.selectList(null);
+        return aiContentStore.listAll();
     }
 
     /**
@@ -330,7 +334,7 @@ public class AiService {
      */
     @Transactional(readOnly = true)
     public AiEntity getAiConfigById(Long id) {
-        return aiMapper.selectById(id);
+        return aiContentStore.findById(id);
     }
 
     /**
@@ -338,7 +342,7 @@ public class AiService {
      */
     @Transactional
     public AiEntity saveOrUpdateAiConfig(String introduce, String prompt) {
-        var list = aiMapper.selectList(null);
+        var list = aiContentStore.listAll();
         AiEntity aiEntity = (list == null || list.isEmpty()) ? null : list.get(list.size() - 1);
 
         if (aiEntity == null) {
@@ -347,13 +351,13 @@ public class AiService {
             aiEntity.setPrompt(prompt);
             aiEntity.setCreatedAt(java.time.LocalDateTime.now());
             aiEntity.setUpdatedAt(java.time.LocalDateTime.now());
-            aiMapper.insert(aiEntity);
+            aiContentStore.insert(aiEntity);
             log.info("创建新的AI配置，ID: {}", aiEntity.getId());
         } else {
             aiEntity.setIntroduce(introduce);
             aiEntity.setPrompt(prompt);
             aiEntity.setUpdatedAt(java.time.LocalDateTime.now());
-            aiMapper.updateById(aiEntity);
+            aiContentStore.updateById(aiEntity);
             log.info("更新AI配置，ID: {}", aiEntity.getId());
         }
 
@@ -365,7 +369,7 @@ public class AiService {
      */
     @Transactional
     public boolean deleteAiConfig(Long id) {
-        int result = aiMapper.deleteById(id);
+        int result = aiContentStore.deleteById(id);
         if (result > 0) {
             log.info("删除AI配置成功，ID: {}", id);
             return true;
@@ -383,7 +387,7 @@ public class AiService {
         aiEntity.setPrompt("请在此填写AI提示词模板");
         aiEntity.setCreatedAt(java.time.LocalDateTime.now());
         aiEntity.setUpdatedAt(java.time.LocalDateTime.now());
-        aiMapper.insert(aiEntity);
+        aiContentStore.insert(aiEntity);
         log.info("创建默认AI配置，ID: {}", aiEntity.getId());
         return aiEntity;
     }

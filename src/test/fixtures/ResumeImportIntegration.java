@@ -49,8 +49,10 @@ public class ResumeImportIntegration {
             String source = verify(db, samples, python);
             Files.copy(db, backup);
             verifyRestore(backup, source, samples);
+            verifyBuiltinPdfBoxAndLongPng(sandbox.resolve("builtin.sqlite"), samples);
             System.out.printf("Resume HTTP contract: %d passed, 0 failed%n", count);
         } finally {
+            Files.deleteIfExists(sandbox.resolve("builtin.sqlite"));
             Files.deleteIfExists(backup);
             Files.deleteIfExists(db);
             Files.deleteIfExists(sandbox);
@@ -181,6 +183,43 @@ public class ResumeImportIntegration {
         }
     }
 
+    private static void verifyBuiltinPdfBoxAndLongPng(Path db, Path samples) throws Exception {
+        String code = UUID.randomUUID().toString();
+        try (var context = startBuiltin(db, code, "zh-Hans"); HttpClient user = client()) {
+            String base = base(context);
+            signIn(user, base, code);
+
+            JsonNode textPdf = json(status(201, file(user, base, samples, "text.pdf"), "builtin PDFBox parses text PDF without Python"));
+            check(textPdf.path("recognition").path("pages").get(0).path("method").asText().equals("pdf-text")
+                    && field(textPdf, "fullName").equals("简历样本")
+                    && field(textPdf, "target").equals("数据质量工程师"),
+                    "builtin PDFBox extracts Chinese fields accurately");
+
+            JsonNode multipage = json(status(201, file(user, base, samples, "reordered-multipage.pdf"), "builtin PDFBox parses multipage PDF"));
+            check(field(multipage, "fullName").equals("林清和")
+                    && field(multipage, "target").equals("业务系统开发")
+                    && field(multipage, "evidence").contains("订单库存查询系统")
+                    && field(multipage, "education").contains("示例工学院"),
+                    "builtin PDFBox preserves visual order across multipage resume");
+
+            JsonNode scanPdf = json(status(201, file(user, base, samples, "scan.pdf"), "builtin PDFBox renders scanned PDF for OCR"));
+            check(scanPdf.path("recognition").path("pages").get(0).path("method").asText().equals("ocr")
+                    && field(scanPdf, "target").equals("数据质量工程师"),
+                    "builtin PDFBox scanned PDF fallback OCR works without Python");
+
+            status(422, file(user, base, samples, "encrypted.pdf"), "builtin PDFBox rejects encrypted PDF");
+            status(422, file(user, base, samples, "empty-password.pdf"), "builtin PDFBox rejects empty-password encrypted PDF");
+            status(422, file(user, base, samples, "too-many-pages.pdf"), "builtin PDFBox rejects 9-page PDF");
+
+            JsonNode longPng = json(status(201, file(user, base, samples, "long-vertical.png"), "long vertical PNG >6000px accepted"));
+            check(longPng.path("recognition").path("pages").size() >= 2
+                    && field(longPng, "fullName").equals("长图样本")
+                    && field(longPng, "target").equals("后端开发工程师")
+                    && field(longPng, "education").contains("示例科技大学"),
+                    "long vertical PNG is sliced and OCR'd end-to-end across top and bottom");
+        }
+    }
+
     private static void assertVersions(JsonNode detail) {
         Map<String, String> targets = new java.util.HashMap<>();
         for (JsonNode version : detail.path("versions")) {
@@ -207,6 +246,16 @@ public class ResumeImportIntegration {
         return (ServletWebServerApplicationContext) SpringApplication.run(Fixture.class,
                 "--server.port=0", "--getjobs.local-access.code=" + code, "--fixture.database=" + db,
                 "--getjobs.resume.python=" + python, "--getjobs.resume.ocr-language=" + language,
+                "--spring.profiles.active=resume-import-test", "--logging.file.name=", "--spring.main.banner-mode=off",
+                "--logging.level.root=ERROR", "--spring.output.ansi.enabled=never",
+                "--mybatis-plus.global-config.banner=false");
+    }
+
+    private static ServletWebServerApplicationContext startBuiltin(Path db, String code, String language) {
+        return (ServletWebServerApplicationContext) SpringApplication.run(Fixture.class,
+                "--server.port=0", "--getjobs.local-access.code=" + code, "--fixture.database=" + db,
+                "--getjobs.resume.python=__missing_python_fallback_test__",
+                "--getjobs.resume.ocr-language=" + language,
                 "--spring.profiles.active=resume-import-test", "--logging.file.name=", "--spring.main.banner-mode=off",
                 "--logging.level.root=ERROR", "--spring.output.ansi.enabled=never",
                 "--mybatis-plus.global-config.banner=false");

@@ -28,7 +28,7 @@ import java.util.Map;
 @Slf4j
 @Service
 @RequiredArgsConstructor
-public class ConfigService {
+public class ConfigService implements AppConfigStore {
     private final ConfigMapper configMapper;
     private final LiepinService liepinService;
     private final BossService bossService;

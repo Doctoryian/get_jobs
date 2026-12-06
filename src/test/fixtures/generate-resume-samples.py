@@ -59,6 +59,14 @@ def generate(root: Path, font: Path):
     picture.save(root / "image.jpg", quality=93)
     Image.new("1", (6001, 2), 1).save(root / "oversized-dimensions.png")
 
+    long_png = Image.new("RGB", (1200, 7200), "white")
+    long_pen = ImageDraw.Draw(long_png)
+    long_pen.text((48, 120), "姓名：长图样本", font=typography, fill="black")
+    long_pen.text((48, 240), "求职意向：后端开发工程师", font=typography, fill="black")
+    long_pen.text((48, 3400), "技能：Java、Spring Boot、SQLite", font=typography, fill="black")
+    long_pen.text((48, 6500), "教育经历：示例科技大学", font=typography, fill="black")
+    long_png.save(root / "long-vertical.png")
+
     scanned = Canvas(str(root / "scan.pdf"), pagesize=(595, 420))
     scanned.drawImage(str(root / "image.png"), 15, 65, width=565, height=312)
     scanned.showPage()

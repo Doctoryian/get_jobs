@@ -96,8 +96,11 @@ function HealthStatus({ collapsed }: { collapsed: boolean }) {
         if (!response.ok) throw new Error('Health HTTP ' + response.status)
         const data = await response.json()
         const status = String(data.status || data.state || '').toUpperCase()
+        const isDesktop = String(data.mode || '').toLowerCase() === 'desktop'
         if (!controller.signal.aborted) setHealth(
-          status === 'UP' || status === 'HEALTHY' ? '平台服务已连接' : status === 'DEGRADED' || status === 'WARN' ? '平台服务已降级' : '平台服务异常',
+          status === 'UP' || status === 'HEALTHY'
+            ? (isDesktop ? '桌面服务已连接' : '平台服务已连接')
+            : status === 'DEGRADED' || status === 'WARN' ? '平台服务已降级' : '平台服务异常',
         )
       } catch {
         if (controller.signal.reason !== 'unmount') setHealth('未连接平台服务')
@@ -110,7 +113,7 @@ function HealthStatus({ collapsed }: { collapsed: boolean }) {
     const timer = setInterval(check, 30_000)
     return () => { clearInterval(timer); active?.abort('unmount') }
   }, [])
-  const tone = health === '平台服务已连接' ? 'bg-emerald-500' : health === '平台服务已降级' ? 'bg-amber-500' : 'bg-muted-foreground/50'
+  const tone = health === '平台服务已连接' || health === '桌面服务已连接' ? 'bg-emerald-500' : health === '平台服务已降级' ? 'bg-amber-500' : 'bg-muted-foreground/50'
   return (
     <span className="app-sidebar-note inline-flex items-center gap-1.5 text-xs" role="status" title={health}>
       <span aria-hidden="true" className={`inline-block size-2 shrink-0 rounded-full ${tone}`} />

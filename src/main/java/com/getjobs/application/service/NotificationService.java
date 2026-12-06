@@ -87,7 +87,7 @@ public class NotificationService {
     private static final DateTimeFormatter TIME_FMT = DateTimeFormatter.ofPattern("MM-dd HH:mm:ss");
     private static final SecureRandom RANDOM = new SecureRandom();
 
-    private final ConfigService configService;
+    private final AppConfigStore configService;
     private final AiService aiService;
     private final HttpClient sharedHttpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))

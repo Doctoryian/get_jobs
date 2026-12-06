@@ -154,7 +154,7 @@ export default function WorkspaceHome() {
         <TabsContent value="materials" className="ws-tab-content mt-0">
           <div className="ws-stack">
             <CareerMaterials desk={desk} goRadar={goRadar} />
-            {!demo && !DESKTOP_WORKSPACE && <section className="ws-panel ws-heading">
+            {!demo && <section className="ws-panel ws-heading">
               <div><h2>可选设置</h2><p>整理简历不需要启用 AI。先保存当前版本，配置后可回到简历材料。</p></div>
               <Button asChild variant="outline"><Link href={toolHref('/ai-config', 'materials')} prefetch={false}><Settings2 aria-hidden="true" />AI 与通知</Link></Button>
             </section>}

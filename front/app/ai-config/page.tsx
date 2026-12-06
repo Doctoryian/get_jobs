@@ -21,6 +21,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import PageHeader from '@/app/components/PageHeader'
+import { DESKTOP_WORKSPACE } from '@/app/workspace/navigation'
 import { Checkbox, SelectField } from '@/app/workspace/ui'
 import { API_BASE } from '@/lib/api'
 import { encodeQrMatrix, qrSvgPath } from '@/lib/qrcode'
@@ -304,8 +305,10 @@ export default function AiConfigPage() {
   }, [])
 
   const fetchEnableAi = useCallback(async () => {
+    if (DESKTOP_WORKSPACE) return
     try {
       const response = await fetch(API_BASE + '/api/boss/config')
+      if (!response.ok) return
       const result = await response.json()
       const raw = result?.config?.enableAi
       const val = String(raw ?? '').trim().toLowerCase()
@@ -1284,9 +1287,11 @@ export default function AiConfigPage() {
               </CardTitle>
               <CardDescription>配置AI相关的技能介绍和提示词，用于生成个性化求职内容</CardDescription>
             </div>
-            <div>
-              <Toggle label="AI启用开关" value={enableAi === 1} onToggle={toggleEnableAi} />
-            </div>
+            {!DESKTOP_WORKSPACE && (
+              <div>
+                <Toggle label="AI启用开关" value={enableAi === 1} onToggle={toggleEnableAi} />
+              </div>
+            )}
           </CardHeader>
           <CardContent>
             <div className="space-y-6">

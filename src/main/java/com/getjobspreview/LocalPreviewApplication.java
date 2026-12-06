@@ -3,10 +3,14 @@ package com.getjobspreview;
 import com.getjobs.application.config.LocalAccessConfiguration;
 import com.getjobs.application.config.LocalAccessController;
 import com.getjobs.application.config.StaticResourceConfiguration;
+import com.getjobs.application.controller.AiConfigController;
+import com.getjobs.application.controller.NotificationController;
 import com.getjobs.application.history.LocalJobHistoryController;
 import com.getjobs.application.history.LocalJobHistoryRepository;
 import com.getjobs.application.resume.ResumeImportController;
 import com.getjobs.application.resume.ResumeRevisionAdvice;
+import com.getjobs.application.service.AiService;
+import com.getjobs.application.service.NotificationService;
 import org.springframework.boot.Banner;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.ImportAutoConfiguration;
@@ -81,7 +85,15 @@ public class LocalPreviewApplication {
                                                            boolean packagedOnly, DesktopUpdateService desktop) {
         var app = new SpringApplication(LocalPreviewApplication.class);
         if (desktop != null) {
-            app.addPrimarySources(List.of(DesktopSettingsController.class));
+            app.addPrimarySources(List.of(
+                    DesktopSettingsController.class,
+                    DesktopHealthController.class,
+                    DesktopConfigRepository.class,
+                    AiService.class,
+                    NotificationService.class,
+                    AiConfigController.class,
+                    NotificationController.class
+            ));
             app.addInitializers(context -> context.getBeanFactory().registerSingleton("desktopUpdateService", desktop));
         }
         var environment = new StandardServletEnvironment();

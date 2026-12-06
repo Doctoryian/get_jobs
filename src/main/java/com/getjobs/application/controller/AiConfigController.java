@@ -3,7 +3,7 @@ package com.getjobs.application.controller;
 import com.getjobs.application.entity.AiEntity;
 import com.getjobs.application.service.AiProviderCatalog;
 import com.getjobs.application.service.AiService;
-import com.getjobs.application.service.ConfigService;
+import com.getjobs.application.service.AppConfigStore;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
@@ -29,7 +29,7 @@ public class AiConfigController {
     private AiService aiService;
 
     @Autowired
-    private ConfigService configService;
+    private AppConfigStore configService;
 
     /**
      * 获取AI配置

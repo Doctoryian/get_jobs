@@ -194,8 +194,8 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
     </section>}
     <section className="ws-panel ws-heading">
       <div>
-        <h2>{DESKTOP_WORKSPACE ? '在原渠道完成投递' : '准备好再配置渠道'}</h2>
-        <p>{DESKTOP_WORKSPACE ? '在本机准备并核对材料，投递后回来登记。'
+        <h2>{DESKTOP_WORKSPACE ? 'AI 与消息通知设置' : '准备好再配置渠道'}</h2>
+        <p>{DESKTOP_WORKSPACE ? '整理简历和岗位不需要启用 AI。需要配置 AI 模型、微信 ClawBot 或飞书通知时，可在此进入设置。'
           : '整理简历和岗位不需要连接平台。只有需要平台工具、AI 或通知时，再打开设置。'}</p>
       </div>
       <Button variant="outline" type="button" onClick={() => selectWorkspaceView('channels')}><Settings2 aria-hidden="true" />查看渠道与通知</Button>
@@ -209,13 +209,26 @@ export function ChannelDirectory({ demo }: { demo: boolean }) {
     <p className="ws-muted">{DESKTOP_WORKSPACE ? '退出示例后，可从岗位雷达导入本机岗位历史。' : '退出示例后，再打开真实的渠道、AI 或通知设置。'}</p>
   </section>
 
-  if (DESKTOP_WORKSPACE) return <section className="ws-panel ws-heading">
-    <div>
-      <h2>本机岗位渠道</h2>
-      <p>可从岗位雷达导入已有的本机历史；投递由本人在原渠道完成。此桌面版不提供平台登录设置、云端 AI 或站外通知。</p>
-    </div>
-    <Button type="button" variant="outline" onClick={() => selectWorkspaceView('radar')}><Radar aria-hidden="true" />去岗位雷达</Button>
-  </section>
+  if (DESKTOP_WORKSPACE) return <div className="ws-today-grid">
+    <section className="ws-panel ws-stack">
+      <div className="ws-heading">
+        <div><h2><Bot size={19} aria-hidden="true" />AI 与通知配置</h2><p>支持配置 AI 模型供应商与生成策略，以及微信 ClawBot、飞书应用机器人、飞书群与企业微信群通知，配置保存在本机数据库。</p></div>
+      </div>
+      <ul className="ws-tool-list">
+        <li><Link href={toolHref('/ai-config', 'channels')} prefetch={false}>
+          <span><Bot size={17} aria-hidden="true" />AI 与通知</span><ArrowRight size={17} aria-hidden="true" />
+        </Link></li>
+      </ul>
+    </section>
+    <section className="ws-panel ws-stack">
+      <div className="ws-heading">
+        <div><h2><BriefcaseBusiness size={19} aria-hidden="true" />本机岗位渠道</h2><p>可从岗位雷达导入已有的本机历史；投递由本人在原渠道完成。桌面版不包含平台自动登录或自动投递任务。</p></div>
+      </div>
+      <div>
+        <Button type="button" variant="outline" onClick={() => selectWorkspaceView('radar')}><Radar aria-hidden="true" />去岗位雷达</Button>
+      </div>
+    </section>
+  </div>
 
   return <div className="ws-today-grid">
     <section className="ws-panel ws-stack">

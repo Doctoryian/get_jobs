@@ -40,6 +40,7 @@ dependencies {
     implementation("com.microsoft.playwright:playwright:1.62.0")
     implementation("com.baomidou:mybatis-plus-spring-boot3-starter:3.5.9")
     implementation("org.xerial:sqlite-jdbc:3.45.1.0")
+    implementation("org.apache.pdfbox:pdfbox:3.0.4")
     implementation("org.json:json:20231013")
     implementation("io.github.cdimascio:dotenv-java:2.2.0")
     implementation("jakarta.annotation:jakarta.annotation-api:2.1.1")
@@ -379,22 +380,33 @@ val desktopBootJar = tasks.register<BootJar>("desktopBootJar") {
             include("com/getjobspreview/**", "com/getjobs/application/resume/**", "com/getjobs/application/history/**",
                 "com/getjobs/application/config/LocalAccessConfiguration*.class",
                 "com/getjobs/application/config/LocalAccessController*.class",
-                "com/getjobs/application/config/StaticResourceConfiguration*.class")
+                "com/getjobs/application/config/StaticResourceConfiguration*.class",
+                "com/getjobs/application/controller/AiConfigController*.class",
+                "com/getjobs/application/controller/NotificationController*.class",
+                "com/getjobs/application/service/AiService*.class",
+                "com/getjobs/application/service/AiProviderCatalog*.class",
+                "com/getjobs/application/service/NotificationService*.class",
+                "com/getjobs/application/service/AppConfigStore*.class",
+                "com/getjobs/application/service/AiContentStore*.class",
+                "com/getjobs/application/entity/AiEntity*.class")
         }
         from(layout.projectDirectory.dir("src/main/resources")) {
             into("classes")
-            include("schema/resume-import.sql", "schema/run-preview.sql", "getjobs-tools/resume-import/**")
+            include("schema/resume-import.sql", "schema/run-preview.sql", "schema/desktop-settings.sql",
+                "getjobs-tools/resume-import/**")
         }
         from(desktopFrontend) {
             into("classes/dist")
             include("index.html", "index.txt", "__next.*.txt", "404.html", "_not-found.html", "_not-found.txt",
                 "resume-import.html", "resume-import.txt", "resume-import/**/*.txt",
-                "run-preview.html", "run-preview.txt", "run-preview/**/*.txt", "favicon.ico", "*.svg", "_next/static/**")
+                "run-preview.html", "run-preview.txt", "run-preview/**/*.txt",
+                "ai-config.html", "ai-config.txt", "ai-config/**/*.txt",
+                "favicon.ico", "*.svg", "_next/static/**")
             exclude("**/*.map")
         }
     }
     doFirst {
-        check(listOf("index.html", "resume-import.html", "run-preview.html").all { desktopFrontend.file(it).asFile.isFile }) {
+        check(listOf("index.html", "resume-import.html", "run-preview.html", "ai-config.html").all { desktopFrontend.file(it).asFile.isFile }) {
             "The desktop frontend export is missing its expected pages."
         }
     }
