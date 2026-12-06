@@ -34,7 +34,7 @@ Get Jobs 同时提供面向日常求职整理的 **Windows 桌面版**，以及�
 
 | 使用方式 | 适合人群 | 核心能力 | 数据与网络边界 |
 | --- | --- | --- | --- |
-| **Windows x64 桌面版**（推荐） | 专注岗位筛选、简历版本管理、人工投递留痕与面试跟进 | 独立运行（内置 JDK 21，免配环境）、个人求职工作台、PDF/图片简历本机导入、系统托盘与公开更新提醒 | 仅监听 `127.0.0.1`，数据存于 `%LOCALAPPDATA%\GetJob\workspace.db` 与浏览器本地；**不包含自动投递，不外传求职资料** |
+| **Windows x64 桌面版**（推荐） | 专注岗位筛选、简历版本管理、AI/消息通知配置与人工投递跟进 | 独立运行（内置 Eclipse Temurin JDK 21 与纯 Java PDFBox，免配 Java/Node/Python）、个人求职工作台、PDF/长图 PNG 简历本机导入、AI 与微信/飞书多渠道通知配置、系统托盘与公开更新提醒、桌面+开始菜单图标 | 仅监听 `127.0.0.1`，数据存于 `%LOCALAPPDATA%\GetJob\workspace.db` 与浏览器本地；**不包含自动投递，不外传求职资料** |
 | **源码本机完整版** | 需要使用工作台 + BOSS 直聘 / 猎聘 / 前程无忧 / 智联招聘本地辅助配置与多渠道通知 | 完整个人求职工作台 + 四平台本地辅助配置与岗位分析 + 统一多渠道通知 + 保守安全频控护栏 | 仅监听 `127.0.0.1`，SQLite 保存在 `db/getjobs.db`，受本地访问码与 SSRF 白名单保护 |
 
 ---
@@ -50,9 +50,10 @@ Get Jobs 同时提供面向日常求职整理的 **Windows 桌面版**，以及�
 - **工作台联动**：在岗位进度中新增「已拒绝」状态；一旦某公司的某类岗位（如「后端开发 / 算法 / 测试」等标准化岗位族）被标记为已拒绝，系统会自动将其及同公司同类型兄弟岗位移出「今日必跟进」与「待投递清单」，并在岗位雷达与进度视图中给出风险提示，支持 **一键归档并跳过同司同类岗位**。
 - **后端联动**：内置 `RoleFamilyNormalizer` 岗位族标准化器与 `company_role` 黑名单类型；BOSS 直聘在聊天中识别到被拒信号后自动记录「公司 + 岗位族」黑名单，并在 **BOSS 直聘、猎聘、前程无忧、智联招聘** 四个平台统一过滤，避免对同一公司的同类岗位重复投递和浪费精力。
 
-### 3. PDF / 图片简历本机导入与核对版管理
-- 支持上传 ≤ 8 MB、最多 8 页的 PDF 以及 PNG / JPG / JPEG 简历。
-- 文字型 PDF 优先本机提取文本，图片与扫描页调用 **Windows OCR**（默认 `zh-Hans`）识别，全流程在本机完成、无需连接外部 AI 服务。
+### 3. PDF / 长图 PNG 简历本机导入与核对版管理（免 Python 开箱即用）
+- 支持上传 ≤ 8 MB、最多 8 页的 PDF 以及 PNG / JPG / JPEG 简历（支持宽 ≤ 6,000 px、高 ≤ 24,000 px、总面积 ≤ 6,000 万像素的超长纵向简历图）。
+- **免配环境直接识别 PDF**：内置纯 Java **Apache PDFBox**，无需安装 Python 即可按视觉阅读顺序提取文字型 PDF；扫描型 PDF 自动渲染送 **Windows OCR**（默认 `zh-Hans`），也可按需通过 `GETJOBS_RESUME_PYTHON` 指定 `pypdfium2` + `Pillow` 解释器。
+- **超长纵向 PNG 自动分段 OCR**：透明背景自动合白底、过宽图等比降至 2,200 px，高度超过 3,600 px 时自动按带重叠区的条带分段识别并去重，全流程在本机完成、无需连接外部 AI 服务。
 - 对照原件人工核对后保存为「确认版本」，再按需复制文本副本至工作台使用，原件与确认版本持久化在本机数据库。
 
 ### 4. 统一多渠道通知推送
@@ -71,11 +72,11 @@ Get Jobs 同时提供面向日常求职整理的 **Windows 桌面版**，以及�
 
 ## 📦 方式一：下载 Windows x64 桌面安装包（推荐）
 
-前往 [Releases 页面](https://github.com/Doctoryian/get_jobs/releases) 下载最新 Windows x64 预发行安装包（当前公开版本为 `v2.0.5-trial`，下一版本 `2.0.6` 准备中）：
+前往 [Releases 页面](https://github.com/Doctoryian/get_jobs/releases) 下载最新 Windows x64 预发行安装包（当前公开版本为 `v2.0.7-trial`）：
 
 1. 下载 `GetJob-<version>-windows-x64-trial.msi`（或便携包 ZIP）并核对发行说明中的 SHA-256 校验值。
-2. 安装后启动 **Get Job**（无需单独安装 Java 或 Node.js），启动窗口会显示本机访问地址与当次访问码。
-3. 浏览器自动打开工作台后，可在右上角进入 **应用设置**（输入访问码解锁）：
+2. 安装后从**桌面图标**或开始菜单「Get Job → GetJob」启动（无需单独安装 Java、Node.js 或 Python），启动窗口会显示本机访问地址与当次访问码。
+3. 浏览器自动打开工作台后，可在左侧「渠道与通知 → AI 与通知」中直接配置 AI 模型与微信 ClawBot / 飞书 / 企业微信通知，或在右上角进入 **应用设置**（输入访问码解锁）：
    - **通用**：配置关闭窗口时退出或最小化到系统托盘。
    - **更新**：支持手动检查或开启每 6 小时静默提醒（默认关闭）。仅向 `Doctoryian/get_jobs` GitHub Releases 公开接口查询新版本，不发送任何个人资料，也不会自动下载或静默安装。
 4. 个人原件与确认版本存于 `%LOCALAPPDATA%\GetJob\workspace.db`，卸载升级不会覆盖用户资料目录；升级前建议通过工作台导出 JSON 备份。
@@ -184,7 +185,7 @@ Pop-Location
 python front/tests/workspace-browser.py
 
 # 4. 构建 Windows x64 桌面便携包（输出至 build/desktop/portable/）
-.\gradlew.bat --offline --no-daemon desktopPortableZip '-PdesktopPackageVersion=2.0.6'
+.\gradlew.bat --offline --no-daemon desktopPortableZip '-PdesktopPackageVersion=2.0.7'
 ```
 
 ---

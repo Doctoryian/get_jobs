@@ -10,7 +10,7 @@
 2. 导入的原件和确认版本保存在 `%LOCALAPPDATA%\GetJob\workspace.db`，不在程序目录。岗位、
    跟进和工作台文本副本仍保存在当前浏览器。换版本时退出旧版，解压新版到新目录；使用同一个 Windows 用户、浏览器资料和本机地址。
    更换端口（`GETJOBS_DESKTOP_PORT`）或浏览器不会带走原有浏览器记录；可用工作台 JSON 备份迁移这部分记录。
-3. 原型不会接管普通模式的数据库，也不包含旧招聘平台任务、云端 AI 或通知。PDF 自动提取仍需本机 Python 解析器；也可手工新建简历版本。便携 ZIP 不是安装器。
+3. 桌面版不会接管普通模式的 `db/getjobs.db`，也不包含旧招聘平台自动登录或自动投递任务。内置纯 Java PDFBox 引擎与长图 PNG 自动分段 OCR，无需安装 Python 即可识别文字型和扫描型 PDF 以及最高 24,000 px 的纵向简历图；「渠道与通知 → AI 与通知」支持在桌面版直接配置本机 AI 模型与微信 ClawBot / 飞书 / 企业微信通知（配置保存在 `%LOCALAPPDATA%\GetJob\workspace.db`）。便携 ZIP 不是安装器。
 4. 工作台右上角进入「应用设置」，使用启动窗口复制的访问码解锁。「关于」显示当前安装版本、非商业试用渠道和更新记录。
    「更新」可手动检查。开启「自动检查并提醒」后（默认关闭），启动时及运行中每六小时检查一次，缩到托盘也有效。
    只查询 Doctoryian/get_jobs 的 GitHub 公开发行，不发送求职资料。每个新版本只创建一次提醒，可选择「稍后」；
@@ -21,11 +21,11 @@
 开发者复现：构建机需要 JDK 21、Node 和已安装的前端依赖。从仓库根目录执行：
 
 ~~~powershell
-.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.0.5'
+.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.0.7'
 ~~~
 
 Gradle 会生成桌面专用前端，不复用普通 Web 导出。
-桌面包不显示普通平台设置入口，未打包的页面返回 404。
+桌面包开放工作台、简历导入、本机试跑与「AI 与通知」，不显示旧招聘平台自动投递入口，未打包的平台页面返回 404。
 ZIP 输出到 `build/desktop/portable/`，不带本机数据库、简历或凭据。
 
 ## 找岗位 → 做判断 → 投递 → 跟进
