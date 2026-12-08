@@ -14,6 +14,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
+import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
 import AnalysisContent from '@/app/boss/analysis/AnalysisContent'
 import { API_BASE } from '@/lib/api'
 
@@ -150,14 +151,32 @@ export default function BossPage() {
     }
   }, [showResumePreview])
 
+  const syncDeliveryStatus = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/boss/status`, { cache: 'no-store' })
+      if (!response.ok) return
+      const data = await response.json()
+      if (typeof data?.isRunning === 'boolean') {
+        setIsDelivering(data.isRunning)
+      }
+    } catch {
+      // ignore transient polling errors
+    }
+  }
+
   useEffect(() => {
     fetchAllData()
+    void syncDeliveryStatus()
+    const onFocus = () => { void syncDeliveryStatus() }
+    window.addEventListener('focus', onFocus)
 
     // 确保在客户端环境且 EventSource 可用
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
       console.warn('EventSource 不可用，无法连接SSE')
       setCheckingLogin(false)
-      return
+      return () => {
+        window.removeEventListener('focus', onFocus)
+      }
     }
 
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
@@ -200,10 +219,20 @@ export default function BossPage() {
     })
 
     return () => {
+      window.removeEventListener('focus', onFocus)
       client.close()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (!isDelivering) return
+    const timer = window.setInterval(() => {
+      void syncDeliveryStatus()
+    }, 4000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDelivering])
 
   const fetchAllData = async () => {
     try {
@@ -576,6 +605,8 @@ export default function BossPage() {
 
       if (data.success) {
         // 启动成功：不弹框，进度通过 SSE 推送
+      } else if (data.status === 'running') {
+        setIsDelivering(true)
       } else {
         // 启动失败必须让用户看见。
         // 之前这里只写 console.warn，后端返回"请先登录"或"任务已在运行中"时，
@@ -689,6 +720,13 @@ export default function BossPage() {
         </TabsList>
 
         <TabsContent value="config" className="space-y-6 mt-6">
+          <ResumeMatchPanel
+            platform="boss"
+            isLoggedIn={isLoggedIn}
+            isDelivering={isDelivering}
+            onConfigUpdated={() => void fetchAllData()}
+            onDeliveryStateChange={() => void syncDeliveryStatus()}
+          />
           {/* 平台说明 */}
           <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
             <CardHeader>

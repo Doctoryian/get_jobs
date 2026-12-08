@@ -18,9 +18,12 @@ import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.time.LocalDateTime;
+import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -67,6 +70,13 @@ public class NotificationService {
     public static final String KEY_EVERY_N = "NOTIFY_EVERY_N";
     public static final String KEY_ON_START = "NOTIFY_ON_START";
     public static final String KEY_ON_FINISH = "NOTIFY_ON_FINISH";
+    public static final String KEY_DND_ENABLED = "NOTIFY_DND_ENABLED";
+    public static final String KEY_DND_START = "NOTIFY_DND_START";
+    public static final String KEY_DND_END = "NOTIFY_DND_END";
+    public static final String KEY_CLAWBOT_REMOTE_ENABLED = "NOTIFY_CLAWBOT_REMOTE_ENABLED";
+
+    public static final String DEFAULT_DND_START = "23:00";
+    public static final String DEFAULT_DND_END = "08:00";
 
     public static final String CHANNEL_FEISHU = "feishu";
     public static final String CHANNEL_FEISHU_APP = "feishu_app";
@@ -118,6 +128,7 @@ public class NotificationService {
     private volatile long cachedFeishuTokenExpireAt = 0L;
 
     public record DeliveryResult(boolean ok, String message) {}
+    public record ClawbotInboundMessage(String fromUserId, String contextToken, String text, String messageId) {}
 
     public record ClawbotQrStart(boolean ok, String qrcode, String qrcodeImgContent, String message) {}
 
@@ -224,6 +235,11 @@ public class NotificationService {
         out.put("everyN", everyN());
         out.put("onStart", flag(KEY_ON_START, true));
         out.put("onFinish", flag(KEY_ON_FINISH, true));
+        out.put("dndEnabled", flag(KEY_DND_ENABLED, true));
+        out.put("dndStart", normalizeHhmm(get(KEY_DND_START, DEFAULT_DND_START), DEFAULT_DND_START));
+        out.put("dndEnd", normalizeHhmm(get(KEY_DND_END, DEFAULT_DND_END), DEFAULT_DND_END));
+        out.put("dndActiveNow", isDndActiveNow());
+        out.put("clawbotRemoteEnabled", flag(KEY_CLAWBOT_REMOTE_ENABLED, false));
         return out;
     }
 
@@ -274,6 +290,16 @@ public class NotificationService {
         putBool(toWrite, body, "summaryEnabled", KEY_SUMMARY_ENABLED);
         putBool(toWrite, body, "onStart", KEY_ON_START);
         putBool(toWrite, body, "onFinish", KEY_ON_FINISH);
+        putBool(toWrite, body, "dndEnabled", KEY_DND_ENABLED);
+        putBool(toWrite, body, "clawbotRemoteEnabled", KEY_CLAWBOT_REMOTE_ENABLED);
+        if (body.containsKey("dndStart")) {
+            String start = validateHhmm(body.get("dndStart"), "勿扰开始时间格式须为 HH:mm（如 23:00）");
+            toWrite.put(KEY_DND_START, start);
+        }
+        if (body.containsKey("dndEnd")) {
+            String end = validateHhmm(body.get("dndEnd"), "勿扰结束时间格式须为 HH:mm（如 08:00）");
+            toWrite.put(KEY_DND_END, end);
+        }
         if (body.containsKey("everyN")) {
             Object v = body.get("everyN");
             toWrite.put(KEY_EVERY_N, v == null ? "0" : String.valueOf(v).trim());
@@ -340,8 +366,50 @@ public class NotificationService {
     // 发送
     // ------------------------------------------------------------------
 
-    /** 向指定渠道发送一条纯文本消息，返回是否成功。 */
+    /** 判断给定时刻是否落在配置的勿扰时段内（支持跨夜区间如 23:00-08:00）。 */
+    public static boolean isWithinQuietHours(LocalTime now, boolean enabled, String startRaw, String endRaw) {
+        if (!enabled || now == null) return false;
+        LocalTime start = parseLocalTimeOrDefault(startRaw, LocalTime.of(23, 0));
+        LocalTime end = parseLocalTimeOrDefault(endRaw, LocalTime.of(8, 0));
+        if (start.equals(end)) return false;
+        if (start.isBefore(end)) {
+            return !now.isBefore(start) && now.isBefore(end);
+        }
+        // 跨夜区间，例如 23:00 -> 08:00
+        return !now.isBefore(start) || now.isBefore(end);
+    }
+
+    public boolean isDndActiveNow() {
+        return isWithinQuietHours(
+                LocalTime.now(),
+                flag(KEY_DND_ENABLED, true),
+                get(KEY_DND_START, DEFAULT_DND_START),
+                get(KEY_DND_END, DEFAULT_DND_END)
+        );
+    }
+
+    public boolean isClawbotRemoteEnabled() {
+        return flag(KEY_CLAWBOT_ENABLED, false)
+                && "ilink".equals(clawbotMode())
+                && flag(KEY_CLAWBOT_REMOTE_ENABLED, false)
+                && !get(KEY_CLAWBOT_TOKEN, "").isEmpty()
+                && !get(KEY_CLAWBOT_TO_USER_ID, "").isEmpty();
+    }
+
+    public String getBoundClawbotUserId() {
+        return get(KEY_CLAWBOT_TO_USER_ID, "");
+    }
+
+    /** 直接回复微信 ClawBot（响应用户主动发来的远程指令，不受勿扰限制）。 */
+    public DeliveryResult replyClawbotText(String text) {
+        return sendClawbot(text);
+    }
+
+    /** 向指定渠道发送一条纯文本消息；channel 为空时自动广播至所有已启用渠道，避免静默丢消息。 */
     public boolean send(String channel, String text) {
+        if (channel == null || channel.isBlank()) {
+            return broadcast(text);
+        }
         return sendWithDetail(channel, text).ok();
     }
 
@@ -362,9 +430,48 @@ public class NotificationService {
         };
     }
 
-    /** 发送到所有已启用的机器人渠道。 */
+    /** 发送到所有已启用的机器人渠道（常规消息遵守勿扰时段）。 */
     public boolean broadcast(String text) {
+        if (isDndActiveNow()) {
+            log.info("当前处于勿扰时段（{}-{}），已静默跳过常规通知",
+                    normalizeHhmm(get(KEY_DND_START, DEFAULT_DND_START), DEFAULT_DND_START),
+                    normalizeHhmm(get(KEY_DND_END, DEFAULT_DND_END), DEFAULT_DND_END));
+            return false;
+        }
         return broadcastWithDetail(text).ok();
+    }
+
+    /** 紧急告警广播（滑块/验证码人工接管、连续异常熔断），穿透勿扰时段强制送达。 */
+    public boolean broadcastUrgent(String text) {
+        return broadcastWithDetail(text).ok();
+    }
+
+    private static String normalizeHhmm(String raw, String fallback) {
+        if (raw == null || raw.isBlank()) return fallback;
+        String t = raw.trim();
+        if (!t.matches("^([01]?\\d|2[0-3]):[0-5]\\d$")) return fallback;
+        String[] parts = t.split(":");
+        return String.format("%02d:%02d", Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
+    }
+
+    private static String validateHhmm(Object raw, String errorMessage) {
+        String s = raw == null ? "" : String.valueOf(raw).trim();
+        if (!s.matches("^([01]?\\d|2[0-3]):[0-5]\\d$")) {
+            throw new IllegalArgumentException(errorMessage);
+        }
+        String[] parts = s.split(":");
+        return String.format("%02d:%02d", Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
+    }
+
+    private static LocalTime parseLocalTimeOrDefault(String raw, LocalTime fallback) {
+        try {
+            String norm = normalizeHhmm(raw, "");
+            if (norm.isEmpty()) return fallback;
+            String[] parts = norm.split(":");
+            return LocalTime.of(Integer.parseInt(parts[0]), Integer.parseInt(parts[1]));
+        } catch (Exception ignored) {
+            return fallback;
+        }
     }
 
     /** 发送到所有已启用且已配置的渠道，并返回汇总结果说明。 */
@@ -576,6 +683,8 @@ public class NotificationService {
         return ok ? new DeliveryResult(true, "微信 ClawBot 网关已发送") : new DeliveryResult(false, "请检查 ClawBot 网关地址与 Token");
     }
 
+    private record ClawbotHttpAttempt(boolean ok, int httpStatus, int code, String errMsg, boolean networkError) {}
+
     private DeliveryResult sendClawbotIlink(String text) {
         String baseUrl = clawbotBaseUrl(null);
         String botToken = get(KEY_CLAWBOT_TOKEN, "");
@@ -585,9 +694,11 @@ public class NotificationService {
             return new DeliveryResult(false, "请先扫码绑定或填写 Bot Token 与接收人 ID");
         }
         String contextToken = get(KEY_CLAWBOT_CONTEXT_TOKEN, "");
+        boolean syncedThisCall = false;
         if (contextToken.isEmpty()) {
             // 尝试快速拉取一次入站会话，避免用户刚发过消息但还没点同步。
             ClawbotSessionSync sync = syncClawbotSession(3);
+            syncedThisCall = true;
             if (sync.synced()) {
                 contextToken = get(KEY_CLAWBOT_CONTEXT_TOKEN, "");
                 String refreshedUser = get(KEY_CLAWBOT_TO_USER_ID, "");
@@ -596,13 +707,79 @@ public class NotificationService {
                 }
             }
         }
+
+        ClawbotHttpAttempt first = postClawbotMessage(baseUrl, botToken, toUserId, contextToken, text);
+        if (first.ok()) {
+            log.info("微信 ClawBot (iLink) 通知发送成功");
+            if (contextToken.isEmpty()) {
+                return new DeliveryResult(true, "已提交到微信 ClawBot（未检测到 Context Token，如手机未收到请先在微信给 Bot 发一条消息再点同步会话）");
+            }
+            return new DeliveryResult(true, "微信 ClawBot 已发送");
+        }
+        if (first.networkError()) {
+            return new DeliveryResult(false, "无法连接 ClawBot 接口，请检查 Base URL 与网络");
+        }
+
+        // 会话过期自愈（典型：历史 context_token 失效导致 status=200, ret=-2, msg=prepare failed）
+        String prevToken = contextToken;
+        if (!syncedThisCall) {
+            ClawbotSessionSync sync = syncClawbotSession(3);
+            if (sync.synced()) {
+                String refreshedToken = get(KEY_CLAWBOT_CONTEXT_TOKEN, "");
+                String refreshedUser = get(KEY_CLAWBOT_TO_USER_ID, "");
+                if (!refreshedUser.isEmpty()) {
+                    toUserId = refreshedUser;
+                }
+                if (!refreshedToken.isEmpty() && !refreshedToken.equals(prevToken)) {
+                    log.info("微信 ClawBot 检测到新入站会话，已刷新 Context Token 并自动重发");
+                    ClawbotHttpAttempt retryFresh = postClawbotMessage(baseUrl, botToken, toUserId, refreshedToken, text);
+                    if (retryFresh.ok()) {
+                        log.info("微信 ClawBot (iLink) 刷新 Context Token 后重发成功");
+                        return new DeliveryResult(true, "微信 ClawBot 已自动刷新会话并发送成功");
+                    }
+                    first = retryFresh;
+                    contextToken = refreshedToken;
+                }
+            }
+        }
+
+        // 若旧 context_token 已过期且微信侧暂无新入站消息，清空失效缓存并尝试无 token 投递一次，避免后续持续携带脏 token
+        if (!prevToken.isEmpty() && first.code() == -2 && prevToken.equals(contextToken)) {
+            configService.updateConfig(KEY_CLAWBOT_CONTEXT_TOKEN, "");
+            contextToken = "";
+            ClawbotHttpAttempt retryBare = postClawbotMessage(baseUrl, botToken, toUserId, "", text);
+            if (retryBare.ok()) {
+                log.info("微信 ClawBot 已清理过期 Context Token 并发送成功");
+                return new DeliveryResult(true, "微信 ClawBot 已清理过期 Context Token 并发送（如手机未收到请在微信给 Bot 发条消息续期会话）");
+            }
+            log.warn("微信 ClawBot (iLink) 会话 Context Token 已过期（ret=-2），已清理失效缓存；请在微信向 Bot 发送任意消息（如「状态」）激活会话窗口");
+            return new DeliveryResult(false, "微信被动推送会话已过期（ret=-2），请在手机微信向 ClawBot 发一条消息（如「状态」）即可自动续期");
+        }
+
+        log.warn("微信 ClawBot (iLink) 发送失败: status={}, code={}, msg={}",
+                first.httpStatus(), first.code(), shorten(first.errMsg()));
+        String hint = contextToken.isEmpty()
+                ? "缺少有效会话 Context Token，请先在微信给 Bot 发条消息后点「同步最新会话」"
+                : "ret=" + first.code() + (first.errMsg().isBlank()
+                ? "（如会话已过期，请在微信给 Bot 发一条消息后点「同步最新会话」）"
+                : " " + shorten(first.errMsg()));
+        return new DeliveryResult(false, hint);
+    }
+
+    private ClawbotHttpAttempt postClawbotMessage(
+            String baseUrl,
+            String botToken,
+            String toUserId,
+            String contextToken,
+            String text
+    ) {
         JSONObject msg = new JSONObject();
         msg.put("from_user_id", "");
         msg.put("to_user_id", toUserId);
         msg.put("client_id", UUID.randomUUID().toString());
         msg.put("message_type", 2);
         msg.put("message_state", 2);
-        if (!contextToken.isEmpty()) {
+        if (contextToken != null && !contextToken.isEmpty()) {
             msg.put("context_token", contextToken);
         }
         msg.put("item_list", new JSONArray().put(
@@ -632,22 +809,15 @@ public class NotificationService {
             boolean hasErrorRet = json != null && json.has("ret") && json.optInt("ret", 0) != 0;
             boolean hasErrorCode = json != null && json.has("errcode") && json.optInt("errcode", 0) != 0;
             if (response.statusCode() >= 200 && response.statusCode() < 300 && !hasErrorRet && !hasErrorCode) {
-                log.info("微信 ClawBot (iLink) 通知发送成功");
-                if (contextToken.isEmpty()) {
-                    return new DeliveryResult(true, "已提交到微信 ClawBot（未检测到 Context Token，如手机未收到请先在微信给 Bot 发一条消息再点同步会话）");
-                }
-                return new DeliveryResult(true, "微信 ClawBot 已发送");
+                return new ClawbotHttpAttempt(true, response.statusCode(), 0, "", false);
             }
-            int code = hasErrorRet ? json.optInt("ret", -1) : (hasErrorCode ? json.optInt("errcode", -1) : response.statusCode());
+            int code = hasErrorRet ? json.optInt("ret", -1)
+                    : (hasErrorCode ? json.optInt("errcode", -1) : response.statusCode());
             String errMsg = json != null ? json.optString("errmsg", json.optString("msg", "")) : "";
-            log.warn("微信 ClawBot (iLink) 发送失败: status={}, code={}, msg={}", response.statusCode(), code, shorten(errMsg));
-            String hint = contextToken.isEmpty()
-                    ? "缺少有效会话 Context Token，请先在微信给 Bot 发条消息后点「同步最新会话」"
-                    : "ret=" + code + (errMsg.isBlank() ? "（如会话已过期，请在微信给 Bot 发一条消息后点「同步最新会话」）" : " " + shorten(errMsg));
-            return new DeliveryResult(false, hint);
+            return new ClawbotHttpAttempt(false, response.statusCode(), code, errMsg, false);
         } catch (Exception e) {
             log.warn("微信 ClawBot (iLink) 发送异常 ({})", e.getClass().getSimpleName());
-            return new DeliveryResult(false, "无法连接 ClawBot 接口，请检查 Base URL 与网络");
+            return new ClawbotHttpAttempt(false, 0, -1, e.getClass().getSimpleName(), true);
         }
     }
 
@@ -822,6 +992,99 @@ public class NotificationService {
             log.warn("同步微信 ClawBot 会话异常 ({})", e.getClass().getSimpleName());
             return new ClawbotSessionSync(false, false, "同步会话失败，请检查网络与 Bot Token");
         }
+    }
+
+    /** 轮询一次微信 ClawBot 入站文本消息（用于双向远程指令），自动推进游标并过滤机器人自身发言。 */
+    public List<ClawbotInboundMessage> pollInboundClawbotMessages(int timeoutSeconds) {
+        List<ClawbotInboundMessage> out = new ArrayList<>();
+        if (!isClawbotRemoteEnabled()) {
+            return out;
+        }
+        String baseUrl = clawbotBaseUrl(null);
+        String botToken = get(KEY_CLAWBOT_TOKEN, "");
+        String boundOwner = get(KEY_CLAWBOT_TO_USER_ID, "");
+        String cursor = get(KEY_CLAWBOT_UPDATES_BUF, "");
+        JSONObject payload = new JSONObject();
+        payload.put("get_updates_buf", cursor);
+        payload.put("base_info", new JSONObject().put("channel_version", CLAWBOT_CHANNEL_VERSION));
+
+        int boundedTimeout = Math.max(2, Math.min(timeoutSeconds, 12));
+        String url = baseUrl + "/ilink/bot/getupdates";
+        try {
+            HttpResponse<String> response = httpClient().send(
+                    HttpRequest.newBuilder()
+                            .uri(URI.create(url))
+                            .header("Content-Type", "application/json; charset=UTF-8")
+                            .header("AuthorizationType", "ilink_bot_token")
+                            .header("Authorization", "Bearer " + botToken)
+                            .header("X-WECHAT-UIN", randomWechatUinHeader())
+                            .timeout(Duration.ofSeconds(boundedTimeout))
+                            .POST(HttpRequest.BodyPublishers.ofString(payload.toString(), StandardCharsets.UTF_8))
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString());
+            JSONObject json = parseJsonOrNull(response.body());
+            if (response.statusCode() != 200 || json == null) {
+                return out;
+            }
+            if (json.has("ret") && json.optInt("ret", 0) != 0) {
+                return out;
+            }
+            String nextCursor = json.optString("get_updates_buf", "");
+            if (!nextCursor.isBlank() && !nextCursor.trim().equals(cursor)) {
+                configService.updateConfig(KEY_CLAWBOT_UPDATES_BUF, nextCursor.trim());
+            }
+            JSONArray msgs = json.optJSONArray("msgs");
+            if (msgs == null) {
+                return out;
+            }
+            for (int i = 0; i < msgs.length(); i++) {
+                JSONObject item = msgs.optJSONObject(i);
+                if (item == null || item.optInt("message_type", 1) == 2) continue;
+                String from = item.optString("from_user_id", "").trim();
+                String ctx = item.optString("context_token", "").trim();
+                String text = extractClawbotText(item);
+                String msgId = item.optString("message_id", item.optString("client_id", "")).trim();
+                if (msgId.isEmpty()) {
+                    msgId = from + "|" + ctx + "|" + text;
+                }
+                // 仅当发送人是已绑定本人时才刷新 context_token
+                if (!boundOwner.isEmpty() && boundOwner.equals(from) && !ctx.isEmpty()) {
+                    configService.updateConfig(KEY_CLAWBOT_CONTEXT_TOKEN, ctx);
+                }
+                if (!text.isEmpty()) {
+                    out.add(new ClawbotInboundMessage(from, ctx, text, msgId));
+                }
+            }
+        } catch (java.net.http.HttpTimeoutException ignored) {
+            // 长轮询无新消息属正常情况
+        } catch (Exception e) {
+            log.debug("后台轮询 ClawBot 指令异常 ({})", e.getClass().getSimpleName());
+        }
+        return out;
+    }
+
+    public static String extractClawbotText(JSONObject item) {
+        if (item == null) return "";
+        JSONArray items = item.optJSONArray("item_list");
+        if (items != null) {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < items.length(); i++) {
+                JSONObject part = items.optJSONObject(i);
+                if (part == null) continue;
+                JSONObject textObj = part.optJSONObject("text_item");
+                if (textObj != null) {
+                    String t = textObj.optString("text", "").trim();
+                    if (!t.isEmpty()) {
+                        if (!sb.isEmpty()) sb.append(" ");
+                        sb.append(t);
+                    }
+                }
+            }
+            if (!sb.isEmpty()) return sb.toString().trim();
+        }
+        String direct = item.optString("text", "").trim();
+        if (!direct.isEmpty()) return direct;
+        return item.optString("content", "").trim();
     }
 
     // ------------------------------------------------------------------

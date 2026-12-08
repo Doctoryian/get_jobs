@@ -45,6 +45,11 @@ public class PlaywrightController {
     public ResponseEntity<Map<String, Object>> getStatus() {
         Map<String, Object> status = new HashMap<>();
         status.put("initialized", playwrightManager.isInitialized());
+        status.put("initializing", playwrightManager.isInitializing());
+        status.put("initStageText", playwrightManager.getInitStageText());
+        status.put("initDoneSteps", playwrightManager.getInitDoneSteps());
+        status.put("initTotalSteps", playwrightManager.getInitTotalSteps());
+        status.put("initError", playwrightManager.getInitError());
         status.put("cdpPort", playwrightManager.getCdpPort());
         status.put("hasBossPage", playwrightManager.getBossPage() != null);
         // 改用持久化上下文后没有独立的 Browser 对象，context 即代表浏览器本身

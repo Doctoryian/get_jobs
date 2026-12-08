@@ -446,3 +446,19 @@ tasks.register<Zip>("desktopPortableZip") {
     from(desktopRoot.map { it.dir("GetJob") }) { into("GetJob") }
     from(layout.projectDirectory.file("LICENSE")) { into("GetJob") }
 }
+
+// 全功能本地桌面安装包 BootJar（包含完整工作台、简历导入、AI 与多渠道通知、四平台辅助与 Patchright 支持）
+val fullDesktopRuntime = configurations.runtimeClasspath.get().copyRecursive().apply {
+    exclude(mapOf("group" to "com.microsoft.playwright", "module" to "driver-bundle"))
+}
+tasks.register<BootJar>("fullDesktopBootJar") {
+    group = "distribution"
+    description = "Assemble the full-featured local Windows desktop BootJar."
+    dependsOn(tasks.named("classes"))
+    mainClass.set("com.getjobs.FullDesktopLauncher")
+    targetJavaVersion.set(java.targetCompatibility)
+    archiveFileName.set("GetJob.jar")
+    destinationDirectory.set(layout.buildDirectory.dir("desktop-full/jar"))
+    duplicatesStrategy = DuplicatesStrategy.EXCLUDE
+    classpath(sourceSets.main.get().output, fullDesktopRuntime)
+}

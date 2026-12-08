@@ -93,6 +93,17 @@ public class AiConfigController {
     }
 
     /**
+     * AI 运行统计与 24h 评分缓存命中情况（v2.4.0）
+     */
+    @GetMapping("/stats")
+    public ResponseEntity<Map<String, Object>> stats() {
+        Map<String, Object> response = new LinkedHashMap<>();
+        response.put("success", true);
+        response.put("data", aiService.getRuntimeStats());
+        return ResponseEntity.ok(response);
+    }
+
+    /**
      * 健康检查接口
      * @return 服务状态
      */

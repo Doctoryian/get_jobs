@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import PageHeader from '@/app/components/PageHeader'
+import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/51job/analysis/AnalysisContent'
 import { API_BASE } from '@/lib/api'
@@ -248,18 +249,46 @@ export default function Job51Page() {
     }
   }
 
-  // 启动时加载一次配置，同时完成后端可用性探测
+  const syncDeliveryStatus = async () => {
+    try {
+      const response = await fetch(`${API}/api/51job/status`, { cache: 'no-store' })
+      if (!response.ok) return
+      const data = await response.json()
+      if (typeof data?.isRunning === 'boolean') {
+        setIsDelivering(data.isRunning)
+      }
+    } catch {
+      // ignore transient polling errors
+    }
+  }
+
+  // 启动时加载一次配置，同时完成后端可用性探测与投递状态同步
   useEffect(() => {
     void fetchAllData()
+    void syncDeliveryStatus()
+    const onFocus = () => { void syncDeliveryStatus() }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [API])
+
+  useEffect(() => {
+    if (!isDelivering) return
+    const timer = window.setInterval(() => {
+      void syncDeliveryStatus()
+    }, 4000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDelivering, API])
 
   const handleStartDelivery = async () => {
     try {
       setIsDelivering(true)
       const response = await fetch(`${API}/api/51job/start`, { method: 'POST' })
       const data = await response.json()
-      if (!data.success) {
+      if (data.status === 'running') {
+        setIsDelivering(true)
+      } else if (!data.success) {
         console.warn('[51job] 启动失败：', data.message)
         setIsDelivering(false)
       }
@@ -410,6 +439,13 @@ export default function Job51Page() {
         </TabsList>
 
         <TabsContent value="config" className="space-y-6 mt-6">
+          <ResumeMatchPanel
+            platform="51job"
+            isLoggedIn={isLoggedIn}
+            isDelivering={isDelivering}
+            onConfigUpdated={() => void fetchAllData()}
+            onDeliveryStateChange={() => void syncDeliveryStatus()}
+          />
           {/* 平台说明 */}
           <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
             <CardHeader>

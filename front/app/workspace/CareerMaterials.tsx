@@ -1,12 +1,13 @@
 'use client'
 
-import { useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent } from 'react'
 import Link from 'next/link'
 import { createPortal } from 'react-dom'
-import { ClipboardList, Download, FileText, Pencil, Plus, Printer, ScanText } from 'lucide-react'
+import { ClipboardList, Download, FileText, Pencil, Plus, Printer, RefreshCw, ScanText } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { API_BASE } from '@/lib/api'
 import { LIMITS, resetJobResumePrep, resumeText, sameResumeMaterial, type Job, type Resume } from '@/lib/workspace'
-import { reviewedSource } from '@/lib/resume-import'
+import { adoptReviewedVersion, resumeRequest, reviewedSource, type ResumeImportDetail } from '@/lib/resume-import'
 import { AreaField, CopyButton, Dialog, Empty, Message, SelectField, TextField, downloadLocal, errorText, uuid, type Desk, type Notice } from './ui'
 import { PageHelpTip } from './UsageGuide'
 import { RESUME_IMPORT_PATH } from './navigation'
@@ -24,10 +25,47 @@ function interviewText(job: Job) {
   ].join('\n\n')
 }
 
+type LocalResumeRef = { id: string; sourceId: string; label: string; summaryPreview?: string }
+
 export function CareerMaterials({ desk, goRadar }: { desk: Desk; goRadar: () => void }) {
   const [modal, setModal] = useState<Modal>(null)
   const [jobId, setJobId] = useState('')
+  const [dbVersions, setDbVersions] = useState<LocalResumeRef[]>([])
+  const [syncingId, setSyncingId] = useState('')
   const selected = desk.data.jobs.find(x => x.id === jobId)
+
+  useEffect(() => {
+    if (desk.demo) return
+    let cancelled = false
+    void fetch(`${API_BASE}/api/match/profile`, { cache: 'no-store' })
+      .then(res => (res.ok ? res.json() : null))
+      .then(json => {
+        if (!cancelled && json?.success && Array.isArray(json.data?.versions)) {
+          setDbVersions(json.data.versions)
+        }
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [desk.demo])
+
+  const missingDbVersions = dbVersions.filter(v =>
+    !desk.data.resumes.some(r => reviewedSource(r.id)?.versionId === v.id)
+  )
+
+  async function syncDbVersion(ref: LocalResumeRef) {
+    setSyncingId(ref.id)
+    try {
+      const detail = await resumeRequest<ResumeImportDetail>('/' + ref.sourceId)
+      const version = detail.versions.find(v => v.id === ref.id)
+      if (!version) throw new Error('未找到对应的已核对版本')
+      desk.change(before => adoptReviewedVersion(before, ref.sourceId, version))
+      desk.notify(`已将本机简历版本「${ref.label}」同步到工作台。`)
+    } catch (e) {
+      desk.notify(errorText(e), true)
+    } finally {
+      setSyncingId('')
+    }
+  }
   return <div className="ws-stack">
     <section className="ws-panel ws-stack">
       <div className="ws-heading"><div><h2>简历材料</h2><p>为不同方向保存版本，投递时复用真实经历，不让模板替你编数字。</p></div>
@@ -40,6 +78,27 @@ export function CareerMaterials({ desk, goRadar }: { desk: Desk; goRadar: () => 
         '有现成 PDF 或图片简历时，点「导入 PDF／图片简历」在本机识别并核对确认，再加入工作台使用（不会上传至任何招聘网站）。',
         '修改已关联岗位的简历正文后，对应岗位会提示重新核对材料，防止误用旧稿。',
       ]} />
+      {!desk.demo && missingDbVersions.length > 0 && (
+        <div className="rounded-lg border border-primary/25 bg-primary/5 p-3.5 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <strong className="text-foreground">发现本机数据库已保存 {missingDbVersions.length} 份已核对简历</strong>
+              <p className="mt-0.5 text-xs text-muted-foreground">
+                一键同步后即可在工作台与岗位雷达里直接预览和关联（不会复制手机号或邮箱）。
+              </p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {missingDbVersions.map(v => (
+                <Button key={v.id} type="button" size="sm" variant="outline" disabled={!!syncingId}
+                  onClick={() => void syncDbVersion(v)}>
+                  <RefreshCw size={14} className={syncingId === v.id ? 'animate-spin' : ''} aria-hidden="true" />
+                  同步「{v.label}」到工作台
+                </Button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
       {desk.data.resumes.length ? <div className="ws-job-grid">
         {desk.data.resumes.map(row => {
           const review = reviewedSource(row.id)

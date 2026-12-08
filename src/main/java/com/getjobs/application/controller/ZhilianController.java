@@ -289,6 +289,59 @@ public class ZhilianController {
         }
     }
 
+    @Autowired
+    private com.getjobs.application.service.ResumeMatchService resumeMatchService;
+
+    /** 仅抓岗并 AI 打分预览（不投递） */
+    @PostMapping("/scan")
+    public ResponseEntity<Map<String, Object>> scanZhilianJobs(@RequestBody(required = false) Map<String, Object> body) {
+        if (!playwrightManager.isLoggedIn("zhilian")) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录智联招聘"));
+        }
+        if (zhilianJobService.isRunning()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "智联招聘任务已在运行中，请稍候"));
+        }
+        int maxPerKeyword = 20;
+        if (body != null && body.get("maxPerKeyword") instanceof Number n) {
+            maxPerKeyword = Math.max(5, Math.min(50, n.intValue()));
+        }
+        final int cap = maxPerKeyword;
+        CompletableFuture.runAsync(() -> zhilianJobService.executeScan(cap, pm ->
+                log.info("[{}][scan] {}", pm.getPlatform(), pm.getMessage())));
+        return ResponseEntity.ok(Map.of("success", true,
+                "message", "已启动智联招聘抓岗与 AI 评分预览（每词最多 " + cap + " 条，绝不投递）"));
+    }
+
+    /** 精准投递勾选的高分智联岗位 */
+    @PostMapping("/deliver-selected")
+    public ResponseEntity<Map<String, Object>> deliverSelectedZhilian(@RequestBody Map<String, Object> body) {
+        if (!playwrightManager.isLoggedIn("zhilian")) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录智联招聘"));
+        }
+        if (zhilianJobService.isRunning()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "智联招聘任务已在运行中，请稍候"));
+        }
+        java.util.List<Long> ids = new java.util.ArrayList<>();
+        if (body != null && body.get("candidateIds") instanceof java.util.List<?> raw) {
+            for (Object o : raw) {
+                if (o instanceof Number n) ids.add(n.longValue());
+                else if (o != null) { try { ids.add(Long.parseLong(o.toString().trim())); } catch (NumberFormatException ignored) {} }
+            }
+        }
+        var candidates = resumeMatchService.findCandidatesByIds(ids).stream()
+                .filter(c -> "zhilian".equalsIgnoreCase(c.getPlatform())
+                        && (c.getDelivered() == null || c.getDelivered() == 0)
+                        && com.getjobs.application.service.ResumeMatchService.isAllowedPlatformJobUrl("zhilian", c.getJobUrl()))
+                .toList();
+        if (candidates.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "所选智联岗位均已投递或缺少合法岗位链接"));
+        }
+        CompletableFuture.runAsync(() -> zhilianJobService.executeSelectedDelivery(candidates, pm ->
+                log.info("[{}][selected] {}", pm.getPlatform(), pm.getMessage())));
+        return ResponseEntity.ok(Map.of("success", true, "accepted", candidates.size(),
+                "message", "已启动智联招聘定向投递（共 " + candidates.size() + " 个岗位）"));
+    }
+
     /**
      * 停止智联招聘任务
      * @return 响应结果

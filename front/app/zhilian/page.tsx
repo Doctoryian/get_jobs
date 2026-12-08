@@ -11,6 +11,7 @@ import { Select } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/zhilian/analysis/AnalysisContent'
 import PageHeader from '@/app/components/PageHeader'
+import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
 import { API_BASE } from '@/lib/api'
 
 interface ZhilianConfig {
@@ -131,17 +132,47 @@ export default function ZhilianPage() {
     }
   }
 
+  const syncDeliveryStatus = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/zhilian/status`, { cache: 'no-store' })
+      if (!response.ok) return
+      const data = await response.json()
+      if (typeof data?.isRunning === 'boolean') {
+        setIsDelivering(data.isRunning)
+      }
+    } catch {
+      // ignore transient polling errors
+    }
+  }
+
   useEffect(() => {
     void fetchAllData()
+    void syncDeliveryStatus()
+    const onFocus = () => { void syncDeliveryStatus() }
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (!isDelivering) return
+    const timer = window.setInterval(() => {
+      void syncDeliveryStatus()
+    }, 4000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDelivering])
 
   const handleStartDelivery = async () => {
     try {
       setIsDelivering(true)
       const response = await fetch(`${API_BASE}/api/zhilian/start`, { method: 'POST' })
       const data = await response.json()
-      if (!response.ok || !data.success) setIsDelivering(false)
+      if (data.status === 'running') {
+        setIsDelivering(true)
+      } else if (!response.ok || !data.success) {
+        setIsDelivering(false)
+      }
     } catch {
       setIsDelivering(false)
     }
@@ -241,6 +272,13 @@ export default function ZhilianPage() {
         </TabsList>
 
         <TabsContent value="config" className="space-y-6 mt-6">
+          <ResumeMatchPanel
+            platform="zhilian"
+            isLoggedIn={isLoggedIn}
+            isDelivering={isDelivering}
+            onConfigUpdated={() => void fetchAllData()}
+            onDeliveryStateChange={() => void syncDeliveryStatus()}
+          />
           <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
             <CardHeader>
               <CardTitle className="flex items-center gap-2">

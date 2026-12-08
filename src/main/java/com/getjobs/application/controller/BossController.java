@@ -35,6 +35,7 @@ public class BossController {
     private final BossJobService bossJobService;
     private final PlaywrightManager playwrightManager;
     private final CookieService cookieService;
+    private final com.getjobs.application.service.ResumeMatchService resumeMatchService;
 
     private final List<SseEmitter> bossProgressEmitters = new CopyOnWriteArrayList<>();
 
@@ -127,6 +128,96 @@ public class BossController {
             log.error("启动Boss任务失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
             response.put("message", "启动Boss任务失败，请检查登录与配置后重试");
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /** POST - 先抓 JD 并 AI 打分预览（只评分不发送打招呼） */
+    @PostMapping("/scan")
+    public ResponseEntity<Map<String, Object>> scanBossCandidates(@RequestBody(required = false) Map<String, Object> body) {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            if (!playwrightManager.isLoggedIn("boss")) {
+                response.put("success", false);
+                response.put("message", "请先登录Boss直聘");
+                response.put("status", "not_logged_in");
+                return ResponseEntity.badRequest().body(response);
+            }
+            if (bossJobService.isRunning()) {
+                response.put("success", false);
+                response.put("message", "Boss任务已在运行中，请先等待或停止后再抓取");
+                response.put("status", "running");
+                return ResponseEntity.badRequest().body(response);
+            }
+            int maxPerKeyword = 20;
+            if (body != null && body.get("maxPerKeyword") instanceof Number n) {
+                maxPerKeyword = Math.max(5, Math.min(80, n.intValue()));
+            }
+            final int limit = maxPerKeyword;
+            CompletableFuture.runAsync(() -> bossJobService.executeDeliveryWithOptions(true, null, limit, pm -> {
+                sendBossProgress(pm);
+                log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
+            }));
+            response.put("success", true);
+            response.put("message", "已开始抓取并 AI 打分（仅预览，不会发送打招呼）");
+            response.put("status", "started");
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("启动Boss抓岗打分失败 ({})", e.getClass().getSimpleName());
+            response.put("success", false);
+            response.put("message", "启动抓岗打分失败，请检查登录与配置后重试");
+            return ResponseEntity.internalServerError().body(response);
+        }
+    }
+
+    /** POST - 精准投递在候选列表中人工勾选的高分 Boss 岗位 */
+    @PostMapping("/deliver-selected")
+    public ResponseEntity<Map<String, Object>> deliverSelectedBoss(@RequestBody Map<String, Object> body) {
+        Map<String, Object> response = new HashMap<>();
+        try {
+            if (!playwrightManager.isLoggedIn("boss")) {
+                response.put("success", false);
+                response.put("message", "请先登录Boss直聘");
+                response.put("status", "not_logged_in");
+                return ResponseEntity.badRequest().body(response);
+            }
+            if (bossJobService.isRunning()) {
+                response.put("success", false);
+                response.put("message", "Boss任务已在运行中，请稍候");
+                response.put("status", "running");
+                return ResponseEntity.badRequest().body(response);
+            }
+            List<Long> ids = body.get("candidateIds") instanceof List<?> raw
+                    ? raw.stream().filter(o -> o instanceof Number || (o instanceof String s && s.matches("\\d+")))
+                        .map(o -> o instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(o)))
+                        .toList()
+                    : List.of();
+            if (ids.isEmpty()) {
+                response.put("success", false);
+                response.put("message", "请至少勾选一个待投递的候选岗位");
+                return ResponseEntity.badRequest().body(response);
+            }
+            var candidates = resumeMatchService.findCandidatesByIds(ids).stream()
+                    .filter(c -> "boss".equalsIgnoreCase(c.getPlatform()) && (c.getDelivered() == null || c.getDelivered() == 0))
+                    .toList();
+            if (candidates.isEmpty()) {
+                response.put("success", false);
+                response.put("message", "勾选的岗位已投递或无可投链接");
+                return ResponseEntity.badRequest().body(response);
+            }
+            CompletableFuture.runAsync(() -> bossJobService.executeSelectedDelivery(candidates, pm -> {
+                sendBossProgress(pm);
+                log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
+            }));
+            response.put("success", true);
+            response.put("message", "已开始精准投递选中的 " + candidates.size() + " 个岗位");
+            response.put("count", candidates.size());
+            response.put("status", "started");
+            return ResponseEntity.ok(response);
+        } catch (Exception e) {
+            log.error("精准投递Boss岗位失败 ({})", e.getClass().getSimpleName());
+            response.put("success", false);
+            response.put("message", "精准投递启动失败");
             return ResponseEntity.internalServerError().body(response);
         }
     }

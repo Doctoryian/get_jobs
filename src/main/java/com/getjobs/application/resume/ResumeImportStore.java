@@ -99,6 +99,16 @@ public class ResumeImportStore {
                 """, (rs, row) -> readVersion(rs), sourceId, versionId).stream().findFirst();
     }
 
+    /** 按版本 ID 读取已核对快照（供投递页绑定简历与 AI 匹配使用）。 */
+    public Optional<Version> findConfirmedVersionById(String versionId) {
+        if (versionId == null || versionId.isBlank()) {
+            return Optional.empty();
+        }
+        return jdbc.query("""
+                SELECT id, label, fields_json, created_at FROM gj_resume_version WHERE id=?
+                """, (rs, row) -> readVersion(rs), versionId.trim()).stream().findFirst();
+    }
+
     private Version readVersion(ResultSet rs) throws SQLException {
         return new Version(rs.getString("id"), rs.getString("label"),
                 decode(rs.getString("fields_json"), FIELDS), rs.getLong("created_at"));

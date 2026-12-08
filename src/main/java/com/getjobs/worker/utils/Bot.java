@@ -40,7 +40,11 @@ public class Bot {
             this.isSend = ("true".equalsIgnoreCase(sendFlag) || "1".equals(sendFlag));
 
             if (this.hookUrl == null || this.hookUrl.isBlank()) {
-                log.warn("HOOK_URL 未配置，Bot 将不发送消息。");
+                if (this.isSend) {
+                    log.warn("已开启传统 Bot 发送但 HOOK_URL 未配置，Bot 将不发送消息。");
+                } else {
+                    log.debug("传统 Bot HOOK_URL 未配置，跳过启用。");
+                }
                 this.isSend = false;
             }
         } catch (Exception e) {

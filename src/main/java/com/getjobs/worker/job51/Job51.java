@@ -47,6 +47,21 @@ public class Job51 {
     private com.getjobs.application.service.BossService bossService;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.getjobs.application.service.NotificationService notificationService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.getjobs.application.service.AiService aiService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.getjobs.application.service.ResumeMatchService resumeMatchService;
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.getjobs.application.service.AccountRiskService accountRiskService;
+    @Setter
+    private Integer maxPerRunOverride;
+    @Setter
+    private boolean scanOnlyMode = false;
+    @Setter
+    private Integer scanMaxJobsPerKeyword;
+    private int scanMatchedCount = 0;
+    private int scannedInKeyword = 0;
+    private String currentKeyword;
     private com.getjobs.worker.common.DeliverySafetyGuard safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
     private boolean networkHooked = false;
     private java.util.function.Consumer<com.microsoft.playwright.Response> responseListener;
@@ -74,7 +89,84 @@ public class Job51 {
     public void prepare() {
         resultList.clear();
         reachedDailyLimit = false;
-        safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
+        scanMatchedCount = 0;
+        scannedInKeyword = 0;
+        processedRequestIds.clear();
+        synchronized (currentPageJobIds) {
+            currentPageJobIds.clear();
+        }
+        safetyGuard = resumeMatchService != null
+                ? resumeMatchService.createSafetyGuard(maxPerRunOverride)
+                : com.getjobs.worker.common.DeliverySafetyGuard.fromPreset("balanced", maxPerRunOverride);
+    }
+
+    private int scanCapPerKeyword() {
+        return (scanMaxJobsPerKeyword != null && scanMaxJobsPerKeyword > 0) ? scanMaxJobsPerKeyword : 20;
+    }
+
+    /** 精准投递用户在候选池勾选的 51job 高分岗位。 */
+    public int deliverCandidates(java.util.List<com.getjobs.application.entity.JobMatchCandidateEntity> candidates) {
+        if (page == null || candidates == null || candidates.isEmpty()) return 0;
+        this.safetyGuard = resumeMatchService != null
+                ? resumeMatchService.createSafetyGuard(candidates.size())
+                : com.getjobs.worker.common.DeliverySafetyGuard.fromPreset("balanced", candidates.size());
+        int sent = 0;
+        java.util.Set<String> rejectedRoles = bossService != null ? bossService.getBlackCompanyRoles() : java.util.Collections.emptySet();
+        for (int idx = 0; idx < candidates.size(); idx++) {
+            if (shouldStop() || safetyGuard.isTripped()) break;
+            com.getjobs.application.entity.JobMatchCandidateEntity item = candidates.get(idx);
+            if (item == null || !com.getjobs.application.service.ResumeMatchService.isAllowedPlatformJobUrl("51job", item.getJobUrl())) {
+                continue;
+            }
+            com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
+                    safetyGuard.checkBeforeDelivery(item.getCompanyName(), item.getJobName(), rejectedRoles);
+            if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
+                log.info("[51job] {}", guard.reason());
+                continue;
+            }
+            if (guard.shouldStopRun()) {
+                log.warn("[51job] {}", guard.reason());
+                sendProgress(guard.reason(), idx + 1, candidates.size());
+                break;
+            }
+            Page detailPage = null;
+            try {
+                sendProgress(String.format("正在定向投递 (%d/%d)：%s · %s", idx + 1, candidates.size(), item.getCompanyName(), item.getJobName()), idx + 1, candidates.size());
+                detailPage = page.context().newPage();
+                detailPage.navigate(item.getJobUrl().trim(), new Page.NavigateOptions().setTimeout(30000));
+                com.getjobs.worker.common.HumanBehaviorPacer.dwellOnJobCard(
+                        detailPage, ".bmsg.job_msg, .tCompany_main",
+                        item.getJdSummary() != null ? item.getJdSummary().length() : 180,
+                        safetyGuard.getPreset(), this::shouldStop);
+                if (checkPageRiskAndTrip(detailPage)) {
+                    break;
+                }
+                Locator applyBtn = detailPage.locator("a:has-text('申请职位'), button:has-text('申请职位'), a.but_sq, #app_ck").first();
+                if (applyBtn.count() > 0 && applyBtn.isVisible()) {
+                    applyBtn.click();
+                    PlaywrightUtil.sleep(2);
+                    sent++;
+                    if (resumeMatchService != null && item.getId() != null) {
+                        resumeMatchService.markDeliveredById(item.getId());
+                    }
+                    safetyGuard.recordDeliverySuccess();
+                    final int stepNum = idx + 1;
+                    safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, stepNum, candidates.size()));
+                } else {
+                    log.warn("[51job] 定向投递未找到申请职位按钮: {}", item.getJobUrl());
+                }
+            } catch (Exception e) {
+                log.warn("[51job] 定向投递失败 ({} - {}): {}", item.getCompanyName(), item.getJobName(), e.getMessage());
+                if (safetyGuard.recordErrorAndCheckBreaker("51job", e.getMessage(), notificationService)) {
+                    break;
+                }
+            } finally {
+                if (detailPage != null) {
+                    try { detailPage.close(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        return sent;
     }
 
     /**
@@ -98,20 +190,29 @@ public class Job51 {
                 return 0;
             }
             
-            // 遍历所有关键词进行投递
-            for (String keyword : config.getKeywords()) {
-                if (shouldStop() || reachedDailyLimit) {
-                    sendProgress(reachedDailyLimit ? "已达51job今日投递上限" : "用户取消投递", null, null);
+            // 遍历所有关键词进行投递（每轮随机打乱关键词顺序，避免机械固定序列）
+            List<String> kws = com.getjobs.worker.common.HumanBehaviorPacer.shuffledCopy(config.getKeywords());
+            for (int k = 0; k < kws.size(); k++) {
+                String keyword = kws.get(k);
+                if (shouldStop() || reachedDailyLimit || safetyGuard.isTripped()) {
+                    sendProgress(safetyGuard.isTripped() ? "风控安全护栏已暂停，请人工检查"
+                            : (reachedDailyLimit ? "已达51job今日投递上限" : "用户取消投递"), null, null);
                     break;
                 }
 
                 String searchUrl = buildSearchUrl(keyword);
+                this.currentKeyword = keyword;
+                this.scannedInKeyword = 0;
                 deliverByKeyword(keyword, searchUrl);
+                if (k < kws.size() - 1 && !shouldStop() && !reachedDailyLimit && !safetyGuard.isTripped()) {
+                    safetyGuard.keywordSwitchCooldown(this::shouldStop);
+                }
             }
 
             long duration = System.currentTimeMillis() - startTime;
-            String message = String.format("51job投递完成，共投递%d个简历，用时%s",
-                resultList.size(), formatDuration(duration));
+            String message = scanOnlyMode
+                    ? String.format("51job抓岗打分完成，共发现%d个达标岗位，用时%s", scanMatchedCount, formatDuration(duration))
+                    : String.format("51job投递完成，共投递%d个简历，用时%s", resultList.size(), formatDuration(duration));
             sendProgress(message, null, null);
 
         } catch (Exception e) {
@@ -121,7 +222,7 @@ public class Job51 {
             detachNetworkListener();
         }
 
-        return resultList.size();
+        return scanOnlyMode ? scanMatchedCount : resultList.size();
     }
 
     private void detachNetworkListener() {
@@ -206,9 +307,17 @@ public class Job51 {
             page.navigate(searchUrl);
             PlaywrightUtil.sleep(1);
 
-            // 检查是否需要登录
+            // 检查是否触发验证/限流或需要登录
+            if (checkPageRiskAndTrip(page)) {
+                return;
+            }
             if (checkNeedLogin()) {
-                sendProgress("需要重新登录，跳过关键词: " + keyword, null, null);
+                String reason = "前程无忧会话失效，需要重新登录";
+                if (accountRiskService != null) {
+                    accountRiskService.raiseHumanTakeoverAlert("前程无忧", reason);
+                }
+                safetyGuard.tripForHumanTakeover("前程无忧", reason, accountRiskService != null ? null : notificationService);
+                sendProgress(reason, null, null);
                 return;
             }
 
@@ -239,8 +348,13 @@ public class Job51 {
                 PlaywrightUtil.sleep(2);
 
                 // 检查是否出现访问验证
-                if (checkAccessVerification()) {
-                    sendProgress("出现访问验证，停止投递", null, null);
+                if (checkPageRiskAndTrip(page) || checkAccessVerification()) {
+                    String verifyReason = "前程无忧出现安全访问验证，已自动暂停等待人工处理";
+                    if (accountRiskService != null) {
+                        accountRiskService.raiseHumanTakeoverAlert("前程无忧", verifyReason);
+                    }
+                    safetyGuard.tripForHumanTakeover("前程无忧", verifyReason, accountRiskService != null ? null : notificationService);
+                    sendProgress(verifyReason, null, null);
                     return;
                 }
 
@@ -252,11 +366,15 @@ public class Job51 {
                     }
                 } catch (Exception ignored) {}
 
-                // 投递当前页面的所有职位
+                // 投递/抓岗当前页面的所有职位
                 deliverCurrentPage();
                 if (reachedDailyLimit) break;
+                if (scanOnlyMode && scannedInKeyword >= scanCapPerKeyword()) {
+                    sendProgress(String.format("【%s】已达抓岗上限(%d)，切换下一关键词", keyword, scanCapPerKeyword()), null, null);
+                    break;
+                }
 
-                PlaywrightUtil.sleep(3);
+                safetyGuard.pageTurnCooldown(this::shouldStop);
             }
 
             // 关键词完成
@@ -264,6 +382,30 @@ public class Job51 {
             log.warn("[51job] 关键词 {} 投递异常: {}", keyword, e.getMessage());
             sendProgress("关键词 " + keyword + " 投递异常，继续下一个", null, null);
         }
+    }
+
+    private boolean checkPageRiskAndTrip(Page targetPage) {
+        if (targetPage == null) return false;
+        try {
+            String url = targetPage.url();
+            String title = "";
+            try { title = targetPage.title(); } catch (Exception ignored) {}
+            String snippet = "";
+            try {
+                Object raw = targetPage.evaluate("() => (document.body && document.body.innerText ? document.body.innerText.slice(0, 400) : '')");
+                if (raw != null) snippet = String.valueOf(raw);
+            } catch (Exception ignored) {}
+            String anomaly = com.getjobs.worker.common.DeliverySafetyGuard.detectPageRiskAnomaly("前程无忧", url, title, snippet);
+            if (anomaly != null) {
+                sendProgress("[风控护航] " + anomaly, null, null);
+                if (accountRiskService != null) {
+                    accountRiskService.raiseHumanTakeoverAlert("前程无忧", anomaly);
+                }
+                safetyGuard.tripForHumanTakeover("前程无忧", anomaly, accountRiskService != null ? null : notificationService);
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
     }
 
     /**
@@ -277,46 +419,136 @@ public class Job51 {
             Locator checkboxes = page.locator("div.ick");
             if (checkboxes.count() == 0) { return; }
 
-            // 查找职位名称和公司名称
+            // 查找职位名称、公司名称、薪资、地区与卡片容器
             Locator titles = page.locator("[class*='jname text-cut']");
             Locator companies = page.locator("[class*='cname text-cut']");
+            Locator salaries = page.locator("[class*='sal shrink-0'], span.sal");
+            Locator cards = page.locator("div.joblist-item");
 
             int jobCount = checkboxes.count();
 
-            // 选中未命中同司同类拒投且未超安全上限的职位
+            // 选中未命中外包/黑名单/跨平台去重/同司同类拒投且未超安全上限的职位
+            java.util.Set<String> blackCompanies = bossService != null ? bossService.getBlackCompanies() : java.util.Collections.emptySet();
+            java.util.Set<String> blackJobs = bossService != null ? bossService.getBlackJobs() : java.util.Collections.emptySet();
             java.util.Set<String> rejectedRoles = bossService != null ? bossService.getBlackCompanyRoles() : java.util.Collections.emptySet();
             int selectedCount = 0;
+            java.util.List<String[]> checkedBatch = new java.util.ArrayList<>();
             for (int i = 0; i < jobCount; i++) {
                 if (shouldStop()) {
                     return;
                 }
+                if (scanOnlyMode && scannedInKeyword >= scanCapPerKeyword()) {
+                    break;
+                }
+                scannedInKeyword++;
 
                 try {
-                    String title = i < titles.count() ? titles.nth(i).textContent() : "未知职位";
-                    String company = i < companies.count() ? companies.nth(i).textContent() : "未知公司";
+                    String title = i < titles.count() ? safeTrim(titles.nth(i).textContent()) : "未知职位";
+                    String company = i < companies.count() ? safeTrim(companies.nth(i).textContent()) : "未知公司";
+                    String salary = i < salaries.count() ? safeTrim(salaries.nth(i).textContent()) : "";
+                    String location = "";
+                    String jobUrl = null;
+                    String jdSummary = null;
+                    if (i < cards.count()) {
+                        Locator card = cards.nth(i);
+                        try {
+                            Locator linkEl = card.locator("a[href*='51job.com']").first();
+                            if (linkEl.count() > 0) jobUrl = normalize51Url(linkEl.getAttribute("href"));
+                        } catch (Exception ignored) {}
+                        try {
+                            String areaTxt = card.locator(".area, [class*='shrink-0']").last().textContent();
+                            if (areaTxt != null) location = safeTrim(areaTxt);
+                        } catch (Exception ignored) {}
+                        try {
+                            String rawCard = safeTrim(card.innerText());
+                            if (!rawCard.isEmpty()) {
+                                jdSummary = rawCard.replaceAll("\\s+", " ");
+                                if (jdSummary.length() > 360) jdSummary = jdSummary.substring(0, 360);
+                            }
+                        } catch (Exception ignored) {}
+                    }
 
+                    String outsourcingReason = com.getjobs.worker.common.JobRelevanceFilter.findOutsourcingReason(
+                            company, title, jdSummary);
+                    if (outsourcingReason != null) {
+                        log.info("[51job] 被过滤：{} | 公司：{} | 岗位：{}", outsourcingReason, company, title);
+                        record51Candidate(company, title, salary, location, jobUrl, jdSummary, 0, "SKIP_OUTSOURCING", "", outsourcingReason, false, null, null);
+                        continue;
+                    }
+                    String blacklistReason = com.getjobs.worker.common.JobRelevanceFilter.findBlacklistReason(
+                            company, title, null, blackCompanies, blackJobs, null);
+                    if (blacklistReason != null) {
+                        log.info("[51job] 被过滤：{} | 公司：{} | 岗位：{}", blacklistReason, company, title);
+                        record51Candidate(company, title, salary, location, jobUrl, jdSummary, 0, "SKIP_BLACKLIST", "", blacklistReason, false, null, null);
+                        continue;
+                    }
+                    if (resumeMatchService != null) {
+                        String dupPlatform = resumeMatchService.findDeliveredPlatformCrossPlatform("51job", company, title);
+                        if (dupPlatform != null) {
+                            String dupReason = "已在 " + dupPlatform + " 投递过同公司同类岗位，跨平台去重跳过";
+                            log.info("[51job] 跨平台去重跳过 | 公司：{} | 岗位：{}", company, title);
+                            record51Candidate(company, title, salary, location, jobUrl, jdSummary, 0, "SKIP_DUPLICATE", "", dupReason, false, null, null);
+                            continue;
+                        }
+                    }
                     com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
                             safetyGuard.checkBeforeDelivery(company, title, rejectedRoles);
                     if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
                         log.info("[51job] {}", guard.reason());
                         continue;
                     }
-                    if (guard.shouldStopRun()) {
+                    if (!scanOnlyMode && guard.shouldStopRun()) {
                         log.warn("[51job] {}", guard.reason());
                         sendProgress(guard.reason(), resultList.size(), null);
                         reachedDailyLimit = true;
                         break;
                     }
+                    int minScore = resumeMatchService != null ? resumeMatchService.getMinScore() : com.getjobs.worker.common.JobRelevanceFilter.DEFAULT_MIN_SCORE;
+                    com.getjobs.application.service.ResumeMatchService.SelectedResume sel = resumeMatchService != null
+                            ? resumeMatchService.selectBestResumeForJob(title, jdSummary, currentKeyword)
+                            : null;
+                    String resumeText = sel != null ? sel.text() : null;
+                    String routedVerId = sel != null ? sel.versionId() : null;
+                    String routedLabel = sel != null ? sel.label() : null;
+                    com.getjobs.worker.common.JobRelevanceFilter.ScoreResult aiScore =
+                            com.getjobs.worker.common.JobRelevanceFilter.evaluateAiScore(
+                                    aiService, resumeText, company, title, salary, jdSummary, currentKeyword, minScore);
+                    if (!aiScore.matched()) {
+                        log.info("[51job] AI评分不足({}<{})，跳过 | 公司：{} | 岗位：{} | 原因：{}", aiScore.score(), minScore, company, title, aiScore.riskReason());
+                        record51Candidate(company, title, salary, location, jobUrl, jdSummary, aiScore.score(), "SKIP_AI", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
+                        continue;
+                    }
+                    // 修复 Bug：批量点击提交前先记 delivered=false
+                    record51Candidate(company, title, salary, location, jobUrl, jdSummary, aiScore.score(), "MATCH", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
+                    if (scanOnlyMode) {
+                        scanMatchedCount++;
+                        sendProgress(String.format("[51job] 抓岗达标(%d分)：%s · %s", aiScore.score(), company, title), scanMatchedCount, null);
+                        safetyGuard.paceCardBrowse(page, null, jdSummary != null ? jdSummary.length() : 0, this::shouldStop, m -> sendProgress(m, null, null));
+                        continue;
+                    }
+
+                    // 限制单页单批最多勾选 5 个，避免整页 20 条瞬间批量轰炸触发风控
+                    if (selectedCount >= 5) {
+                        log.info("[51job] 单页批量勾选已达保守上限(5条)，本页其余达标岗延后处理");
+                        break;
+                    }
 
                     Locator checkbox = checkboxes.nth(i);
-                    // 使用JavaScript点击，避免元素被遮挡
-                    checkbox.evaluate("el => el.click()");
+                    com.getjobs.worker.common.HumanBehaviorPacer.smoothScrollIntoView(page, checkbox, this::shouldStop);
+                    com.getjobs.worker.common.HumanBehaviorPacer.checkboxSelectPause(safetyGuard.getPreset(), this::shouldStop);
+                    try {
+                        checkbox.click(new Locator.ClickOptions().setTimeout(3000));
+                    } catch (Exception clickErr) {
+                        checkbox.evaluate("el => el.click()");
+                    }
 
-                    String jobInfo = company + " | " + title;
-                    resultList.add(jobInfo);
+                    checkedBatch.add(new String[]{company, title});
                     selectedCount++;
-                    safetyGuard.recordDeliverySuccess();
                 } catch (Exception e) { /* 静默 */ }
+            }
+
+            if (scanOnlyMode) {
+                return;
             }
 
             if (selectedCount == 0) {
@@ -324,14 +556,25 @@ public class Job51 {
                 return;
             }
 
-            PlaywrightUtil.sleep(1);
+            com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(
+                    com.getjobs.worker.common.HumanBehaviorPacer.sampleHumanDelayMillis(900L, 2100L), this::shouldStop);
 
-            // 滚动到页面顶部
-            page.evaluate("window.scrollTo(0, 0)");
-            PlaywrightUtil.sleep(1);
+            // 平滑滚动到页面顶部
+            page.evaluate("window.scrollTo({top: 0, behavior: 'smooth'})");
+            com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(
+                    com.getjobs.worker.common.HumanBehaviorPacer.sampleHumanDelayMillis(800L, 1600L), this::shouldStop);
 
             // 点击批量投递按钮
             clickBatchDeliverButton();
+
+            // 仅在批量投递点击完成后再记为已投递并累加安全计数
+            for (String[] pair : checkedBatch) {
+                resultList.add(pair[0] + " | " + pair[1]);
+                safetyGuard.recordDeliverySuccess();
+                if (resumeMatchService != null) {
+                    resumeMatchService.markDeliveredByJob("51job", pair[0], pair[1]);
+                }
+            }
 
             PlaywrightUtil.sleep(3);
 
@@ -341,17 +584,51 @@ public class Job51 {
             // 处理单独投递申请弹窗
             handleSeparateDeliveryDialog();
 
-            // 保守节流停顿，降低高频触达风险
-            safetyGuard.humanPacedWait(this::shouldStop);
+            // 类人右偏态节流 + 阶段性冷却休整，降低高频触达风险
+            safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, null, null));
 
         } catch (Exception e) {
             log.error("投递当前页面失败", e);
         }
     }
 
-    /**
-     * 点击批量投递按钮
-     */
+    private static String safeTrim(String s) {
+        return s == null ? "" : s.trim();
+    }
+
+    private static String normalize51Url(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String t = raw.trim();
+        if (t.startsWith("//")) return "https:" + t;
+        if (t.startsWith("/")) return "https://we.51job.com" + t;
+        return t;
+    }
+
+    private void record51Candidate(
+            String company, String title, String salary, String location, String jobUrl, String jdSummary,
+            int score, String decision, String evidence, String risk, boolean delivered,
+            String resumeVersionId, String resumeLabel
+    ) {
+        if (resumeMatchService == null) return;
+        com.getjobs.application.entity.JobMatchCandidateEntity c = new com.getjobs.application.entity.JobMatchCandidateEntity();
+        c.setPlatform("51job");
+        c.setKeyword(currentKeyword);
+        c.setCompanyName(company != null ? company : "");
+        c.setJobName(title != null ? title : "");
+        c.setSalary(salary != null ? salary : "");
+        c.setLocation(location != null ? location : "");
+        c.setJobUrl(jobUrl);
+        c.setJdSummary(jdSummary);
+        c.setScore(score);
+        c.setDecision(decision);
+        c.setMatchedEvidence(evidence);
+        c.setRiskReason(risk);
+        c.setResumeVersionId(resumeVersionId);
+        c.setResumeLabel(resumeLabel);
+        c.setDelivered(delivered ? 1 : 0);
+        resumeMatchService.recordCandidate(c);
+    }
+
     private void clickBatchDeliverButton() {
         int retryCount = 0;
         boolean success = false;
@@ -545,9 +822,28 @@ public class Job51 {
                 // 跳页前先尝试关闭可能遮挡操作的弹框
                 closeAnyModalOverlays();
 
+                // 优先点击 ElementUI 下一页按钮（兼容无 #jump_page 输入框的页脚布局）
+                Locator nextBtn = page.locator("button.btn-next, .el-pagination .btn-next");
+                if (nextBtn.count() > 0) {
+                    String dis = null;
+                    try { dis = nextBtn.first().getAttribute("disabled"); } catch (Exception ignored) {}
+                    if (dis != null && !"false".equalsIgnoreCase(dis)) {
+                        log.info("[51job] 下一页按钮已禁用，已到达最后一页");
+                        return false;
+                    }
+                    if (nextBtn.first().isVisible()) {
+                        com.getjobs.worker.common.HumanBehaviorPacer.smoothScrollIntoView(page, nextBtn.first(), this::shouldStop);
+                        nextBtn.first().click();
+                        page.evaluate("window.scrollTo({top: 0, behavior: 'smooth'})");
+                        PlaywrightUtil.sleep(2);
+                        log.info("[51job] 通过下一页按钮跳转到第{}页", pageNum);
+                        return true;
+                    }
+                }
+
                 Locator pageInput = page.locator("#jump_page");
                 if (pageInput.count() == 0) {
-                    log.warn("未找到页码输入框");
+                    log.info("[51job] 当前列表只有单页或无更多分页控件，结束翻页");
                     return false;
                 }
 

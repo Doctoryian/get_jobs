@@ -33,7 +33,7 @@ export const platformTools = [
   { path: '/zhilian', label: '智联招聘' },
 ] as const
 
-type ToolPath = typeof platformTools[number]['path'] | '/env-config' | '/ai-config'
+type ToolPath = typeof platformTools[number]['path'] | '/env-config' | '/ai-config' | '/candidates' | '/assistant'
 
 export function isWorkspaceView(value: string | null): value is WorkspaceView {
   return value !== null && Object.hasOwn(workspaceViews, value)
@@ -53,7 +53,7 @@ export function toolHref(path: ToolPath, from: WorkspaceView) {
 }
 
 export function isToolPage(path: string) {
-  return path === '/env-config' || path === '/ai-config' ||
+  return path === '/env-config' || path === '/ai-config' || path === '/candidates' || path === '/assistant' ||
     platformTools.some(tool => path === tool.path || path.startsWith(tool.path + '/'))
 }
 

@@ -53,14 +53,18 @@ function ResumeImportContent() {
         const list = await resumeRequest<ResumeSource[]>('', { signal })
         if (controller.signal.aborted) return
         setSources(list)
-        if (isResumeId(linkedSource)) {
-          const result = await resumeRequest<ResumeImportDetail>('/' + linkedSource, { signal })
+        const targetSourceId = isResumeId(linkedSource) ? linkedSource : (list[0]?.id ?? '')
+        if (targetSourceId) {
+          const result = await resumeRequest<ResumeImportDetail>('/' + targetSourceId, { signal })
           if (controller.signal.aborted) return
           setDetail(result)
           setFields(result.draft)
           setLabel('')
           setConfirmed(false)
-          setSelected(result.versions.some(version => version.id === linkedVersion) ? linkedVersion : '')
+          const defaultVersion = result.versions.some(version => version.id === linkedVersion)
+            ? linkedVersion
+            : (result.versions[0]?.id ?? '')
+          setSelected(defaultVersion)
         }
       } catch (error) {
         if (!controller.signal.aborted) setFeedback({ text: errorText(error), error: true })
@@ -217,7 +221,7 @@ function ResumeImportContent() {
         <Button type="submit" disabled={disabled || !file}><ScanText aria-hidden="true" />识别并保存原件</Button>
       </form>
       <p className="ws-muted text-sm">原件与版本保存在本机数据库，不随浏览器工作台备份导出。只上传你希望在本机保留的资料。</p>
-      {sources.length > 0 && <details className="space-y-3">
+      {sources.length > 0 && <details open className="space-y-3">
         <summary className="cursor-pointer font-medium">最近导入的原件（{sources.length}）</summary>
         <ul className="ws-lines">
           {sources.map(source => <li key={source.id} className="flex flex-wrap items-center justify-between gap-3">

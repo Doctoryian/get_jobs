@@ -56,17 +56,18 @@ public class JobController {
     /** SSE - 51job投递任务进度推送 */
     @GetMapping(value = "/51job/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamJob51Progress() {
-        SseEmitter emitter = new SseEmitter();
+        SseEmitter emitter = new SseEmitter(0L);
         job51ProgressEmitters.add(emitter);
 
         emitter.onCompletion(() -> {
-            log.info("51job进度SSE连接已完成");
+            log.debug("51job进度SSE连接已完成");
             job51ProgressEmitters.remove(emitter);
         });
 
         emitter.onTimeout(() -> {
-            log.info("51job进度SSE连接超时");
+            log.debug("51job进度SSE连接超时");
             job51ProgressEmitters.remove(emitter);
+            try { emitter.complete(); } catch (Exception ignored) {}
         });
 
         emitter.onError(e -> {
@@ -90,7 +91,7 @@ public class JobController {
     /** SSE - 登录状态变化推送 */
     @GetMapping(value = "/jobs/login-status/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter streamLoginStatus() {
-        SseEmitter emitter = new SseEmitter();
+        SseEmitter emitter = new SseEmitter(0L);
         loginStatusEmitters.add(emitter);
 
         if (loginStatusListenerRegistered.compareAndSet(false, true)) {
@@ -98,13 +99,14 @@ public class JobController {
         }
 
         emitter.onCompletion(() -> {
-            log.info("登录状态SSE连接已完成");
+            log.debug("登录状态SSE连接已完成");
             loginStatusEmitters.remove(emitter);
         });
 
         emitter.onTimeout(() -> {
-            log.info("登录状态SSE连接超时");
+            log.debug("登录状态SSE连接超时");
             loginStatusEmitters.remove(emitter);
+            try { emitter.complete(); } catch (Exception ignored) {}
         });
 
         emitter.onError(e -> {
@@ -406,6 +408,63 @@ public class JobController {
             response.put("error", e.getClass().getSimpleName());
             return ResponseEntity.internalServerError().body(response);
         }
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.getjobs.application.service.ResumeMatchService resumeMatchService;
+
+    /** 仅抓岗并 AI 打分预览（不投递） */
+    @PostMapping("/51job/scan")
+    public ResponseEntity<Map<String, Object>> scan51jobJobs(@RequestBody(required = false) Map<String, Object> body) {
+        if (!playwrightManager.isLoggedIn("51job")) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录51job"));
+        }
+        if (job51JobService.isRunning()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "51job任务已在运行中，请稍候"));
+        }
+        int maxPerKeyword = 20;
+        if (body != null && body.get("maxPerKeyword") instanceof Number n) {
+            maxPerKeyword = Math.max(5, Math.min(50, n.intValue()));
+        }
+        final int cap = maxPerKeyword;
+        CompletableFuture.runAsync(() -> job51JobService.executeScan(cap, pm -> {
+            sendJob51Progress(pm);
+            log.info("[{}][scan] {}", pm.getPlatform(), pm.getMessage());
+        }));
+        return ResponseEntity.ok(Map.of("success", true,
+                "message", "已启动 51job 抓岗与 AI 评分预览（每词最多 " + cap + " 条，绝不投递）"));
+    }
+
+    /** 精准投递勾选的高分 51job 岗位 */
+    @PostMapping("/51job/deliver-selected")
+    public ResponseEntity<Map<String, Object>> deliverSelected51job(@RequestBody Map<String, Object> body) {
+        if (!playwrightManager.isLoggedIn("51job")) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录51job"));
+        }
+        if (job51JobService.isRunning()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "51job任务已在运行中，请稍候"));
+        }
+        java.util.List<Long> ids = new java.util.ArrayList<>();
+        if (body != null && body.get("candidateIds") instanceof java.util.List<?> raw) {
+            for (Object o : raw) {
+                if (o instanceof Number n) ids.add(n.longValue());
+                else if (o != null) { try { ids.add(Long.parseLong(o.toString().trim())); } catch (NumberFormatException ignored) {} }
+            }
+        }
+        var candidates = resumeMatchService.findCandidatesByIds(ids).stream()
+                .filter(c -> "51job".equalsIgnoreCase(c.getPlatform())
+                        && (c.getDelivered() == null || c.getDelivered() == 0)
+                        && com.getjobs.application.service.ResumeMatchService.isAllowedPlatformJobUrl("51job", c.getJobUrl()))
+                .toList();
+        if (candidates.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "所选 51job 岗位均已投递或缺少合法岗位链接"));
+        }
+        CompletableFuture.runAsync(() -> job51JobService.executeSelectedDelivery(candidates, pm -> {
+            sendJob51Progress(pm);
+            log.info("[{}][selected] {}", pm.getPlatform(), pm.getMessage());
+        }));
+        return ResponseEntity.ok(Map.of("success", true, "accepted", candidates.size(),
+                "message", "已启动 51job 定向投递（共 " + candidates.size() + " 个岗位）"));
     }
 
     /** 停止51job任务 */

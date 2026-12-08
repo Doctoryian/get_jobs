@@ -55,6 +55,22 @@ public class Liepin {
     private com.getjobs.application.service.BossService bossService;
     @Autowired(required = false)
     private com.getjobs.application.service.NotificationService notificationService;
+    @Autowired(required = false)
+    private com.getjobs.application.service.AiService aiService;
+    @Autowired(required = false)
+    private com.getjobs.application.service.ResumeMatchService resumeMatchService;
+    @Autowired(required = false)
+    private com.getjobs.application.service.AccountRiskService accountRiskService;
+    @Setter
+    private Integer maxPerRunOverride;
+    @Setter
+    private boolean scanOnlyMode = false;
+    @Setter
+    private Integer scanMaxJobsPerKeyword;
+    private int scanMatchedCount = 0;
+    private int scannedInKeyword = 0;
+    private boolean limitReached = false;
+    private String currentKeyword;
     private com.getjobs.worker.common.DeliverySafetyGuard safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
 
     public interface ProgressCallback {
@@ -69,7 +85,13 @@ public class Liepin {
     public void prepare() {
         this.startDate = new Date();
         this.resultList.clear();
-        this.safetyGuard = new com.getjobs.worker.common.DeliverySafetyGuard();
+        this.scanMatchedCount = 0;
+        this.scannedInKeyword = 0;
+        this.limitReached = false;
+        this.maxPage = 50;
+        this.safetyGuard = resumeMatchService != null
+                ? resumeMatchService.createSafetyGuard(maxPerRunOverride)
+                : com.getjobs.worker.common.DeliverySafetyGuard.fromPreset("balanced", maxPerRunOverride);
 
         // 监控猎聘接口返回，并在 execute() 结束时解绑避免原型 Bean 在单例 Page 上泄漏监听器
         if (page != null && !monitoringRegistered) {
@@ -119,23 +141,93 @@ public class Liepin {
 
         prepare();
         try {
-            List<String> keywords = config.getKeywords();
-            if (keywords == null || keywords.isEmpty()) {
+            List<String> keywords = com.getjobs.worker.common.HumanBehaviorPacer.shuffledCopy(config.getKeywords());
+            if (keywords.isEmpty()) {
                 log.warn("未配置关键词，执行结束");
                 return 0;
             }
 
-            for (String keyword : keywords) {
-                if (shouldStop()) {
-                    info("收到停止指令，提前结束关键词循环");
+            for (int k = 0; k < keywords.size(); k++) {
+                String keyword = keywords.get(k);
+                if (shouldStop() || safetyGuard.isTripped() || limitReached) {
+                    info(safetyGuard.isTripped() ? "风控安全护栏已触发暂停，结束关键词循环"
+                            : (limitReached ? "已达安全额度上限，结束关键词循环" : "收到停止指令，提前结束关键词循环"));
                     break;
                 }
+                this.scannedInKeyword = 0;
                 submit(keyword);
+                if (k < keywords.size() - 1 && !shouldStop() && !safetyGuard.isTripped() && !limitReached) {
+                    safetyGuard.keywordSwitchCooldown(this::shouldStop);
+                }
             }
-            return resultList.size();
+            return scanOnlyMode ? scanMatchedCount : resultList.size();
         } finally {
             detachListeners();
         }
+    }
+
+    /** 精准投递用户在候选池勾选的猎聘高分岗位。 */
+    public int deliverCandidates(List<com.getjobs.application.entity.JobMatchCandidateEntity> candidates) {
+        if (page == null || candidates == null || candidates.isEmpty()) return 0;
+        this.safetyGuard = resumeMatchService != null
+                ? resumeMatchService.createSafetyGuard(candidates.size())
+                : com.getjobs.worker.common.DeliverySafetyGuard.fromPreset("balanced", candidates.size());
+        int sent = 0;
+        java.util.Set<String> rejectedRoles = bossService != null ? bossService.getBlackCompanyRoles() : java.util.Collections.emptySet();
+        for (int idx = 0; idx < candidates.size(); idx++) {
+            if (shouldStop() || safetyGuard.isTripped()) break;
+            com.getjobs.application.entity.JobMatchCandidateEntity item = candidates.get(idx);
+            if (item == null || !com.getjobs.application.service.ResumeMatchService.isAllowedPlatformJobUrl("liepin", item.getJobUrl())) {
+                continue;
+            }
+            com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
+                    safetyGuard.checkBeforeDelivery(item.getCompanyName(), item.getJobName(), rejectedRoles);
+            if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
+                log.info("[猎聘] {}", guard.reason());
+                continue;
+            }
+            if (guard.shouldStopRun()) {
+                log.warn("[猎聘] {}", guard.reason());
+                info(guard.reason());
+                break;
+            }
+            Page detailPage = null;
+            try {
+                info(String.format("正在定向投递 (%d/%d)：%s · %s", idx + 1, candidates.size(), item.getCompanyName(), item.getJobName()));
+                detailPage = page.context().newPage();
+                detailPage.navigate(item.getJobUrl().trim(), new Page.NavigateOptions().setTimeout(30000));
+                com.getjobs.worker.common.HumanBehaviorPacer.dwellOnJobCard(
+                        detailPage, ".job-intro-container, .paragraph-box",
+                        item.getJdSummary() != null ? item.getJdSummary().length() : 160,
+                        safetyGuard.getPreset(), this::shouldStop);
+                if (checkPageRiskAndTrip(detailPage)) {
+                    break;
+                }
+                Locator chatBtn = detailPage.locator("button:has-text('聊一聊'), a:has-text('聊一聊'), button:has-text('立即沟通')").first();
+                if (chatBtn.count() > 0 && chatBtn.isVisible()) {
+                    chatBtn.click();
+                    PlaywrightUtil.sleep(2);
+                    sent++;
+                    if (resumeMatchService != null && item.getId() != null) {
+                        resumeMatchService.markDeliveredById(item.getId());
+                    }
+                    safetyGuard.recordDeliverySuccess();
+                    safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, this::info);
+                } else {
+                    log.warn("[猎聘] 定向投递未找到聊一聊按钮: {}", item.getJobUrl());
+                }
+            } catch (Exception e) {
+                log.warn("[猎聘] 定向投递失败 ({} - {}): {}", item.getCompanyName(), item.getJobName(), e.getMessage());
+                if (safetyGuard.recordErrorAndCheckBreaker("猎聘", e.getMessage(), notificationService)) {
+                    break;
+                }
+            } finally {
+                if (detailPage != null) {
+                    try { detailPage.close(); } catch (Exception ignored) {}
+                }
+            }
+        }
+        return sent;
     }
 
     // ========== 解析接口JSON并保存到数据库 ==========
@@ -228,6 +320,67 @@ public class Liepin {
         return shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get());
     }
 
+    private boolean checkPageRiskAndTrip(Page targetPage) {
+        if (targetPage == null) return false;
+        try {
+            String url = targetPage.url();
+            String title = "";
+            try { title = targetPage.title(); } catch (Exception ignored) {}
+            String snippet = "";
+            try {
+                Object raw = targetPage.evaluate("() => (document.body && document.body.innerText ? document.body.innerText.slice(0, 400) : '')");
+                if (raw != null) snippet = String.valueOf(raw);
+            } catch (Exception ignored) {}
+            String anomaly = com.getjobs.worker.common.DeliverySafetyGuard.detectPageRiskAnomaly("猎聘", url, title, snippet);
+            if (anomaly != null) {
+                info("[风控护航] " + anomaly);
+                if (accountRiskService != null) {
+                    accountRiskService.raiseHumanTakeoverAlert("猎聘", anomaly);
+                }
+                safetyGuard.tripForHumanTakeover("猎聘", anomaly, accountRiskService != null ? null : notificationService);
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private void recordLiepinCandidate(
+            String company, String jobName, String salary, String location, String jobUrl, String jdSummary,
+            int score, String decision, String evidence, String risk, boolean delivered,
+            String resumeVersionId, String resumeLabel
+    ) {
+        if (resumeMatchService == null) return;
+        com.getjobs.application.entity.JobMatchCandidateEntity c = new com.getjobs.application.entity.JobMatchCandidateEntity();
+        c.setPlatform("liepin");
+        c.setKeyword(currentKeyword);
+        c.setCompanyName(company != null ? company : "");
+        c.setJobName(jobName != null ? jobName : "");
+        c.setSalary(salary != null ? salary : "");
+        c.setLocation(location != null ? location : "");
+        c.setJobUrl(normalizeLiepinUrl(jobUrl));
+        c.setJdSummary(jdSummary);
+        c.setScore(score);
+        c.setDecision(decision);
+        c.setMatchedEvidence(evidence);
+        c.setRiskReason(risk);
+        c.setResumeVersionId(resumeVersionId);
+        c.setResumeLabel(resumeLabel);
+        c.setDelivered(delivered ? 1 : 0);
+        resumeMatchService.recordCandidate(c);
+    }
+
+    private static String normalizeLiepinUrl(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String t = raw.trim();
+        if (t.startsWith("//")) return "https:" + t;
+        if (t.startsWith("/")) return "https://www.liepin.com" + t;
+        return t;
+    }
+
+    private int scanCapPerKeyword() {
+        return (scanMaxJobsPerKeyword != null && scanMaxJobsPerKeyword > 0) ? scanMaxJobsPerKeyword : 20;
+    }
+
     private void info(String msg) {
         if (progressCallback != null) {
             progressCallback.onProgress(msg, null, null);
@@ -237,11 +390,17 @@ public class Liepin {
     }
 
     private void submit(String keyword) {
-        // 清洗关键词：去掉前后引号与多余空白
+        // 清洗关键词：去掉前后引号与多余空白，并重置本轮分页上限
         String cleanKeyword = keyword == null ? "" : keyword.replace("\"", "").trim();
+        this.currentKeyword = cleanKeyword;
+        this.maxPage = 50;
         lastApiEntities.clear();
         String encodedKeyword = java.net.URLEncoder.encode(cleanKeyword, java.nio.charset.StandardCharsets.UTF_8);
         page.navigate(getSearchUrl() + "&key=" + encodedKeyword);
+        PlaywrightUtil.sleep(1);
+        if (checkPageRiskAndTrip(page)) {
+            return;
+        }
         
         // 等待分页元素加载
         page.waitForSelector(PAGINATION_BOX, new Page.WaitForSelectorOptions().setTimeout(10000));
@@ -250,8 +409,8 @@ public class Liepin {
         setMaxPage(lis);
         
         for (int i = 0; i < maxPage; i++) {
-            if (shouldStop()) {
-                info("收到停止指令，结束分页循环");
+            if (shouldStop() || safetyGuard.isTripped() || limitReached) {
+                info(shouldStop() ? "收到停止指令，结束分页循环" : "已触及风控或额度上限，停止继续翻页");
                 return;
             }
             try {
@@ -282,9 +441,17 @@ public class Liepin {
                     }, new Page.WaitForResponseOptions().setTimeout(3000), () -> {});
                 } catch (Exception ignored) {}
             }
-            info(String.format("正在投递【%s】第【%d】页...", cleanKeyword, i + 1));
+            info(String.format(scanOnlyMode ? "正在抓岗打分【%s】第【%d】页..." : "正在投递【%s】第【%d】页...", cleanKeyword, i + 1));
             submitJob();
-            info(String.format("已投递第【%d】页所有的岗位...", i + 1));
+            if (shouldStop() || safetyGuard.isTripped() || limitReached) {
+                info(shouldStop() ? "收到停止指令，结束分页循环" : "已触及风控或额度上限，停止继续翻页");
+                return;
+            }
+            if (scanOnlyMode && scannedInKeyword >= scanCapPerKeyword()) {
+                info(String.format("【%s】已达到抓岗上限(%d)，切换下一关键词", cleanKeyword, scanCapPerKeyword()));
+                break;
+            }
+            info(String.format(scanOnlyMode ? "已完成【%s】第【%d】页抓岗打分" : "已投递【%s】第【%d】页所有的岗位...", cleanKeyword, i + 1));
             
             // 查找下一页按钮（AntD v5 结构）
             paginationBox = page.locator(PAGINATION_BOX);
@@ -299,6 +466,10 @@ public class Liepin {
                         btn.first().click();
                     } else {
                         nextLi.first().click();
+                    }
+                    safetyGuard.pageTurnCooldown(this::shouldStop);
+                    if (checkPageRiskAndTrip(page)) {
+                        return;
                     }
                 } else {
                     break;
@@ -369,21 +540,8 @@ public class Liepin {
             if (salary == null) salary = "";
             
             try {
-                // 使用JavaScript滚动到卡片位置，更稳定
-                try {
-                    // 先滚动到卡片位置
-                    page.evaluate("(element) => element.scrollIntoView({behavior: 'instant', block: 'center'})", currentJobCard.elementHandle());
-                    // PlaywrightUtil.sleep(1); // 等待滚动完成
-                    
-                    // 再次确保元素在视窗中
-                    page.evaluate("(element) => { const rect = element.getBoundingClientRect(); if (rect.top < 0 || rect.bottom > window.innerHeight) { element.scrollIntoView({behavior: 'instant', block: 'center'}); } }", currentJobCard.elementHandle());
-                    // PlaywrightUtil.sleep(1);
-                } catch (Exception scrollError) {
-                    log.warn("JavaScript滚动失败，尝试页面滚动: {}", scrollError.getMessage());
-                    // 备用方案：滚动页面到大概位置
-                    page.evaluate("window.scrollBy(0, " + (i * 200) + ")");
-                    // PlaywrightUtil.sleep(1);
-                }
+                // 使用平滑滚动入视口（替代机械 instant 瞬跳），并按类人阅读节律停留
+                com.getjobs.worker.common.HumanBehaviorPacer.smoothScrollIntoView(page, currentJobCard, this::shouldStop);
                 
                 // 查找HR区域 - 尝试多种可能的HR标签选择器
                 Locator hrArea = null;
@@ -429,13 +587,7 @@ public class Liepin {
                     } catch (Exception hoverError) {
                         log.warn("第{}次悬停失败: {}", retry + 1, hoverError.getMessage());
                         if (retry < hoverRetries - 1) {
-                            // 重试前重新滚动确保元素可见
-                            try {
-                                page.evaluate("(element) => element.scrollIntoView({behavior: 'instant', block: 'center'})", currentJobCard.elementHandle());
-                                Thread.sleep(500); // 等待滚动完成
-                            } catch (Exception e) {
-                                log.warn("重试前滚动失败: {}", e.getMessage());
-                            }
+                            com.getjobs.worker.common.HumanBehaviorPacer.smoothScrollIntoView(page, currentJobCard, this::shouldStop);
                         }
                     }
                 }
@@ -522,8 +674,56 @@ public class Liepin {
                 jobIdForUpdate = extractJobIdFromCard(currentJobCard);
             }
 
-            // 检查按钮文本并点击
+            // 检查按钮文本并点击（抓岗模式下也扫描“聊一聊”候选并跳过点击）
             if (button != null && buttonText.contains("聊一聊")) {
+                if (scanOnlyMode && scannedInKeyword >= scanCapPerKeyword()) {
+                    break;
+                }
+                scannedInKeyword++;
+                LiepinEntity apiMeta = (i < lastApiEntities.size()) ? lastApiEntities.get(i) : null;
+                String jobLink = apiMeta != null ? safeText(apiMeta.getJobLink()) : null;
+                String area = apiMeta != null ? safeText(apiMeta.getJobArea()) : "";
+                StringBuilder metaJd = new StringBuilder();
+                if (apiMeta != null) {
+                    if (apiMeta.getCompIndustry() != null && !apiMeta.getCompIndustry().isBlank()) metaJd.append("行业：").append(apiMeta.getCompIndustry()).append("；");
+                    if (apiMeta.getCompScale() != null && !apiMeta.getCompScale().isBlank()) metaJd.append("规模：").append(apiMeta.getCompScale()).append("；");
+                    if (apiMeta.getJobArea() != null && !apiMeta.getJobArea().isBlank()) metaJd.append("城市：").append(apiMeta.getJobArea()).append("；");
+                    if (apiMeta.getJobExpReq() != null && !apiMeta.getJobExpReq().isBlank()) metaJd.append("经验：").append(apiMeta.getJobExpReq()).append("；");
+                    if (apiMeta.getJobEduReq() != null && !apiMeta.getJobEduReq().isBlank()) metaJd.append("学历：").append(apiMeta.getJobEduReq()).append("；");
+                    if (apiMeta.getHrTitle() != null && !apiMeta.getHrTitle().isBlank()) metaJd.append("招聘者：").append(apiMeta.getHrTitle()).append("；");
+                }
+                String jdSummary = metaJd.length() > 0 ? metaJd.toString() : null;
+
+                // 每浏览一张猎聘卡片均保持自然阅读节奏与周期休整，防止抓岗预览阶段高频刷页
+                safetyGuard.paceCardBrowse(page, null, jdSummary != null ? jdSummary.length() : 0, this::shouldStop, this::info);
+                if (shouldStop()) break;
+
+                String outsourcingReason = com.getjobs.worker.common.JobRelevanceFilter.findOutsourcingReason(
+                        companyName, jobName, jdSummary);
+                if (outsourcingReason != null) {
+                    log.info("[猎聘] 被过滤：{} | 公司：{} | 岗位：{}", outsourcingReason, companyName, jobName);
+                    recordLiepinCandidate(companyName, jobName, salary, area, jobLink, jdSummary, 0, "SKIP_OUTSOURCING", "", outsourcingReason, false, null, null);
+                    continue;
+                }
+                java.util.Set<String> blackCompanies = bossService != null ? bossService.getBlackCompanies() : java.util.Collections.emptySet();
+                java.util.Set<String> blackJobs = bossService != null ? bossService.getBlackJobs() : java.util.Collections.emptySet();
+                java.util.Set<String> blackRecruiters = bossService != null ? bossService.getBlackRecruiters() : java.util.Collections.emptySet();
+                String blacklistReason = com.getjobs.worker.common.JobRelevanceFilter.findBlacklistReason(
+                        companyName, jobName, recruiterName, blackCompanies, blackJobs, blackRecruiters);
+                if (blacklistReason != null) {
+                    log.info("[猎聘] 被过滤：{} | 公司：{} | 岗位：{}", blacklistReason, companyName, jobName);
+                    recordLiepinCandidate(companyName, jobName, salary, area, jobLink, jdSummary, 0, "SKIP_BLACKLIST", "", blacklistReason, false, null, null);
+                    continue;
+                }
+                if (resumeMatchService != null) {
+                    String dupPlatform = resumeMatchService.findDeliveredPlatformCrossPlatform("liepin", companyName, jobName);
+                    if (dupPlatform != null) {
+                        String dupReason = "已在 " + dupPlatform + " 投递过同公司同类岗位，跨平台去重跳过";
+                        log.info("[猎聘] 跨平台去重跳过 | 公司：{} | 岗位：{}", companyName, jobName);
+                        recordLiepinCandidate(companyName, jobName, salary, area, jobLink, jdSummary, 0, "SKIP_DUPLICATE", "", dupReason, false, null, null);
+                        continue;
+                    }
+                }
                 java.util.Set<String> rejectedRoles = bossService != null ? bossService.getBlackCompanyRoles() : java.util.Collections.emptySet();
                 com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
                         safetyGuard.checkBeforeDelivery(companyName, jobName, rejectedRoles);
@@ -531,50 +731,45 @@ public class Liepin {
                     log.info("[猎聘] {}", guard.reason());
                     continue;
                 }
-                if (guard.shouldStopRun()) {
+                if (!scanOnlyMode && guard.shouldStopRun()) {
                     log.warn("[猎聘] {}", guard.reason());
+                    limitReached = true;
                     if (progressCallback != null) progressCallback.onProgress(guard.reason(), resultList.size(), null);
                     break;
                 }
+                int minScore = resumeMatchService != null ? resumeMatchService.getMinScore() : com.getjobs.worker.common.JobRelevanceFilter.DEFAULT_MIN_SCORE;
+                com.getjobs.application.service.ResumeMatchService.SelectedResume sel = resumeMatchService != null
+                        ? resumeMatchService.selectBestResumeForJob(jobName, jdSummary, currentKeyword)
+                        : null;
+                String resumeText = sel != null ? sel.text() : null;
+                String routedVerId = sel != null ? sel.versionId() : null;
+                String routedLabel = sel != null ? sel.label() : null;
+                com.getjobs.worker.common.JobRelevanceFilter.ScoreResult aiScore =
+                        com.getjobs.worker.common.JobRelevanceFilter.evaluateAiScore(
+                                aiService, resumeText, companyName, jobName, salary, jdSummary, currentKeyword, minScore);
+                if (!aiScore.matched()) {
+                    log.info("[猎聘] AI评分不足({}<{})，跳过 | 公司：{} | 岗位：{} | 薪资：{} | 原因：{}", aiScore.score(), minScore, companyName, jobName, salary, aiScore.riskReason());
+                    recordLiepinCandidate(companyName, jobName, salary, area, jobLink, jdSummary, aiScore.score(), "SKIP_AI", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
+                    continue;
+                }
+                // 修复 Bug：点击成功前先记录 delivered=false，避免点击失败导致误标已投递
+                recordLiepinCandidate(companyName, jobName, salary, area, jobLink, jdSummary, aiScore.score(), "MATCH", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
+                if (scanOnlyMode) {
+                    scanMatchedCount++;
+                    info(String.format("[猎聘] 抓岗达标(%d分)：%s · %s", aiScore.score(), companyName, jobName));
+                    continue;
+                }
                 try {
-                    // 在点击按钮前进行鼠标微调，先向右移动2像素，再向左移动2像素
-                    try {
-                        var boundingBox = button.boundingBox();
-                        if (boundingBox != null) {
-                            double centerX = boundingBox.x + boundingBox.width / 2;
-                            double centerY = boundingBox.y + boundingBox.height / 2;
-                            
-                            // 先移动到按钮中心
-                            page.mouse().move(centerX, centerY);
-                            Thread.sleep(50);
-                            
-                            // 向右移动2像素
-                            page.mouse().move(centerX + 2, centerY);
-                            Thread.sleep(50);
-                            
-                            // 向左移动2像素（回到中心再向左2像素）
-                            page.mouse().move(centerX - 2, centerY);
-                            Thread.sleep(50);
-                            
-                            // 回到中心位置
-                            page.mouse().move(centerX, centerY);
-                            Thread.sleep(50);
-                            
-                            log.debug("完成鼠标微调，准备点击按钮");
-                        }
-                    } catch (Exception moveError) {
-                        log.warn("鼠标微调失败，直接点击按钮: {}", moveError.getMessage());
-                    }
-                    
+                    // 移除固定 50ms ±2px 机械抖动模板，改为自然停顿后直接平滑点击
+                    com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(
+                            com.getjobs.worker.common.HumanBehaviorPacer.sampleHumanDelayMillis(280L, 760L),
+                            this::shouldStop
+                    );
                     button.click();
-                    // PlaywrightUtil.sleep(1); // 等待点击响应
                     
                     // 猎聘会自动发送打招呼语，所以我们只需要关闭聊天窗口
                     try {
-                        // 等待聊天界面加载
                         page.waitForSelector(CHAT_HEADER, new Page.WaitForSelectorOptions().setTimeout(3000));
-                        
-                        // 直接关闭聊天窗口
                         Locator close = page.locator(CHAT_CLOSE);
                         if (close.count() > 0) {
                             PlaywrightUtil.sleep(1);
@@ -583,23 +778,27 @@ public class Liepin {
                         
                         resultList.add(sb.append("【").append(companyName).append(" ").append(jobName).append(" ").append(salary).append(" ").append(recruiterName).append(" ").append("】").toString());
                         sb.setLength(0);
-                        // 点击成功后标记为已投递
                         if (jobIdForUpdate != null) {
                             liepinService.markDelivered(jobIdForUpdate);
                         }
+                        if (resumeMatchService != null) {
+                            resumeMatchService.markDeliveredByJob("liepin", companyName, jobName);
+                        }
                         safetyGuard.recordDeliverySuccess();
-                        safetyGuard.humanPacedWait(this::shouldStop);
+                        safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, this::info);
                         
                     } catch (Exception e) {
                         log.warn("关闭聊天窗口失败，但投递可能已成功: {}", e.getMessage());
-                        // 即使关闭失败，也认为投递成功
                         resultList.add(sb.append("【").append(companyName).append(" ").append(jobName).append(" ").append(salary).append(" ").append(recruiterName).append(" ").append("】").toString());
                         sb.setLength(0);
                         if (jobIdForUpdate != null) {
                             liepinService.markDelivered(jobIdForUpdate);
                         }
+                        if (resumeMatchService != null) {
+                            resumeMatchService.markDeliveredByJob("liepin", companyName, jobName);
+                        }
                         safetyGuard.recordDeliverySuccess();
-                        safetyGuard.humanPacedWait(this::shouldStop);
+                        safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, this::info);
                     }
                     
                 } catch (Exception e) {

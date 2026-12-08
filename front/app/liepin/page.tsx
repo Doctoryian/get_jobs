@@ -11,6 +11,7 @@ import { Select } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/liepin/analysis/AnalysisContent'
 import PageHeader from '@/app/components/PageHeader'
+import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
 import { API_BASE } from '@/lib/api'
 
 interface LiepinConfig {
@@ -51,14 +52,32 @@ export default function LiepinPage() {
   const [showLogoutResultDialog, setShowLogoutResultDialog] = useState(false)
   const [logoutResult, setLogoutResult] = useState<{ success: boolean; message: string } | null>(null)
 
+  const syncDeliveryStatus = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/api/liepin/status`, { cache: 'no-store' })
+      if (!response.ok) return
+      const data = await response.json()
+      if (typeof data?.isRunning === 'boolean') {
+        setIsDelivering(data.isRunning)
+      }
+    } catch {
+      // ignore transient polling errors
+    }
+  }
+
   useEffect(() => {
     fetchAllData()
+    void syncDeliveryStatus()
+    const onFocus = () => { void syncDeliveryStatus() }
+    window.addEventListener('focus', onFocus)
 
     // 确保在客户端环境且 EventSource 可用
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
       console.warn('EventSource 不可用，无法连接SSE')
       setCheckingLogin(false)
-      return
+      return () => {
+        window.removeEventListener('focus', onFocus)
+      }
     }
 
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
@@ -101,10 +120,20 @@ export default function LiepinPage() {
     })
 
     return () => {
+      window.removeEventListener('focus', onFocus)
       client.close()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
+
+  useEffect(() => {
+    if (!isDelivering) return
+    const timer = window.setInterval(() => {
+      void syncDeliveryStatus()
+    }, 4000)
+    return () => window.clearInterval(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDelivering])
 
   // 将数据库中的 JSON 数组字符串转换为逗号分隔的可读字符串
   const parseKeywordsFromDb = (raw?: string): string => {
@@ -205,9 +234,12 @@ export default function LiepinPage() {
 
       if (data.success) {
         // 启动成功：不弹框
+      } else if (data.status === 'running') {
+        setIsDelivering(true)
       } else {
-        // 启动失败：不弹框
         console.warn('启动失败：', data.message)
+        setSaveResult({ success: false, message: data.message || '启动投递失败，请查看后端日志。' })
+        setShowSaveDialog(true)
         setIsDelivering(false)
       }
     } catch (error) {
@@ -308,6 +340,13 @@ export default function LiepinPage() {
         </TabsList>
 
         <TabsContent value="config" className="space-y-6 mt-6">
+        <ResumeMatchPanel
+          platform="liepin"
+          isLoggedIn={isLoggedIn}
+          isDelivering={isDelivering}
+          onConfigUpdated={() => void fetchAllData()}
+          onDeliveryStateChange={() => void syncDeliveryStatus()}
+        />
         {/* 平台说明 */}
         <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
           <CardHeader>

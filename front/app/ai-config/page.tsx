@@ -68,6 +68,32 @@ type NotifyConfig = {
   everyN: number
   onStart: boolean
   onFinish: boolean
+  dndEnabled: boolean
+  dndStart: string
+  dndEnd: string
+  dndActiveNow: boolean
+  clawbotRemoteEnabled: boolean
+}
+
+type AiRuntimeStats = {
+  totalRequests: number
+  totalRetries: number
+  totalFailures: number
+  scoreCacheHits: number
+  scoreCacheMisses: number
+  scoreCacheSize: number
+  scoreCacheHitRate: number
+  aiFailClosed: boolean
+}
+
+type RiskConfigState = {
+  activeHoursEnabled: boolean
+  activeStart: string
+  activeEnd: string
+  withinActiveHours: boolean
+  aiFailClosed: boolean
+  healthLabel: string
+  healthSummary: string
 }
 
 const EMPTY_NOTIFY: NotifyConfig = {
@@ -96,6 +122,11 @@ const EMPTY_NOTIFY: NotifyConfig = {
   everyN: 0,
   onStart: true,
   onFinish: true,
+  dndEnabled: true,
+  dndStart: '23:00',
+  dndEnd: '08:00',
+  dndActiveNow: false,
+  clawbotRemoteEnabled: false,
 }
 
 const EMPTY_NOTIFY_EDIT = {
@@ -166,6 +197,11 @@ function notifyStatus(data: Partial<NotifyConfig>): NotifyConfig {
     everyN: data.everyN ?? 0,
     onStart: data.onStart !== false,
     onFinish: data.onFinish !== false,
+    dndEnabled: data.dndEnabled !== false,
+    dndStart: data.dndStart || '23:00',
+    dndEnd: data.dndEnd || '08:00',
+    dndActiveNow: data.dndActiveNow === true,
+    clawbotRemoteEnabled: data.clawbotRemoteEnabled === true,
   }
 }
 
@@ -256,6 +292,18 @@ export default function AiConfigPage() {
   const [aiForm, setAiForm] = useState({ baseUrl: '', model: '', apiKey: '' })
   const [aiBusy, setAiBusy] = useState(false)
   const [aiMessage, setAiMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  const [aiStats, setAiStats] = useState<AiRuntimeStats | null>(null)
+  const [riskCfg, setRiskCfg] = useState<RiskConfigState>({
+    activeHoursEnabled: true,
+    activeStart: '08:30',
+    activeEnd: '22:30',
+    withinActiveHours: true,
+    aiFailClosed: true,
+    healthLabel: '风控健康',
+    healthSummary: '',
+  })
+  const [riskBusy, setRiskBusy] = useState(false)
+  const [riskMessage, setRiskMessage] = useState<{ ok: boolean; text: string } | null>(null)
 
   // 统一通知
   const [notify, setNotify] = useState<NotifyConfig>(EMPTY_NOTIFY)
@@ -348,12 +396,70 @@ export default function AiConfigPage() {
     }
   }, [])
 
+  const fetchRuntimeGuard = useCallback(async () => {
+    try {
+      const [statsRes, riskRes] = await Promise.all([
+        fetch(API_BASE + '/api/ai/stats'),
+        fetch(API_BASE + '/api/risk/status'),
+      ])
+      if (statsRes.ok) {
+        const sj = await statsRes.json()
+        if (sj?.success && sj.data) setAiStats(sj.data)
+      }
+      if (riskRes.ok) {
+        const rj = await riskRes.json()
+        if (rj?.success && rj.data) {
+          setRiskCfg({
+            activeHoursEnabled: rj.data.activeHoursEnabled !== false,
+            activeStart: rj.data.activeStart || '08:30',
+            activeEnd: rj.data.activeEnd || '22:30',
+            withinActiveHours: rj.data.withinActiveHours !== false,
+            aiFailClosed: rj.data.aiFailClosed !== false,
+            healthLabel: rj.data.healthLabel || '风控健康',
+            healthSummary: rj.data.healthSummary || '',
+          })
+        }
+      }
+    } catch {
+      // ignore offline
+    }
+  }, [])
+
+  const saveRiskGuard = async () => {
+    setRiskBusy(true)
+    setRiskMessage(null)
+    try {
+      const res = await fetch(API_BASE + '/api/risk/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          activeHoursEnabled: riskCfg.activeHoursEnabled,
+          activeStart: riskCfg.activeStart,
+          activeEnd: riskCfg.activeEnd,
+          aiFailClosed: riskCfg.aiFailClosed,
+        }),
+      })
+      const json = await res.json()
+      if (res.ok && json?.success) {
+        setRiskMessage({ ok: true, text: json.message || '风控护号策略已保存' })
+        void fetchRuntimeGuard()
+      } else {
+        setRiskMessage({ ok: false, text: json?.message || '保存失败' })
+      }
+    } catch {
+      setRiskMessage({ ok: false, text: '保存失败，请检查后端连接' })
+    } finally {
+      setRiskBusy(false)
+    }
+  }
+
   useEffect(() => {
     fetchAiConfig()
     fetchEnableAi()
     fetchProviders()
     fetchNotify()
-  }, [fetchAiConfig, fetchEnableAi, fetchProviders, fetchNotify])
+    fetchRuntimeGuard()
+  }, [fetchAiConfig, fetchEnableAi, fetchProviders, fetchNotify, fetchRuntimeGuard])
 
   // 只为未配置的字段填入公开预设；已经保存的值不会进入表单。
   useEffect(() => {
@@ -490,6 +596,10 @@ export default function AiConfigPage() {
         everyN: notify.everyN,
         onStart: notify.onStart,
         onFinish: notify.onFinish,
+        dndEnabled: notify.dndEnabled,
+        dndStart: notify.dndStart,
+        dndEnd: notify.dndEnd,
+        clawbotRemoteEnabled: notify.clawbotRemoteEnabled,
       }
       const response = await fetch(API_BASE + '/api/notify/config', {
         method: 'PUT',
@@ -770,6 +880,104 @@ export default function AiConfigPage() {
                 <span className={'flex items-center gap-1 text-sm ' + (aiMessage.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
                   {aiMessage.ok ? <BiCheckCircle /> : <BiErrorCircle />}
                   {aiMessage.text}
+                </span>
+              ) : null}
+            </div>
+          </CardContent>
+        </Card>
+
+        {/* AI 省费缓存统计与合规防风控护栏（v2.4.0） */}
+        <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
+          <CardHeader>
+            <CardTitle className="flex items-center justify-between gap-2">
+              <span className="flex items-center gap-2">
+                <BiBrain className="text-primary" />
+                AI 省费缓存统计与合规防风控护栏
+              </span>
+              <Button type="button" size="sm" variant="ghost" onClick={() => void fetchRuntimeGuard()}>
+                <BiRefresh className="mr-1" /> 刷新指标
+              </Button>
+            </CardTitle>
+            <CardDescription>
+              自动对 429/5xx 限流做指数退避重试，同岗位 24h 内 0-Token 缓存复用；配置安全工作时段与 AI 异常保守跳过策略以保护账号安全。
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="space-y-4">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-lg border bg-muted/40 p-3">
+                <div className="text-xs text-muted-foreground">本轮运行 AI 请求</div>
+                <div className="mt-1 text-lg font-bold">{aiStats?.totalRequests ?? 0}</div>
+              </div>
+              <div className="rounded-lg border bg-muted/40 p-3">
+                <div className="text-xs text-muted-foreground">429/5xx 自动重试</div>
+                <div className="mt-1 text-lg font-bold text-amber-600">{aiStats?.totalRetries ?? 0}</div>
+              </div>
+              <div className="rounded-lg border bg-muted/40 p-3">
+                <div className="text-xs text-muted-foreground">24h 评分缓存命中</div>
+                <div className="mt-1 text-lg font-bold text-emerald-600">{aiStats?.scoreCacheHits ?? 0}</div>
+              </div>
+              <div className="rounded-lg border bg-muted/40 p-3">
+                <div className="text-xs text-muted-foreground">评分缓存命中率</div>
+                <div className="mt-1 text-lg font-bold text-primary">{aiStats?.scoreCacheHitRate ?? 0}%</div>
+              </div>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="flex items-start justify-between gap-4 rounded-xl border border-border bg-muted/40 p-4">
+                <div>
+                  <p className="text-sm font-medium">AI 异常时保守跳过（推荐开启）</p>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    开启后，若 AI 接口超时或限流失败，系统会跳过该岗位而绝不盲目投递，避免把外包或不匹配岗位误投出去。
+                  </p>
+                </div>
+                <Toggle
+                  label="AI异常保守跳过"
+                  value={riskCfg.aiFailClosed}
+                  onToggle={() => setRiskCfg({ ...riskCfg, aiFailClosed: !riskCfg.aiFailClosed })}
+                />
+              </div>
+
+              <div className="space-y-3 rounded-xl border border-border bg-muted/40 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium">安全工作时段护栏</p>
+                    <p className="text-xs text-muted-foreground">定时巡航与微信远程抓岗仅在安全时段执行，深夜自动避让</p>
+                  </div>
+                  <Toggle
+                    label="安全工作时段护栏"
+                    value={riskCfg.activeHoursEnabled}
+                    onToggle={() => setRiskCfg({ ...riskCfg, activeHoursEnabled: !riskCfg.activeHoursEnabled })}
+                  />
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <Input
+                    aria-label="安全时段开始"
+                    type="time"
+                    value={riskCfg.activeStart}
+                    onChange={(e) => setRiskCfg({ ...riskCfg, activeStart: e.target.value })}
+                    className="h-8 w-28"
+                  />
+                  <span className="text-muted-foreground">至</span>
+                  <Input
+                    aria-label="安全时段结束"
+                    type="time"
+                    value={riskCfg.activeEnd}
+                    onChange={(e) => setRiskCfg({ ...riskCfg, activeEnd: e.target.value })}
+                    className="h-8 w-28"
+                  />
+                  <StatusPill ok={riskCfg.withinActiveHours} text={riskCfg.withinActiveHours ? '当前在安全时段内' : '当前为非活跃时段'} />
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <Button type="button" onClick={() => void saveRiskGuard()} disabled={riskBusy}>
+                <BiSave className="mr-1" /> 保存风控护号策略
+              </Button>
+              {riskMessage ? (
+                <span className={'flex items-center gap-1 text-sm ' + (riskMessage.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
+                  {riskMessage.ok ? <BiCheckCircle className="shrink-0" /> : <BiErrorCircle className="shrink-0" />}
+                  <span>{riskMessage.text}</span>
                 </span>
               ) : null}
             </div>
@@ -1242,6 +1450,64 @@ export default function AiConfigPage() {
                   onChange={(e) => setNotify({ ...notify, everyN: Number(e.target.value || 0) })}
                 />
                 <p className="text-xs text-muted-foreground">0 表示只在开始和结束时通知</p>
+              </div>
+            </div>
+
+            {/* 勿扰时段 + 微信双向远程遥控（v2.4.0） */}
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="space-y-3 rounded-xl border border-border bg-muted/40 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium">夜间勿扰时段（DND）</p>
+                    <p className="text-xs text-muted-foreground">
+                      勿扰时段内静默跳过普通进度通知；但滑块/验证人工接管告警会穿透勿扰强制送达。
+                    </p>
+                  </div>
+                  <Toggle
+                    label="勿扰时段开关"
+                    value={notify.dndEnabled}
+                    onToggle={() => setNotify({ ...notify, dndEnabled: !notify.dndEnabled })}
+                  />
+                </div>
+                <div className="flex items-center gap-2 text-xs">
+                  <Input
+                    aria-label="勿扰开始时间"
+                    type="time"
+                    value={notify.dndStart}
+                    onChange={(e) => setNotify({ ...notify, dndStart: e.target.value })}
+                    className="h-8 w-28"
+                  />
+                  <span className="text-muted-foreground">至</span>
+                  <Input
+                    aria-label="勿扰结束时间"
+                    type="time"
+                    value={notify.dndEnd}
+                    onChange={(e) => setNotify({ ...notify, dndEnd: e.target.value })}
+                    className="h-8 w-28"
+                  />
+                  {notify.dndActiveNow && <StatusPill ok={false} text="勿扰生效中" />}
+                </div>
+              </div>
+
+              <div className="space-y-2 rounded-xl border border-border bg-muted/40 p-4">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <p className="text-sm font-medium">微信 ClawBot 双向远程遥控</p>
+                    <p className="text-xs text-muted-foreground">
+                      严格仅响应已绑定本人的微信指令，支持发送：<strong>状态</strong> / <strong>抓岗</strong> / <strong>停止</strong> / <strong>日报</strong> / <strong>帮助</strong>。
+                    </p>
+                  </div>
+                  <Toggle
+                    label="微信双向遥控开关"
+                    value={notify.clawbotRemoteEnabled}
+                    onToggle={() => setNotify({ ...notify, clawbotRemoteEnabled: !notify.clawbotRemoteEnabled })}
+                  />
+                </div>
+                <p className="text-[11px] text-muted-foreground">
+                  {notify.clawbotEnabled && notify.clawbotMode === 'ilink' && notify.clawbotConfigured
+                    ? '前提已满足（iLink 已绑定），保存后约 12 秒内开始监听本人微信指令。'
+                    : '需先开启上方微信 ClawBot（iLink 直连模式）并完成扫码绑定。'}
+                </p>
               </div>
             </div>
 

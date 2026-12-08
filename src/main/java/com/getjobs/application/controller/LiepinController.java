@@ -38,6 +38,9 @@ public class LiepinController {
     @Autowired
     private LiepinService liepinService;
 
+    @Autowired
+    private com.getjobs.application.service.ResumeMatchService resumeMatchService;
+
     /**
      * 检查登录状态
      * @return 登录状态信息
@@ -107,6 +110,58 @@ public class LiepinController {
             response.put("error", e.getClass().getSimpleName());
             return ResponseEntity.internalServerError().body(response);
         }
+    }
+
+    /** 仅抓岗并 AI 打分预览（不发起聊天） */
+    @PostMapping("/scan")
+    public ResponseEntity<Map<String, Object>> scanLiepinJobs(@RequestBody(required = false) Map<String, Object> body) {
+        Map<String, Object> response = new HashMap<>();
+        if (!playwrightManager.isLoggedIn("liepin")) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录猎聘"));
+        }
+        if (liepinJobService.isRunning()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "猎聘任务已在运行中，请稍候"));
+        }
+        int maxPerKeyword = 20;
+        if (body != null && body.get("maxPerKeyword") instanceof Number n) {
+            maxPerKeyword = Math.max(5, Math.min(50, n.intValue()));
+        }
+        final int cap = maxPerKeyword;
+        CompletableFuture.runAsync(() -> liepinJobService.executeScan(cap, pm ->
+                log.info("[{}][scan] {}", pm.getPlatform(), pm.getMessage())));
+        response.put("success", true);
+        response.put("message", "已启动猎聘抓岗与 AI 评分预览（每词最多 " + cap + " 条，绝不发送消息）");
+        return ResponseEntity.ok(response);
+    }
+
+    /** 精准投递勾选的高分猎聘岗位 */
+    @PostMapping("/deliver-selected")
+    public ResponseEntity<Map<String, Object>> deliverSelectedLiepin(@RequestBody Map<String, Object> body) {
+        if (!playwrightManager.isLoggedIn("liepin")) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录猎聘"));
+        }
+        if (liepinJobService.isRunning()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "猎聘任务已在运行中，请稍候"));
+        }
+        java.util.List<Long> ids = new java.util.ArrayList<>();
+        if (body != null && body.get("candidateIds") instanceof java.util.List<?> raw) {
+            for (Object o : raw) {
+                if (o instanceof Number n) ids.add(n.longValue());
+                else if (o != null) { try { ids.add(Long.parseLong(o.toString().trim())); } catch (NumberFormatException ignored) {} }
+            }
+        }
+        var candidates = resumeMatchService.findCandidatesByIds(ids).stream()
+                .filter(c -> "liepin".equalsIgnoreCase(c.getPlatform())
+                        && (c.getDelivered() == null || c.getDelivered() == 0)
+                        && com.getjobs.application.service.ResumeMatchService.isAllowedPlatformJobUrl("liepin", c.getJobUrl()))
+                .toList();
+        if (candidates.isEmpty()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "所选猎聘岗位均已投递或缺少合法岗位链接"));
+        }
+        CompletableFuture.runAsync(() -> liepinJobService.executeSelectedDelivery(candidates, pm ->
+                log.info("[{}][selected] {}", pm.getPlatform(), pm.getMessage())));
+        return ResponseEntity.ok(Map.of("success", true, "accepted", candidates.size(),
+                "message", "已启动猎聘定向投递（共 " + candidates.size() + " 个岗位）"));
     }
 
     /**

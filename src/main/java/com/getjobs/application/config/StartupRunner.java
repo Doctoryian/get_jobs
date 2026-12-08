@@ -24,6 +24,12 @@ public class StartupRunner implements ApplicationRunner {
     @Value("${getjobs.local-access.dev-proxy-enabled:false}")
     private boolean devProxyEnabled;
 
+    @Value("${getjobs.startup.auto-open:true}")
+    private boolean autoOpenBrowser;
+
+    @Value("${getjobs.startup.init-playwright:true}")
+    private boolean initPlaywright;
+
     private static final String DEV_URL = "http://127.0.0.1:6866";
 
     @Autowired
@@ -31,19 +37,25 @@ public class StartupRunner implements ApplicationRunner {
 
     @Override
     public void run(ApplicationArguments args) throws Exception {
-        String urlToOpen = determineUrlToOpen();
-        if (urlToOpen != null) {
-            openBrowser(urlToOpen);
-        } else {
-            log.info("未找到可用的管理页面，跳过自动打开浏览器");
+        if (autoOpenBrowser) {
+            String urlToOpen = determineUrlToOpen();
+            if (urlToOpen != null) {
+                openBrowser(urlToOpen);
+            } else {
+                log.info("未找到可用的管理页面，跳过自动打开浏览器");
+            }
         }
 
-        // 在尝试打开管理页面之后，初始化 Playwright（满足“先打开管理页，再实例化”）
+        if (!initPlaywright) {
+            log.info("已按启动参数跳过自动初始化 Playwright");
+            return;
+        }
+
+        // 改为后台异步预热浏览器引擎，避免同步阻塞 Spring 启动与桌面控制中心展示长达数十秒
         try {
-            playwrightManager.init();
+            playwrightManager.initAsync();
         } catch (Exception e) {
-            log.error("Playwright 初始化失败: {}", e.getMessage());
-            throw e;
+            log.error("触发 Playwright 后台初始化失败: {}", e.getMessage());
         }
     }
 

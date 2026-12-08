@@ -15,12 +15,18 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.util.Collections;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
 
 /**
@@ -31,14 +37,34 @@ import java.util.regex.Pattern;
 @Slf4j
 public class AiService {
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(60);
+    private static final int MAX_RETRIES = 2;
+    private static final long[] RETRY_BACKOFF_MS = {1500L, 3500L};
+    private static final int SCORE_CACHE_MAX_SIZE = 500;
+    private static final long SCORE_CACHE_TTL_MS = 24L * 60L * 60L * 1000L;
     private static final Pattern RESPONSES_ONLY_MODEL = Pattern.compile("(^|/)o[134](-|$)|(^|/)gpt-5|codex");
     private static final Pattern VERSIONED_SUFFIX = Pattern.compile("/v\\d+(?:beta\\d*)?(?:/openai)?$|/openai$");
+
+    private record CachedScoreEntry(String rawReply, long expiresAtMillis) {}
 
     private final AppConfigStore configService;
     private final AiContentStore aiContentStore;
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(30))
             .build();
+
+    private final AtomicLong totalRequests = new AtomicLong(0);
+    private final AtomicLong totalRetries = new AtomicLong(0);
+    private final AtomicLong totalFailures = new AtomicLong(0);
+    private final AtomicLong scoreCacheHits = new AtomicLong(0);
+    private final AtomicLong scoreCacheMisses = new AtomicLong(0);
+    private final Map<String, CachedScoreEntry> scoreCache = Collections.synchronizedMap(
+            new LinkedHashMap<>(128, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, CachedScoreEntry> eldest) {
+                    return size() > SCORE_CACHE_MAX_SIZE;
+                }
+            }
+    );
 
     @Autowired
     public AiService(AppConfigStore configService, AiContentStore aiContentStore) {
@@ -87,8 +113,70 @@ public class AiService {
         }
     }
 
+    /** 判断是否启用 AI 异常保守跳过（默认 true，AI 波动/超时宁可跳过绝不盲投）。 */
+    public boolean isAiFailClosed() {
+        if (configService == null) return true;
+        String raw = configService.getConfigValue(AccountRiskService.KEY_AI_FAIL_CLOSED);
+        return raw == null || raw.isBlank() || !"false".equalsIgnoreCase(raw.trim());
+    }
+
+    /** 计算 24 小时评分缓存 SHA-256 键。 */
+    public static String sha256Hex(String input) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest((input == null ? "" : input).getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (Exception e) {
+            return String.valueOf(input == null ? 0 : input.hashCode());
+        }
+    }
+
+    /** 读取 24h AI 评分缓存（命中返回原始 JSON 字符串，否则返回 null）。 */
+    public String getCachedScoreReply(String cacheKey) {
+        if (cacheKey == null || cacheKey.isBlank()) return null;
+        CachedScoreEntry entry = scoreCache.get(cacheKey);
+        long now = System.currentTimeMillis();
+        if (entry != null && entry.expiresAtMillis() > now) {
+            scoreCacheHits.incrementAndGet();
+            return entry.rawReply();
+        }
+        if (entry != null) {
+            scoreCache.remove(cacheKey);
+        }
+        scoreCacheMisses.incrementAndGet();
+        return null;
+    }
+
+    /** 写入 24h AI 评分缓存。 */
+    public void putCachedScoreReply(String cacheKey, String rawReply) {
+        if (cacheKey == null || cacheKey.isBlank() || rawReply == null || rawReply.isBlank()) return;
+        scoreCache.put(cacheKey, new CachedScoreEntry(rawReply, System.currentTimeMillis() + SCORE_CACHE_TTL_MS));
+    }
+
+    public void clearScoreCache() {
+        scoreCache.clear();
+    }
+
+    /** 运行期 AI 调用、自动重试与 24h 评分缓存命中统计（供 /ai-config 展示）。 */
+    public Map<String, Object> getRuntimeStats() {
+        long hits = scoreCacheHits.get();
+        long misses = scoreCacheMisses.get();
+        long lookups = hits + misses;
+        double hitRate = lookups > 0 ? Math.round((hits * 1000.0) / lookups) / 10.0 : 0.0;
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("totalRequests", totalRequests.get());
+        out.put("totalRetries", totalRetries.get());
+        out.put("totalFailures", totalFailures.get());
+        out.put("scoreCacheHits", hits);
+        out.put("scoreCacheMisses", misses);
+        out.put("scoreCacheSize", scoreCache.size());
+        out.put("scoreCacheHitRate", hitRate);
+        out.put("aiFailClosed", isAiFailClosed());
+        return out;
+    }
+
     /**
-     * 发送 AI 请求（非流式）并返回回复内容。
+     * 发送 AI 请求（非流式）并返回回复内容；对 429/5xx 与瞬时网络超时提供指数退避自动重试。
      * @param content 用户消息内容
      * @return AI 回复文本
      */
@@ -128,26 +216,75 @@ public class AiService {
                 .POST(HttpRequest.BodyPublishers.ofString(requestData.toString(), StandardCharsets.UTF_8))
                 .build();
 
+        totalRequests.incrementAndGet();
+        Exception lastError = null;
+        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            try {
+                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+                int status = response.statusCode();
+                if (status == 200) {
+                    return extractContent(response.body(), endpoint.endsWith("/responses"));
+                }
+                if (isRetryableStatus(status) && attempt < MAX_RETRIES) {
+                    totalRetries.incrementAndGet();
+                    long waitMs = RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)];
+                    log.warn("AI接口返回 {}，将在 {}ms 后进行第 {}/{} 次指数退避重试", status, waitMs, attempt + 1, MAX_RETRIES);
+                    sleepQuietly(waitMs);
+                    continue;
+                }
+                log.error("AI请求失败: status={}, endpoint={}", status, endpoint);
+                if (!endpoint.endsWith("/responses") && containsReasoningParamError(response.body())) {
+                    String fallbackEndpoint = buildResponsesEndpoint(baseUrl);
+                    log.warn("检测到 reasoning 相关参数错误，自动切换到 Responses API 重试: {}", fallbackEndpoint);
+                    return sendRequestViaResponses(content, apiKey, model, fallbackEndpoint);
+                }
+                if (endpoint.endsWith("/responses") && (status == 404 || status == 405)) {
+                    String fallbackEndpoint = buildChatCompletionsEndpoint(baseUrl);
+                    log.warn("Responses API 返回 {}，自动回退到 Chat Completions 重试: {}", status, fallbackEndpoint);
+                    return sendRequestViaChatCompletions(content, apiKey, model, fallbackEndpoint);
+                }
+                totalFailures.incrementAndGet();
+                throw new RuntimeException("AI请求失败，状态码: " + status);
+            } catch (RuntimeException re) {
+                if (re.getMessage() != null && re.getMessage().startsWith("AI请求失败，状态码:")) {
+                    throw re;
+                }
+                lastError = re;
+                if (attempt < MAX_RETRIES) {
+                    totalRetries.incrementAndGet();
+                    sleepQuietly(RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)]);
+                } else {
+                    totalFailures.incrementAndGet();
+                    log.error("调用AI服务异常 ({})", re.getClass().getSimpleName());
+                    throw re;
+                }
+            } catch (Exception e) {
+                lastError = e;
+                if (attempt < MAX_RETRIES) {
+                    totalRetries.incrementAndGet();
+                    long waitMs = RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)];
+                    log.warn("AI网络/超时异常 ({})，将在 {}ms 后第 {}/{} 次重试", e.getClass().getSimpleName(), waitMs, attempt + 1, MAX_RETRIES);
+                    sleepQuietly(waitMs);
+                } else {
+                    totalFailures.incrementAndGet();
+                    log.error("调用AI服务异常 ({})", e.getClass().getSimpleName());
+                    throw new RuntimeException(e);
+                }
+            }
+        }
+        totalFailures.incrementAndGet();
+        throw new RuntimeException(lastError != null ? lastError : new IllegalStateException("AI请求失败"));
+    }
+
+    public static boolean isRetryableStatus(int statusCode) {
+        return statusCode == 429 || statusCode == 500 || statusCode == 502 || statusCode == 503 || statusCode == 504;
+    }
+
+    private static void sleepQuietly(long millis) {
         try {
-            HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() == 200) {
-                return extractContent(response.body(), endpoint.endsWith("/responses"));
-            }
-            log.error("AI请求失败: status={}, endpoint={}", response.statusCode(), endpoint);
-            if (!endpoint.endsWith("/responses") && containsReasoningParamError(response.body())) {
-                String fallbackEndpoint = buildResponsesEndpoint(baseUrl);
-                log.warn("检测到 reasoning 相关参数错误，自动切换到 Responses API 重试: {}", fallbackEndpoint);
-                return sendRequestViaResponses(content, apiKey, model, fallbackEndpoint);
-            }
-            if (endpoint.endsWith("/responses") && (response.statusCode() == 404 || response.statusCode() == 405)) {
-                String fallbackEndpoint = buildChatCompletionsEndpoint(baseUrl);
-                log.warn("Responses API 返回 {}，自动回退到 Chat Completions 重试: {}", response.statusCode(), fallbackEndpoint);
-                return sendRequestViaChatCompletions(content, apiKey, model, fallbackEndpoint);
-            }
-            throw new RuntimeException("AI请求失败，状态码: " + response.statusCode());
-        } catch (Exception e) {
-            log.error("调用AI服务异常 ({})", e.getClass().getSimpleName());
-            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
@@ -269,11 +406,15 @@ public class AiService {
             if (response.statusCode() == 200) {
                 return extractContent(response.body(), false);
             }
+            totalFailures.incrementAndGet();
             log.error("Chat Completions 回退调用失败: status={}, endpoint={}", response.statusCode(), endpoint);
             throw new RuntimeException("AI请求失败，状态码: " + response.statusCode());
+        } catch (RuntimeException re) {
+            throw re;
         } catch (Exception e) {
+            totalFailures.incrementAndGet();
             log.error("Chat Completions 回退调用异常 ({})", e.getClass().getSimpleName());
-            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+            throw new RuntimeException(e);
         }
     }
 
@@ -298,11 +439,15 @@ public class AiService {
             if (response.statusCode() == 200) {
                 return extractContent(response.body(), true);
             }
+            totalFailures.incrementAndGet();
             log.error("Responses API 调用失败: status={}, endpoint={}", response.statusCode(), endpoint);
             throw new RuntimeException("AI请求失败，状态码: " + response.statusCode());
+        } catch (RuntimeException re) {
+            throw re;
         } catch (Exception e) {
+            totalFailures.incrementAndGet();
             log.error("Responses API 调用异常 ({})", e.getClass().getSimpleName());
-            throw e instanceof RuntimeException ? (RuntimeException) e : new RuntimeException(e);
+            throw new RuntimeException(e);
         }
     }
 

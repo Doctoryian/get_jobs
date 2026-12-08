@@ -4,11 +4,11 @@ import Link from 'next/link'
 import { usePathname } from 'next/navigation'
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent } from 'react'
 import { useTheme } from 'next-themes'
-import { Menu, Moon, PanelLeftClose, PanelLeftOpen, Sun } from 'lucide-react'
+import { Bot, BriefcaseBusiness, Layers, Menu, Moon, PanelLeftClose, PanelLeftOpen, Sparkles, Sun } from 'lucide-react'
 import { API_BASE } from '@/lib/api'
 import { localDateKey, todayFollowUps } from '@/lib/workspace'
 import { useWorkspace } from '@/lib/workspace-store'
-import { isToolPage, RESUME_IMPORT_PATH, selectWorkspaceView, useWorkspaceView, workspaceHref, workspaceViews, type WorkspaceView } from '@/app/workspace/navigation'
+import { DESKTOP_WORKSPACE, isToolPage, platformTools, RESUME_IMPORT_PATH, selectWorkspaceView, useWorkspaceView, workspaceHref, workspaceViews, type WorkspaceView } from '@/app/workspace/navigation'
 
 const SIDEBAR_KEY = 'get-jobs:sidebar-collapsed:v1'
 const SIDEBAR_EVENT = 'getjobs:sidebar-collapse'
@@ -249,6 +249,49 @@ export default function Sidebar() {
             </ul>
           </div>
         ))}
+        {!DESKTOP_WORKSPACE && (
+          <div>
+            {compact ? (
+              <div className="mx-auto my-2 h-px w-7 bg-border" aria-hidden="true" />
+            ) : (
+              <p className="mb-1.5 px-2.5 text-[11px] font-semibold uppercase tracking-wider">自动投递与配置</p>
+            )}
+            <ul className="space-y-1">
+              {[
+                { path: '/candidates', label: '候选总池与漏斗' },
+                { path: '/assistant', label: 'AI 求职助理' },
+                ...platformTools,
+                { path: '/ai-config', label: 'AI 与通知' },
+              ].map(tool => {
+                const isAi = tool.path === '/ai-config'
+                const isPool = tool.path === '/candidates'
+                const isAssistant = tool.path === '/assistant'
+                const Icon = isAi ? Bot : isPool ? Layers : isAssistant ? Sparkles : BriefcaseBusiness
+                const active = cleanPath === tool.path || cleanPath.startsWith(tool.path + '/')
+                const linkClass = compact
+                  ? 'app-nav-rail-item relative mx-auto flex size-10 items-center justify-center'
+                  : 'flex min-h-9 items-center gap-2.5 px-2.5 py-1.5 text-sm'
+                return (
+                  <li key={tool.path}>
+                    <Link
+                      href={tool.path}
+                      prefetch={false}
+                      aria-current={active ? 'page' : undefined}
+                      title={compact ? tool.label : undefined}
+                      data-tooltip={compact ? tool.label : undefined}
+                      className={linkClass}
+                      onClick={closeMenu}
+                    >
+                      <Icon size={compact ? 18 : 15} className="shrink-0" aria-hidden="true" />
+                      {!compact && <span className="truncate">{tool.label}</span>}
+                      {compact && <span className="sr-only">{tool.label}</span>}
+                    </Link>
+                  </li>
+                )
+              })}
+            </ul>
+          </div>
+        )}
       </nav>
     )
   }

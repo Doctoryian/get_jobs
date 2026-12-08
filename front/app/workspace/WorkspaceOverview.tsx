@@ -249,10 +249,10 @@ export function ChannelDirectory({ demo }: { demo: boolean }) {
       </div>
       <ul className="ws-tool-list">
         <li><Link href={toolHref('/ai-config', 'channels')} prefetch={false}>
-          <span><Bot size={17} aria-hidden="true" />AI 与通知</span><ArrowRight size={17} aria-hidden="true" />
+          <span><Bot size={17} aria-hidden="true" />AI 与通知（推荐统一入口）</span><ArrowRight size={17} aria-hidden="true" />
         </Link></li>
         <li><Link href={toolHref('/env-config', 'channels')} prefetch={false}>
-          <span><Radio size={17} aria-hidden="true" />环境配置</span><ArrowRight size={17} aria-hidden="true" />
+          <span><Radio size={17} aria-hidden="true" />环境配置（旧版兼容）</span><ArrowRight size={17} aria-hidden="true" />
         </Link></li>
       </ul>
     </section>
