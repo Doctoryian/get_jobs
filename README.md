@@ -30,12 +30,12 @@
 
 ## 📌 项目定位与两种使用方式
 
-Get Jobs 同时提供面向日常求职整理的 **Windows 桌面版**，以及包含多平台辅助能力的 **源码本机完整版**：
+Get Jobs 同时提供开箱即用的 **Windows x64 全功能桌面安装包**，以及面向开发者自定义的 **源码本机运行方式**：
 
 | 使用方式 | 适合人群 | 核心能力 | 数据与网络边界 |
 | --- | --- | --- | --- |
-| **Windows x64 桌面版**（推荐） | 专注岗位筛选、简历版本管理、AI/消息通知配置与人工投递跟进 | 独立运行（内置 Eclipse Temurin JDK 21 与纯 Java PDFBox，免配 Java/Node/Python）、个人求职工作台、PDF/长图 PNG 简历本机导入、AI 与微信/飞书多渠道通知配置、系统托盘与公开更新提醒、桌面+开始菜单图标 | 仅监听 `127.0.0.1`，数据存于 `%LOCALAPPDATA%\GetJob\workspace.db` 与浏览器本地；**不包含自动投递，不外传求职资料** |
-| **源码本机完整版** | 需要使用工作台 + BOSS 直聘 / 猎聘 / 前程无忧 / 智联招聘本地辅助配置与多渠道通知 | 完整个人求职工作台 + 四平台本地辅助配置与岗位分析 + 统一多渠道通知 + 保守安全频控护栏 | 仅监听 `127.0.0.1`，SQLite 保存在 `db/getjobs.db`，受本地访问码与 SSRF 白名单保护 |
+| **Windows x64 全功能桌面安装包**（推荐 · `v2.4.3`） | 一键安装、免配 JDK/Python，开箱使用全部工作台与四平台辅助能力 | 内置 Eclipse Temurin JDK 21、纯 Java PDFBox 3.0.4 与 Patchright 驱动；提供自绘圆角桌面控制中心（秒开窗口、三态托盘、策略微调条、64KB 实时日志抽屉）、跨平台候选总池与漏斗分析、交互式 AI 求职助理、多渠道通知与类人防风控护栏 | 仅监听 `127.0.0.1:9527`，全部个人数据独立保存在 `%APPDATA%\GetJob`（升级/卸载不覆盖），安装包绝对零个人数据泄漏 |
+| **源码本机运行** | 需要二次开发、运行单元测试或定制脚本的开发者 | 完整源码（Java 21 + Spring Boot 3.5 + Next.js 16 + React 19 + Patchright）及 16 套后端测试、58 项前端工作台测试 | 仅监听 `127.0.0.1`，SQLite 保存在 `db/getjobs.db`，受本地访问码与 SSRF 白名单保护 |
 
 ---
 
@@ -75,18 +75,20 @@ Get Jobs 同时提供面向日常求职整理的 **Windows 桌面版**，以及�
 
 ---
 
-## 📦 方式一：下载 Windows x64 桌面安装包（推荐）
+## 📦 方式一：下载 Windows x64 全功能桌面安装包（推荐）
 
-前往 [Releases 页面](https://github.com/Doctoryian/get_jobs/releases) 下载最新 Windows x64 预发行安装包（当前公开版本为 `v2.0.7-trial`）：
+前往 [Releases 页面](https://github.com/Doctoryian/get_jobs/releases) 下载最新 Windows x64 安装包（当前最新版本为 **`v2.4.3`**）：
 
-1. 下载 `GetJob-<version>-windows-x64-trial.msi`（或便携包 ZIP）并核对发行说明中的 SHA-256 校验值。
-2. 安装后从**桌面图标**或开始菜单「Get Job → GetJob」启动（无需单独安装 Java、Node.js 或 Python），启动窗口会显示本机访问地址与当次访问码。
-3. 浏览器自动打开工作台后，可在左侧「渠道与通知 → AI 与通知」中直接配置 AI 模型与微信 ClawBot / 飞书 / 企业微信通知，或在右上角进入 **应用设置**（输入访问码解锁）：
-   - **通用**：配置关闭窗口时退出或最小化到系统托盘。
-   - **更新**：支持手动检查或开启每 6 小时静默提醒（默认关闭）。仅向 `Doctoryian/get_jobs` GitHub Releases 公开接口查询新版本，不发送任何个人资料，也不会自动下载或静默安装。
-4. 个人原件与确认版本存于 `%LOCALAPPDATA%\GetJob\workspace.db`，卸载升级不会覆盖用户资料目录；升级前建议通过工作台导出 JSON 备份。
+1. 下载 `GetJob-2.4.3-full-windows-x64.msi` 并核对发行说明中的 SHA-256 校验值。
+2. 安装后从**桌面图标**或开始菜单「Get Job → GetJob」启动（内置 JDK 21 与纯 Java PDFBox，无需单独安装 Java 或 Python；启动后 0.5 秒内弹出深墨绿控制中心，点击页面入口自动复制本地访问码）。
+3. 可直接从桌面控制中心或浏览器访问 `http://127.0.0.1:9527/`：
+   - **候选总池（`/candidates`）**：统一查看四平台抓岗与 AI 0–100 打分、福利/红旗标签，支持勾选跨平台定向投递、一键转入工作台进度与防注入 CSV/Markdown 导出。
+   - **AI 求职助理（`/assistant`）**：基于真实简历与目标 JD 进行单岗定向改简历、HR 3 风格回复起草与 STAR 模拟面试。
+   - **AI 与微信通知（`/ai-config`）**：配置 DeepSeek / OpenAI 等兼容模型、夜间勿扰时段、微信 ClawBot 扫码绑定与本人白名单遥控指令。
+   - **托盘与关窗策略**：支持最小化到系统托盘后台执行每日定时抓岗/定量计划，三态托盘色点直观区分空闲（绿）、运行中（橙）与需人工接管告警（红）。
+4. 全部个人数据（数据库、Cookie、上传简历、访问码、偏好与日志）独立保存在 `%APPDATA%\GetJob`，**覆盖升级或卸载程序均不会丢失个人数据**；升级前仍建议通过工作台导出 JSON 备份。
 
-> ⚠️ 当前桌面试用版为未签名的非商业预发行版，Windows SmartScreen 可能会提示未知发布者，请先核对 Release 页提供的 SHA-256 校验值后再安装。更多细节见 [doc/workspace.md](doc/workspace.md)。
+> ⚠️ 当前 Windows 安装包为未做 Authenticode 签名的非商业免费版，Windows SmartScreen 可能会提示未知发布者，请先核对 Release 页提供的 SHA-256 校验值后再安装。更多细节见 [doc/workspace.md](doc/workspace.md) 与 [doc/更新日志.md](doc/%E6%9B%B4%E6%96%B0%E6%97%A5%E5%BF%97.md)。
 
 ---
 
@@ -174,23 +176,19 @@ if ($LASTEXITCODE -eq 0) { $env:GETJOBS_RESUME_PYTHON = $pdfPython }
 项目内置完整离线回归验证套件（在已具备本地 Gradle / pnpm 缓存的 Windows 环境中可直接运行）：
 
 ```powershell
-# 1. 后端 7 套离线集成/守卫测试 + 打包构建
-.\gradlew.bat --offline --no-daemon testArchitectureGuard testLocalAccess testResumeImport testLocalPreview testResumeAdvice testDesktopReleaseCheck testDesktopSettings bootJar
-
-# 2. 前端类型检查、ESLint、工作台单元测试与静态导出
+# 1. 前端工作台单元测试（58项）、类型检查、18页静态导出与资源同步
 Push-Location front
-npx tsc --noEmit
-npm run lint
 npm run test:workspace
+npx tsc --noEmit
 npm run build
 node scripts/copy-dist.mjs
 Pop-Location
 
-# 3. 端到端 Playwright 工作台浏览器回归（30 项）
-python front/tests/workspace-browser.py
+# 2. 后端全量测试套件（16套含架构守卫/风控/类人节律/ClawBot自愈）与全功能桌面 BootJar
+.\gradlew.bat test fullDesktopBootJar --rerun-tasks -x buildFrontend
 
-# 4. 构建 Windows x64 桌面便携包（输出至 build/desktop/portable/）
-.\gradlew.bat --offline --no-daemon desktopPortableZip '-PdesktopPackageVersion=2.0.7'
+# 3. 如需同时构建轻量化纯工作台便携包（输出至 build/desktop/portable/）
+.\gradlew.bat --offline --no-daemon desktopPortableZip '-PdesktopPackageVersion=2.4.3'
 ```
 
 ---

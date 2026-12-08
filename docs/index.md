@@ -5,7 +5,7 @@ layout: home
 hero:
   name: "Get Jobs"
   text: "个人求职工作台与本地求职助手"
-  tagline: "先决定是否值得投，再有节奏地投递与跟进<br>Windows 桌面独立版 · 同司同类拒投过滤 · 多渠道统一通知"
+  tagline: "先决定是否值得投，再有节奏地投递与跟进<br>v2.4.3 全功能桌面控制中心 · 候选总池与 AI 求职助理 · 类人防风控节律"
   actions:
     - theme: brand
       text: 📦 下载 Windows 桌面版
@@ -15,24 +15,24 @@ hero:
       link: https://github.com/Doctoryian/get_jobs
 
 features:
-  - icon: 💼
-    title: 个人求职工作台
-    details: 离线可用「体验示例」，覆盖今日必跟进、岗位雷达、PDF/图片简历识别导入、人工投递留痕与近 7 天复盘，不自动投递。
-  - icon: 🚫
-    title: 同司同类拒投自动跳过
-    details: 工作台与后端四平台双端联动，某公司某类岗位被拒后自动跳过同公司同类型其他岗位，避免重复投递与无效沟通。
-  - icon: 📢
-    title: 统一多渠道消息通知
-    details: 支持微信 ClawBot（iLink 扫码 / 网关）、飞书应用机器人、飞书群机器人与企业微信群机器人，支持 AI 汇总改写与降级原文发送。
+  - icon: 🎯
+    title: 跨平台候选总池与漏斗分析
+    details: 统一汇总 BOSS、猎聘、51job、智联抓岗与 AI 0–100 证据流打分，内置 0-Token 福利/红旗标签、多简历自动路由、勾选定向投递与防注入 CSV/MD 导出。
+  - icon: 🤖
+    title: 交互式 AI 求职助理
+    details: 内置单岗定向改简历（强零编造护栏）、HR 3 风格高情商回复起草器与 AI 模拟面试官（5 道追问题 + STAR 法则点评）。
   - icon: 🛡️
-    title: 安全分层与保守护栏
-    details: 本机回环绑定、本地访问码、SSRF 白名单、SQL 全量下沉 Mapper 与自动化防注入守卫，遇验证码自动暂停通知人工接管。
+    title: 类人防风控节律与安全护栏
+    details: 安全工作时段、持久化 1 小时滑动配额、AI 故障保守跳过、正偏态阅读停顿、周期性休整与自然分段打招呼，遇验证自动暂停并通知人工接管。
+  - icon: 📢
+    title: 统一多渠道通知与微信遥控
+    details: 支持微信 ClawBot（iLink 扫码自动续期 + 本人白名单遥控指令）、飞书应用/群机器人与企业微信，支持夜间勿扰与告警穿透。
   - icon: 🖥️
-    title: Windows x64 独立桌面包
-    details: 内置 JDK 21 运行时与系统托盘常驻，支持公开查更提醒（不传求职资料、不自动安装），数据独立保存在本机目录。
-  - icon: 💾
-    title: 本机数据持久化
-    details: 基于 SQLite WAL 模式存储配置、简历确认版与投递记录，所有求职资料保留在本机，支持 JSON 备份迁移。
+    title: Windows x64 全功能桌面控制中心
+    details: 内置 JDK 21 与纯 Java PDFBox，单窗口秒开、自绘圆角弹窗、三态托盘图标与 64KB 实时日志抽屉；数据独立保存在 %APPDATA%\GetJob。
+  - icon: 💼
+    title: 个人求职工作台与简历核对
+    details: 覆盖今日必跟进、岗位雷达、PDF/长图 PNG 简历本机 OCR 导入、同司同类拒投过滤、人工投递留痕与近 7 天复盘。
 ---
 
 <div style="text-align: center; margin-top: 2rem;">

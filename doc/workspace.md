@@ -21,7 +21,11 @@
 开发者复现：构建机需要 JDK 21、Node 和已安装的前端依赖。从仓库根目录执行：
 
 ~~~powershell
-.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.0.7'
+# 构建全功能桌面 BootJar（含桌面控制中心、候选总池与 AI 助理）
+.\gradlew.bat fullDesktopBootJar
+
+# 或构建轻量化纯工作台便携包（不含招聘平台页面）
+.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.4.3'
 ~~~
 
 Gradle 会生成桌面专用前端，不复用普通 Web 导出。
