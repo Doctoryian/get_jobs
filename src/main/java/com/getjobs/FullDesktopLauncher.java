@@ -100,7 +100,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
- * Get Job 全功能 Windows 桌面控制中心（v2.5.0）：
+ * Get Job 全功能 Windows 桌面控制中心（v2.5.1）：
  * - 单窗口秒开（<0.5s 立即显示），重复双击静默唤起已有窗口（零干扰弹窗）；
  * - 零原生 JOptionPane：关闭/退出/报错/风控人工接管全部使用与深墨绿主界面统一的自绘圆角 FlatDialog + 柔和遮罩；
  * - 自定义现代扁平托盘右键菜单 + 三态色点动态托盘图标（青绿空闲 / 橙色运行 / 红色人工接管告警）；
@@ -202,7 +202,7 @@ public final class FullDesktopLauncher {
             int port = resolvePort();
             String accessCode = resolveAccessCode(dataDir);
             URI homeUrl = URI.create("http://127.0.0.1:" + port + "/");
-            String version = System.getProperty("getjobs.desktop.version", "2.5.0");
+            String version = System.getProperty("getjobs.desktop.version", "2.5.1");
 
             AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
             AtomicReference<ControlWindow> windowRef = new AtomicReference<>();

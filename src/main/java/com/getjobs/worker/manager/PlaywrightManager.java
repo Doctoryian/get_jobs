@@ -123,8 +123,48 @@ public class PlaywrightManager {
     // Boss 登录态 Cookie：出现任意一个即视为已登录
     private static final Set<String> BOSS_LOGIN_COOKIES = Set.of("bst", "wt2", "zp_at", "geek_zp_token");
 
-    // 持久化上下文的用户数据目录，登录态直接落在这里
-    private static final Path USER_DATA_DIR = Paths.get(System.getProperty("user.dir"), "browser-data");
+    // 浏览器通道策略：默认 auto（优先本机 Chrome，未安装或启动失败时自动回退 Windows 自带 msedge），
+    // 可通过 -Dgetjobs.browser.channel=chrome|msedge|auto 显式覆盖。
+    private static final String CONFIGURED_BROWSER_CHANNEL =
+            System.getProperty("getjobs.browser.channel", "auto").trim().toLowerCase(Locale.ROOT);
+    private volatile String activeBrowserChannel = "chrome";
+
+    /**
+     * 解析浏览器启动通道候选顺序：
+     * - auto / 空值：优先 chrome（兼容全部既有用户），失败时自动回退系统自带 msedge；
+     * - chrome / msedge / edge：严格使用用户指定通道。
+     */
+    public static List<String> resolveCandidateChannels(String configured) {
+        String norm = configured == null ? "auto" : configured.trim().toLowerCase(Locale.ROOT);
+        if (norm.isEmpty() || "auto".equals(norm)) {
+            return List.of("chrome", "msedge");
+        }
+        if ("edge".equals(norm) || "msedge".equals(norm)) {
+            return List.of("msedge");
+        }
+        if ("chrome".equals(norm)) {
+            return List.of("chrome");
+        }
+        return List.of(norm, "msedge");
+    }
+
+    /**
+     * 按浏览器通道隔离持久化 Profile 目录：
+     * - chrome 保持原有 browser-data（100% 兼容老用户已保存登录态）；
+     * - msedge 使用独立 browser-data-msedge，避免因 Chromium 版本差异报「配置文件来自较新版本」启动失败；
+     * - 若显式传了 -Dgetjobs.browser.profileDir，则尊重用户自定义目录名。
+     */
+    public static Path resolveProfileDir(Path baseDir, String channel, String customProfileDir) {
+        Path root = baseDir != null ? baseDir : Paths.get(System.getProperty("user.dir"));
+        if (customProfileDir != null && !customProfileDir.isBlank()) {
+            return root.resolve(customProfileDir.trim());
+        }
+        String ch = channel == null ? "chrome" : channel.trim().toLowerCase(Locale.ROOT);
+        if (ch.isEmpty() || "chrome".equals(ch)) {
+            return root.resolve("browser-data");
+        }
+        return root.resolve("browser-data-" + ch);
+    }
 
     // 平台URL常量
     private static final String BOSS_URL = "https://www.zhipin.com";
@@ -245,8 +285,11 @@ public class PlaywrightManager {
      * 永远不返回而且连超时都不触发，整个初始化线程焊死。
      * 除了命令行标志，这里再把 Preferences 里的退出状态直接改掉。
      */
-    private void sanitizeProfileExitState() {
-        Path preferences = USER_DATA_DIR.resolve("Default").resolve("Preferences");
+    private void sanitizeProfileExitState(Path profileDir) {
+        if (profileDir == null) {
+            return;
+        }
+        Path preferences = profileDir.resolve("Default").resolve("Preferences");
         if (!Files.isRegularFile(preferences)) {
             return;
         }
@@ -366,49 +409,79 @@ public class PlaywrightManager {
             playwright = createPlaywright();
             log.info("✓ Playwright引擎已启动 (driver: {})", describeDriver());
 
-            // 清掉上次的"崩溃退出"标记，双保险（命令行标志偶尔不生效）
-            sanitizeProfileExitState();
+            // 依次尝试候选浏览器通道（默认优先 Chrome，未安装或启动失败时自动回退系统自带 msedge），
+            // 并按通道隔离持久化 Profile 目录（chrome -> browser-data，msedge -> browser-data-msedge）。
+            List<String> channels = resolveCandidateChannels(CONFIGURED_BROWSER_CHANNEL);
+            Path baseDir = Paths.get(System.getProperty("user.dir"));
+            String customProfile = System.getProperty("getjobs.browser.profileDir");
+            List<String> browserArgs = List.of(
+                    "--window-size=1366,860",
+                    // Patchright 会加 --disable-blink-features=AutomationControlled，
+                    // Chrome/Edge 因此弹"不受支持的命令行标记"黄条，用 --test-type 抑制
+                    "--test-type",
+                    // 上次非正常退出（IDEA 停止按钮、崩溃、kill）后，浏览器会弹
+                    // "要恢复页面吗？"模态框。那个框会挂起所有 CDP 页面操作，
+                    // 表现为 navigate 永远不返回、连超时都不触发，整个初始化焊死。
+                    "--disable-session-crashed-bubble",
+                    "--hide-crash-restore-bubble",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    // 强制直连，不走系统代理（代理出口 IP 更容易被风控标记）
+                    "--no-proxy-server",
+                    "--proxy-bypass-list=*",
+                    // 把 navigator.webdriver 压成 false。
+                    // patchright 的 driver 会自动加这个标志，但它的超时机制是坏的
+                    // （navigate/isVisible/waitForLoadState 的 timeout 全部失效，
+                    // 会把线程无限期挂死）；用官方 driver 就得自己加。
+                    "--disable-blink-features=AutomationControlled"
+            );
 
-            // 用持久化上下文启动：Patchright 官方明确要求用 launchPersistentContext，
-            // 而不是 launch() + newContext()。登录态直接落盘到 USER_DATA_DIR。
-            context = playwright.chromium().launchPersistentContext(USER_DATA_DIR,
-                    new BrowserType.LaunchPersistentContextOptions()
-                            .setChannel("chrome")   // 用本机真实 Chrome，而不是 Chromium
-                            .setHeadless(false)     // 无头必被检测
-                            .setSlowMo(50)          // 放慢操作速度，便于调试
-                            .setViewportSize(null)  // 不锁视口，用窗口实际大小
-                            .setChromiumSandbox(true) // 不加 --no-sandbox：它本身就是自动化特征
-                            .setArgs(List.of(
-                                    "--window-size=1366,860",
-                                    // Patchright 会加 --disable-blink-features=AutomationControlled，
-                                    // Chrome 因此弹"不受支持的命令行标记"黄条，用 --test-type 抑制
-                                    "--test-type",
-                                    // 上次非正常退出（IDEA 停止按钮、崩溃、kill）后，Chrome 会弹
-                                    // "要恢复页面吗？"模态框。那个框会挂起所有 CDP 页面操作，
-                                    // 表现为 navigate 永远不返回、连超时都不触发，整个初始化焊死。
-                                    "--disable-session-crashed-bubble",
-                                    "--hide-crash-restore-bubble",
-                                    "--no-first-run",
-                                    "--no-default-browser-check",
-                                    // 强制直连，不走系统代理（代理出口 IP 更容易被风控标记）
-                                    "--no-proxy-server",
-                                    "--proxy-bypass-list=*",
-                                    // 把 navigator.webdriver 压成 false。
-                                    // patchright 的 driver 会自动加这个标志，但它的超时机制是坏的
-                                    // （navigate/isVisible/waitForLoadState 的 timeout 全部失效，
-                                    // 会把线程无限期挂死）；用官方 driver 就得自己加。
-                                    "--disable-blink-features=AutomationControlled"
-                            )));
+            Path launchedProfileDir = null;
+            RuntimeException lastLaunchError = null;
+            for (int cIdx = 0; cIdx < channels.size(); cIdx++) {
+                String channel = channels.get(cIdx);
+                Path profileDir = resolveProfileDir(baseDir, channel, customProfile);
+                // 清掉上次的"崩溃退出"标记，双保险（命令行标志偶尔不生效）
+                sanitizeProfileExitState(profileDir);
+                try {
+                    initStageText = "正在启动受控 " + ("msedge".equals(channel) ? "Edge" : "Chrome") + " 浏览器 (1/5)…";
+                    // 用持久化上下文启动：Patchright 官方明确要求用 launchPersistentContext，
+                    // 而不是 launch() + newContext()。登录态直接落盘到 profileDir。
+                    context = playwright.chromium().launchPersistentContext(profileDir,
+                            new BrowserType.LaunchPersistentContextOptions()
+                                    .setChannel(channel)    // 使用本机真实 Chrome / Edge，而不是 Chromium
+                                    .setHeadless(false)     // 无头必被检测
+                                    .setSlowMo(50)          // 放慢操作速度，便于调试
+                                    .setViewportSize(null)  // 不锁视口，用窗口实际大小
+                                    .setChromiumSandbox(true) // 不加 --no-sandbox：它本身就是自动化特征
+                                    .setArgs(browserArgs));
+                    activeBrowserChannel = channel;
+                    launchedProfileDir = profileDir;
+                    lastLaunchError = null;
+                    break;
+                } catch (RuntimeException launchEx) {
+                    lastLaunchError = launchEx;
+                    if (cIdx + 1 < channels.size()) {
+                        log.warn("受控浏览器通道 [{}] 启动失败，自动回退尝试 [{}]：{}",
+                                channel, channels.get(cIdx + 1), launchEx.getMessage());
+                    }
+                }
+            }
+            if (context == null) {
+                throw lastLaunchError != null
+                        ? lastLaunchError
+                        : new IllegalStateException("未找到可用的本机 Chrome 或 Microsoft Edge 浏览器");
+            }
             // 刻意不设置 UserAgent：伪造 UA 只改字符串，改不了 navigator.platform 和
             // navigator.userAgentData，反而制造出"UA 说 Mac、platform 说 Win32"这种致命矛盾。
             browserClosed = false;
-            // 浏览器一旦关闭（手动关窗口 / Chrome 崩溃）立刻置位，
+            // 浏览器一旦关闭（手动关窗口 / 浏览器崩溃）立刻置位，
             // 让 isInitialized() 变 false，后续操作走重新初始化而不是一路 TargetClosedError
             context.onClose(closed -> {
                 browserClosed = true;
                 log.warn("检测到浏览器已关闭，下次操作会自动重新初始化");
             });
-            log.info("✓ Chrome已启动（持久化上下文: {}）", USER_DATA_DIR);
+            log.info("✓ 受控浏览器已启动（channel: {}, 持久化上下文: {}）", activeBrowserChannel, launchedProfileDir);
             log.info("✓ BrowserContext已创建（所有平台共享）");
 
             // 顺序创建所有Page（避免并发创建Page导致的竞态条件）

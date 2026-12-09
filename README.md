@@ -34,8 +34,8 @@ Get Jobs 同时提供开箱即用的 **Windows x64 全功能桌面安装包**，
 
 | 使用方式 | 适合人群 | 核心能力 | 数据与网络边界 |
 | --- | --- | --- | --- |
-| **Windows x64 全功能桌面安装包**（推荐 · `v2.5.0`） | 一键安装、免配 JDK/Python，开箱使用全部工作台与四平台辅助能力 | 内置 Eclipse Temurin JDK 21、纯 Java PDFBox 3.0.4 与 Patchright 驱动；提供自绘圆角桌面控制中心（秒开窗口、三态托盘、4 档护号/养号策略条、64KB 实时日志抽屉）、统一「全局策略与护号中心」、BOSS 点击前 DOM 预过滤与跨轮详情点击上限、跨平台候选总池、交互式 AI 求职助理与异步多渠道通知 | 仅监听 `127.0.0.1:9527`，全部个人数据独立保存在 `%APPDATA%\GetJob`（升级/卸载不覆盖），安装包绝对零个人数据泄漏 |
-| **源码本机运行** | 需要二次开发、运行单元测试或定制脚本的开发者 | 完整源码（Java 21 + Spring Boot 3.5 + Next.js 16 + React 19 + Patchright）及 17 套后端测试（69 项用例）、58 项前端工作台测试 | 仅监听 `127.0.0.1`，SQLite 保存在 `db/getjobs.db`，受本地访问码与 SSRF 白名单保护 |
+| **Windows x64 全功能桌面安装包**（推荐 · `v2.5.1`） | 一键安装、免配 JDK/Python，开箱使用全部工作台与四平台辅助能力 | 内置 Eclipse Temurin JDK 21、纯 Java PDFBox 3.0.4 与 Patchright 驱动；支持 Chrome / Edge 自动回退与分通道 Profile 隔离；提供自绘圆角桌面控制中心（4 档护号/养号策略条、64KB 日志抽屉）、统一「全局策略与护号中心」、BOSS 点击前 DOM 预过滤、跨平台候选总池、交互式 AI 求职助理与异步多渠道通知 | 仅监听 `127.0.0.1:9527`，全部个人数据独立保存在 `%APPDATA%\GetJob`（升级/卸载不覆盖），安装包绝对零个人数据泄漏 |
+| **源码本机运行** | 需要二次开发、运行单元测试或定制脚本的开发者 | 完整源码（Java 21 + Spring Boot 3.5 + Next.js 16 + React 19 + Patchright，内置脱敏 `db/getjobs.db.template` 与阿里云/Foojay 构建提速）及 18 套后端测试（71 项用例）、58 项前端工作台测试 | 仅监听 `127.0.0.1`，SQLite 保存在 `db/getjobs.db`，受本地访问码与 SSRF 白名单保护 |
 
 ---
 
@@ -81,10 +81,10 @@ Get Jobs 同时提供开箱即用的 **Windows x64 全功能桌面安装包**，
 
 ## 📦 方式一：下载 Windows x64 全功能桌面安装包（推荐）
 
-前往 [Releases 页面](https://github.com/Doctoryian/get_jobs/releases) 下载最新 Windows x64 安装包（当前最新版本为 **`v2.5.0`**）：
+前往 [Releases 页面](https://github.com/Doctoryian/get_jobs/releases) 下载最新 Windows x64 安装包（当前最新版本为 **`v2.5.1`**）：
 
-1. 下载 `GetJob-2.5.0-full-windows-x64.msi` 并核对发行说明中的 SHA-256 校验值。
-2. 安装后从**桌面图标**或开始菜单「Get Job → GetJob」启动（内置 JDK 21 与纯 Java PDFBox，无需单独安装 Java 或 Python；启动后 0.5 秒内弹出深墨绿控制中心，点击页面入口自动复制本地访问码；已安装 `v2.4.x` 的老用户可直接双击覆盖升级，个人数据完全保留）。
+1. 下载 `GetJob-2.5.1-full-windows-x64.msi` 并核对发行说明中的 SHA-256 校验值。
+2. 安装后从**桌面图标**或开始菜单「Get Job → GetJob」启动（内置 JDK 21 与纯 Java PDFBox，无需单独安装 Java 或 Python；优先使用本机 Chrome，未装 Chrome 时自动回退 Windows 自带 Microsoft Edge 并隔离 Profile；已安装 `v2.4.x`/`v2.5.0` 的老用户可直接双击覆盖升级，个人数据完全保留）。
 3. 可直接从桌面控制中心或浏览器访问 `http://127.0.0.1:9527/`：
    - **候选总池（`/candidates`）**：统一查看四平台抓岗与 AI 0–100 打分、福利/红旗标签，支持勾选跨平台定向投递、一键转入工作台进度与防注入 CSV/Markdown 导出。
    - **AI 求职助理（`/assistant`）**：基于真实简历与目标 JD 进行单岗定向改简历、HR 3 风格回复起草与 STAR 模拟面试。
@@ -111,9 +111,9 @@ git clone https://github.com/Doctoryian/get_jobs.git
 cd get_jobs
 ```
 
-### 第 2 步：准备空数据库文件（新用户必做）
+### 第 2 步：首次自动初始化空数据库（免手动下载模板）
 
-仓库不包含个人数据库文件。请准备带有基础表结构和下拉字典的 `db/getjobs.db`（可从 Release 下载 `getjobs.db.template` 并重命名为 `db/getjobs.db` 放入项目根目录 `db/` 下）。
+仓库不包含个人数据库文件，但已内置零个人数据泄漏的空模板 `db/getjobs.db.template`。运行 `.\start-local.ps1` 时，若检测到 `db/getjobs.db` 不存在会自动从 `db/getjobs.db.template` 复制创建（也可从 Release 单独下载）。
 
 - 首次启动且四平台配置、AI 内容与黑名单均为空时，程序会自动从 `src/main/resources/defaults/page-config.json` 初始化默认模板（不含任何 API 密钥、Cookie、个人简历或投递记录）。
 - **老用户升级切勿覆盖已有的 `db/getjobs.db`**，以免丢失已有配置、登录态与历史记录。
@@ -188,11 +188,11 @@ npm run build
 node scripts/copy-dist.mjs
 Pop-Location
 
-# 2. 后端全量测试套件（17套含架构守卫/风控/养号护栏/类人节律/ClawBot退避自愈）与全功能桌面 BootJar
+# 2. 后端全量测试套件（18套含架构守卫/风控/养号护栏/浏览器回退/ClawBot退避）与全功能桌面 BootJar
 .\gradlew.bat test fullDesktopBootJar --rerun-tasks -x buildFrontend
 
 # 3. 如需同时构建轻量化纯工作台便携包（输出至 build/desktop/portable/）
-.\gradlew.bat --offline --no-daemon desktopPortableZip '-PdesktopPackageVersion=2.5.0'
+.\gradlew.bat --offline --no-daemon desktopPortableZip '-PdesktopPackageVersion=2.5.1'
 ```
 
 ---

@@ -1,5 +1,12 @@
 # 📑 更新日志
 
+* 2026-12-09（`v2.5.1` Chrome/Edge 自动回退与 Profile 隔离、国内构建加速与开源合规完善）
+  1. 🌐 **Chrome / Edge 自动回退与分通道 Profile 隔离**：默认优先 Chrome，未安装 Chrome 时自动回退系统自带 Microsoft Edge，并隔离 `browser-data-msedge` 目录避免 Chromium Profile 版本冲突（支持 `-Dgetjobs.browser.channel=chrome|msedge`）。
+  2. ⚡ **国内构建加速与 IPv4 优先**：`settings.gradle` / `build.gradle.kts` 接入阿里云镜像优先与 `foojay` 自动 JDK 解析；`gradle.properties` 移除硬编码代理并默认 IPv4 优先。
+  3. 📄 **开源 `NOTICE` 与模板库内置**：新增标准 PolyForm 1.0.0 `NOTICE` 声明，仓库内置脱敏 `db/getjobs.db.template` 并由 `start-local.ps1` 首次自动初始化。
+
+---
+
 * 2026-12-09（`v2.5.0` BOSS 深度减噪防风控重构、养号恢复期护栏与前端策略架构去重）
   1. 🛡️ **BOSS 点击前 DOM 预过滤 + 分段按需加载**：左侧卡片先筛外包/黑名单/超薪资/实习/已投，命中免点 `detail.json`（预计减少 75%–85% 无效详情请求），取消一口气滚完 300 条行为并按档位限制单关键词详情上限。
   2. 🚨 **详情异常与页内验证即时熔断**：详情超时收紧至 12s，捕获页面跳转验证页、`navigated away`、页内滑块浮层或连续异常 2 次立即暂停提醒人工接管；优先自然点击弹出详情标签页。

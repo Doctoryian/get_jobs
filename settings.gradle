@@ -1,2 +1,15 @@
+// Prefer Aliyun Gradle plugin mirror for faster China builds, with official Portal fallback.
+pluginManagement {
+    repositories {
+        maven { url = uri('https://maven.aliyun.com/repository/gradle-plugin') }
+        gradlePluginPortal()
+    }
+}
+
+// Allow Gradle to auto-provision JDK 21 toolchains when not pre-installed locally.
+plugins {
+    id 'org.gradle.toolchains.foojay-resolver-convention' version '1.0.0'
+}
+
 // Project identity: keep the Gradle name aligned with the repository name.
 rootProject.name = 'get_jobs'

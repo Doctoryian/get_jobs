@@ -55,8 +55,9 @@ chromedriver
 # 兼容旧版手动放置的图片简历，防止误提交个人文件
 /src/main/resources/resume*
 
-# Database files
-db/
+# Database files (keep sanitized empty template tracked; never commit live SQLite DB)
+db/*
+!db/getjobs.db.template
 *.db
 *.db-wal
 *.db-shm
@@ -72,8 +73,9 @@ __pycache__/
 
 # Gradle cache
 .gradle/
-# 持久化浏览器用户数据（含登录态，绝对不能提交）
+# 持久化浏览器用户数据（含登录态，绝对不能提交；含 Edge 等分通道目录）
 browser-data/
+browser-data-*/
 
 # 本地运行态日志、访问码、桌面偏好与临时构建备份（绝不能提交）
 logs/

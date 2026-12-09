@@ -25,7 +25,7 @@
 .\gradlew.bat fullDesktopBootJar
 
 # 或构建轻量化纯工作台便携包（不含招聘平台页面）
-.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.5.0'
+.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.5.1'
 ~~~
 
 Gradle 会生成桌面专用前端，不复用普通 Web 导出。

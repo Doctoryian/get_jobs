@@ -24,7 +24,12 @@ if ($env:JAVA_TOOL_OPTIONS -notmatch 'jdk.net.unixdomain.tmpdir') {
     $env:JAVA_TOOL_OPTIONS = "$env:JAVA_TOOL_OPTIONS -Djdk.net.unixdomain.tmpdir=$env:SystemRoot\Temp".Trim()
 }
 if (-not (Test-Path 'db/getjobs.db')) {
-    throw 'Missing db/getjobs.db. Download getjobs.db.template from Releases and rename it; see README.'
+    if (Test-Path 'db/getjobs.db.template') {
+        Copy-Item -LiteralPath 'db/getjobs.db.template' -Destination 'db/getjobs.db'
+        Write-Host '[INFO] Created db/getjobs.db from sanitized db/getjobs.db.template.'
+    } else {
+        throw 'Missing db/getjobs.db and db/getjobs.db.template. Download getjobs.db.template from Releases; see README.'
+    }
 }
 & ./gradlew.bat bootRun @args
 exit $LASTEXITCODE

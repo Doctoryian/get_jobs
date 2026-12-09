@@ -5,7 +5,7 @@ layout: home
 hero:
   name: "Get Jobs"
   text: "个人求职工作台与本地求职助手"
-  tagline: "先决定是否值得投，再有节奏地投递与跟进<br>v2.5.0 BOSS 深度减噪防风控 · 养号恢复期护栏 · 全局策略与护号中心"
+  tagline: "先决定是否值得投，再有节奏地投递与跟进<br>v2.5.1 BOSS 深度减噪防风控 · 养号恢复期护栏 · Chrome/Edge 零门槛自动回退"
   actions:
     - theme: brand
       text: 📦 下载 Windows 桌面版
