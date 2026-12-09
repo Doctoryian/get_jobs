@@ -16,8 +16,10 @@ export const workspaceViews = {
   pipeline: { label: '求职进度', description: '按阶段回顾机会，优先处理到期和逾期的跟进。', icon: CalendarClock, section: '个人求职' },
   materials: { label: '简历材料', description: '整理可核实的经历，为目标岗位准备相应的简历版本。', icon: FileText, section: '个人求职' },
   channels: {
-    label: '渠道与通知',
-    description: DESKTOP_WORKSPACE ? '配置本机 AI 服务与微信/飞书消息通知，也可管理本机岗位历史导入。' : '按需打开招聘平台工具，或设置 AI 和消息通知。',
+    label: DESKTOP_WORKSPACE ? '渠道与通知' : '全局策略与护号',
+    description: DESKTOP_WORKSPACE
+      ? '配置本机 AI 服务与微信/飞书消息通知，也可管理本机岗位历史导入。'
+      : '统一管理四平台共享的绑定简历、AI 分数门槛、养号护号节奏与每日定时定量；各平台专属设置请从左侧导航直达。',
     icon: Settings2,
     section: '工作台设置',
   },

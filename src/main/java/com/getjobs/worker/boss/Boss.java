@@ -367,134 +367,145 @@ public class Boss {
             // 进列表页 + 等列表渲染，整段带重试
             openJobListWithRetry(keyword, url, cityCode);
 
-            // 1. 基于 footer 出现滚动到底，确保加载全部岗位
-            int lastCount = -1;
-            int stableTries = 0;
+            // 1. 分段按需浏览 + 点击前 DOM 预过滤（彻底取消“一口气滚完 300 条再顺序盲点 200 张卡片”的高风险行为）
+            int maxDetailClicksForKeyword = scanOnlyMode
+                    ? Math.min(
+                            (scanMaxJobsPerKeyword != null && scanMaxJobsPerKeyword > 0 ? scanMaxJobsPerKeyword : 20),
+                            safetyGuard.getMaxCardsPerKeyword())
+                    : safetyGuard.getMaxCardsPerKeyword();
+            int maxDomScanForKeyword = Math.min(120, Math.max(maxDetailClicksForKeyword * 2, 40));
+            int detailClicksInKeyword = 0;
+            int preFilteredInKeyword = 0;
+            int cardIdx = 0;
             int staleHits = 0;
-            // 上限 300 轮：原来写的是 5000，而且 stableTries 只触发强制触底、从不退出循环，
-            // 一旦 footer 选择器匹配不到就会空转几千轮，每轮一次 evaluate + count，
-            // 能把 playwright 线程占死几十分钟 —— 整个应用跟着卡住、投递任务也永远结束不了。
-            boolean loadedAll = false;
-            for (int i = 0; i < 300; i++) {
-                // 停止检查：滚动加载过程中也要及时响应
-                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                    progressCallback.accept("用户取消投递", 0, 0);
+
+            log.info("【{}】开始分段护号浏览（本词详情上限 {} 次，列表预检上限 {} 条，模式：{}）",
+                    keyword, maxDetailClicksForKeyword, maxDomScanForKeyword, safetyGuard.getPreset().label);
+
+            while (cardIdx < maxDomScanForKeyword && detailClicksInKeyword < maxDetailClicksForKeyword) {
+                if (isStopRequested()) {
+                    if (progressCallback != null) progressCallback.accept("用户取消投递", detailClicksInKeyword, maxDetailClicksForKeyword);
                     return;
                 }
-                // 滚动加载期间 Boss 会频繁增删 frame，Playwright 派发这些事件时可能
-                // 引用到已销毁的 frame（Object doesn't exist: frame@...），异常会顺着
-                // 当时在飞的那个调用抛出来。这类异常和调用本身无关，跳过这一轮继续滚就行。
-                try {
-                    // footer 可见不能立刻就当作"加载完了"：窗口最大化时首屏很短，
-                    // 第一轮 footer 就是可见的，会导致只拿到首屏 15 个岗位就退出
-                    // （实测同样的搜索条件，正常滚完是 300 个）。
-                    // 必须先滚一段、并且连着几轮没有新增岗位，footer 才算数。
-                    boolean footerVisible = false;
-                    Locator footer = page.locator("div#footer, #footer");
-                    if (footer.count() > 0 && footer.first().isVisible()) {
-                        footerVisible = true;
-                    }
-                    if (footerVisible && stableTries >= 2) {
-                        log.info("【{}】已滚动到底部且连续 {} 轮无新增，判定加载完毕", keyword, stableTries);
-                        loadedAll = true;
-                        break;
-                    }
-                    // 按视口高度渐进滚动触发懒加载，并加入类人浏览间隔防止高频滚动刷接口
-                    page.evaluate("() => window.scrollBy({top: Math.floor(window.innerHeight * 1.15), behavior: 'smooth'})");
-                    com.getjobs.worker.common.HumanBehaviorPacer.lazyLoadScrollPause(safetyGuard.getPreset(), this::isStopRequested);
-
-                    // 获取卡片数量变化，判断是否需要强制触底
-                    Locator cardsProbe = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
-                    int currentCount = cardsProbe.count();
-                    if (scanOnlyMode && scanMaxJobsPerKeyword != null && scanMaxJobsPerKeyword > 0 && currentCount >= scanMaxJobsPerKeyword) {
-                        log.info("【{}】抓岗预览模式已加载 {} 条，达到单关键词上限({})，结束滚动", keyword, currentCount, scanMaxJobsPerKeyword);
-                        loadedAll = true;
-                        break;
-                    }
-                    if (currentCount == lastCount) {
-                        stableTries++;
-                    } else {
-                        stableTries = 0;
-                    }
-                    lastCount = currentCount;
-
-                    if (stableTries >= 3) { // 连续多次无新增，则强制触底一次
-                        page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)");
-                        // 触底不再等待，继续检测 footer 出现
-                    }
-                    // 强制触底之后仍然连着好几轮没有新岗位，就认定加载完了。
-                    // 不能只靠 footer —— Boss 有些版式根本没有 #footer，只等它就是死循环。
-                    if (stableTries >= 8) {
-                        log.info("【{}】连续 {} 轮没有新增岗位，判定已加载完毕", keyword, stableTries);
-                        loadedAll = true;
-                        break;
-                    }
-                } catch (Exception e) {
-                    if (!isStaleObjectError(e)) {
-                        throw e;
-                    }
-                    staleHits++;
-                    if (staleHits > 20) {
-                        log.warn("【{}】滚动期间反复出现失效对象异常({}次)，停止继续加载", keyword, staleHits);
-                        break;
-                    }
-                    PlaywrightUtil.sleep(1);
-                }
-            }
-            if (!loadedAll) {
-                log.warn("【{}】滚动到达 300 轮上限仍未确认加载完毕，按当前已加载的岗位继续", keyword);
-            }
-            // 统计最终岗位数量
-            int loadedCount = countJobCards();
-            log.info("【{}】岗位已全部加载，总数:{}", keyword, loadedCount);
-            progressCallback.accept("岗位加载完成：" + keyword, 0, loadedCount);
-
-            // 2. 回到页面顶部
-            page.evaluate("window.scrollTo(0, 0);");
-            PlaywrightUtil.sleep(1);
-
-            // 3. 逐个遍历所有岗位
-            Locator cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
-            int count = cards.count();
-            if (scanOnlyMode && scanMaxJobsPerKeyword != null && scanMaxJobsPerKeyword > 0) {
-                count = Math.min(count, scanMaxJobsPerKeyword);
-            }
-            for (int i = 0; i < count; i++) {
-                // 检查是否需要停止
-                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
-                    progressCallback.accept("用户取消投递", i, count);
+                if (safetyGuard.isTripped() || limitReached) {
                     return;
                 }
+                // 每次点击前先检查主列表页是否已被弹到验证/登录页或弹出滑块层
+                if (checkMainPageRiskAndTrip(keyword)) {
+                    return;
+                }
+                // 双维度配额：每轮/跨轮 1 小时详情点击上限 + 单次最长连续运行时长上限
+                com.getjobs.worker.common.DeliverySafetyGuard.CheckResult clickGuard = safetyGuard.checkBeforeCardClick();
+                if (clickGuard.shouldStopRun()) {
+                    log.warn("[Boss][护号收尾] {}", clickGuard.reason());
+                    limitReached = true;
+                    emitStatus(clickGuard.reason());
+                    return;
+                }
+
+                // 若当前下标已到已加载卡片末尾，按需温和向下滚动 1–2 屏加载下一批
+                int loadedCount = countJobCards();
+                if (cardIdx >= loadedCount) {
+                    boolean loadedMore = false;
+                    int noGrowthRounds = 0;
+                    for (int scrollTry = 0; scrollTry < 4; scrollTry++) {
+                        if (isStopRequested() || checkMainPageRiskAndTrip(keyword)) {
+                            return;
+                        }
+                        try {
+                            Locator footer = page.locator("div#footer, #footer");
+                            boolean footerVisible = footer.count() > 0 && footer.first().isVisible();
+                            if (footerVisible && noGrowthRounds >= 1) {
+                                break;
+                            }
+                            page.evaluate("() => window.scrollBy({top: Math.floor(window.innerHeight * 1.1), behavior: 'smooth'})");
+                            com.getjobs.worker.common.HumanBehaviorPacer.lazyLoadScrollPause(safetyGuard.getPreset(), this::isStopRequested);
+                            int nextCount = countJobCards();
+                            if (nextCount > loadedCount) {
+                                loadedCount = nextCount;
+                                loadedMore = true;
+                                break;
+                            }
+                            noGrowthRounds++;
+                        } catch (Exception e) {
+                            if (!isStaleObjectError(e)) {
+                                throw e;
+                            }
+                            staleHits++;
+                            if (staleHits > 15) {
+                                break;
+                            }
+                            PlaywrightUtil.sleep(1);
+                        }
+                    }
+                    if (!loadedMore && cardIdx >= countJobCards()) {
+                        log.info("【{}】列表已无更多可加载岗位（共预检 {} 条，点击详情 {} 次，预过滤免点击 {} 条）",
+                                keyword, cardIdx, detailClicksInKeyword, preFilteredInKeyword);
+                        break;
+                    }
+                }
+
+                int i = cardIdx++;
+                int count = Math.min(maxDomScanForKeyword, Math.max(countJobCards(), i + 1));
 
                 // 重新获取卡片，避免元素过期
-                cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
-                // 在点击卡片时同步等待岗位详情接口返回，随后解析并入库
+                Locator cards = page.locator("//ul[contains(@class, 'rec-job-list')]//li[contains(@class, 'job-card-box')]");
+                int visibleCardCount = cards.count();
+                if (i >= visibleCardCount) {
+                    break;
+                }
+                Locator currentCard = cards.nth(i);
+
+                // 点击前 DOM 预过滤：直接读左侧卡片标题/公司/薪资，明显外包/黑名单/超薪资/实习/已投直接跳过，不触发 detail.json！
+                CardPreview preview = readCardPreview(currentCard);
+                PreFilterDecision preDecision = evaluateCardPreFilter(preview, keyword);
+                if (preDecision != null) {
+                    preFilteredInKeyword++;
+                    log.info("[Boss][点击前预过滤] 免触发详情接口跳过 | {} | 公司：{} | 岗位：{} | 薪资：{}",
+                            preDecision.reason(),
+                            preview.companyName(),
+                            preview.jobName(),
+                            preview.salary());
+                    saveBossCandidate(keyword, preview.companyName(), preview.jobName(), preview.salary(),
+                            preview.location(), null, null, "", preDecision.score(), preDecision.decision(),
+                            "", preDecision.reason(), null, false);
+                    com.getjobs.worker.common.HumanBehaviorPacer.preFilterGlancePause(safetyGuard.getPreset(), this::isStopRequested);
+                    continue;
+                }
+
+                // 通过点击前预检，平滑移入视口并触发详情加载（显式 12 秒超时，拒绝 30 秒长挂盲等）
+                if (i > 1) {
+                    com.getjobs.worker.common.HumanBehaviorPacer.smoothScrollIntoView(page, currentCard, this::isStopRequested);
+                }
                 Response detailResp = null;
+                Page.WaitForResponseOptions detailWaitOpts = new Page.WaitForResponseOptions().setTimeout(12_000);
                 try {
-                    if (i == 0 && count > 1) {
+                    if (i == 0 && visibleCardCount > 1) {
                         // 第一个卡片默认展开不会触发请求：先切到第二个，再切回第一个，并在返回第一个时监听响应
                         final Locator secondCard = cards.nth(1);
                         secondCard.click();
-                        PlaywrightUtil.sleep(1);
+                        com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(900L, this::isStopRequested);
                         final Locator firstCard = cards.nth(0);
                         detailResp = page.waitForResponse(r -> {
                             try {
                                 return r.url() != null && r.url().contains("/wapi/zpgeek/job/detail.json")
                                         && "GET".equalsIgnoreCase(r.request().method());
                             } catch (Throwable ignore) { return false; }
-                        }, firstCard::click);
+                        }, detailWaitOpts, firstCard::click);
                     } else {
-                        final Locator cardToClick = cards.nth(i);
                         detailResp = page.waitForResponse(r -> {
                             try {
                                 return r.url() != null && r.url().contains("/wapi/zpgeek/job/detail.json")
                                         && "GET".equalsIgnoreCase(r.request().method());
                             } catch (Throwable ignore) { return false; }
-                        }, cardToClick::click);
+                        }, detailWaitOpts, currentCard::click);
                     }
-                } catch (Throwable ignore) {
+                } catch (Throwable clickEx) {
+                    log.debug("等待岗位详情响应异常 (index={}): {}", i, clickEx.getMessage());
                 }
-                PlaywrightUtil.sleep(1);
+                detailClicksInKeyword++;
+                safetyGuard.recordCardClick();
+                com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(750L, this::isStopRequested);
 
                 // 统一从请求返回的 JSON 中获取数据并做过滤
                 String jobName = null;
@@ -509,7 +520,18 @@ public class Boss {
                 String detailUrlHint = null;
 
                 if (detailResp == null) {
-                    log.warn("点击岗位卡片未收到详情响应，跳过当前卡片以免绕过黑名单与活跃度过滤 (index={})", i);
+                    log.warn("点击岗位卡片未收到详情响应，先核查风控状态再决定是否熔断 (index={})", i);
+                    if (checkMainPageRiskAndTrip(keyword)) {
+                        return;
+                    }
+                    if (safetyGuard.recordErrorAndCheckBreaker("BOSS直聘", "点击卡片连续未收到详情响应（疑似风控拦截或会话失效）",
+                            accountRiskService != null ? null : notificationService)) {
+                        if (accountRiskService != null) {
+                            accountRiskService.raiseHumanTakeoverAlert("BOSS直聘", safetyGuard.getTrippedReason());
+                        }
+                        emitStatus("[风控熔断] " + safetyGuard.getTrippedReason());
+                        return;
+                    }
                     continue;
                 }
                 try {
@@ -524,18 +546,34 @@ public class Boss {
                     org.json.JSONObject brand = zpData != null ? zpData.optJSONObject("brandComInfo") : null;
                     org.json.JSONObject boss = zpData != null ? zpData.optJSONObject("bossInfo") : null;
 
-                    if (jobInfo != null) {
-                        jobName = jobInfo.optString("jobName", "");
-                        jobSalary = jobInfo.optString("salaryDesc", "");
-                        String city = jobInfo.optString("locationName", "");
-                        String exp = jobInfo.optString("experienceName", "");
-                        String deg = jobInfo.optString("degreeName", "");
-                        if (!city.isEmpty()) tags.add(city);
-                        if (!exp.isEmpty()) tags.add(exp);
-                        if (!deg.isEmpty()) tags.add(deg);
-                        jobDesc = jobInfo.optString("postDescription", "");
-                        jobEncryptId = jobInfo.optString("encryptId", "");
+                    if (jobInfo == null) {
+                        log.warn("岗位详情 JSON 缺少 jobInfo（code={}），核查风控状态 (index={})", root.optInt("code", -1), i);
+                        if (checkMainPageRiskAndTrip(keyword)) {
+                            return;
+                        }
+                        if (safetyGuard.recordErrorAndCheckBreaker("BOSS直聘", "详情接口返回异常响应（code=" + root.optInt("code", -1) + "）",
+                                accountRiskService != null ? null : notificationService)) {
+                            if (accountRiskService != null) {
+                                accountRiskService.raiseHumanTakeoverAlert("BOSS直聘", safetyGuard.getTrippedReason());
+                            }
+                            emitStatus("[风控熔断] " + safetyGuard.getTrippedReason());
+                            return;
+                        }
+                        continue;
                     }
+                    safetyGuard.recordCardClickSuccess();
+
+                    jobName = jobInfo.optString("jobName", "");
+                    jobSalary = jobInfo.optString("salaryDesc", "");
+                    String city = jobInfo.optString("locationName", "");
+                    String exp = jobInfo.optString("experienceName", "");
+                    String deg = jobInfo.optString("degreeName", "");
+                    if (!city.isEmpty()) tags.add(city);
+                    if (!exp.isEmpty()) tags.add(exp);
+                    if (!deg.isEmpty()) tags.add(deg);
+                    jobDesc = jobInfo.optString("postDescription", "");
+                    jobEncryptId = jobInfo.optString("encryptId", "");
+
                     try {
                         Locator moreBtn = page.locator("a.more-job-btn");
                         if (moreBtn.count() > 0) {
@@ -559,7 +597,21 @@ public class Boss {
                         bossCompany = brand.optString("brandName", "");
                     }
                 } catch (Throwable e) {
-                    log.warn("点击卡片后解析岗位详情失败，跳过当前卡片以免绕过过滤：{}", e.getMessage());
+                    log.warn("点击卡片后解析岗位详情失败（优先核查页面是否已跳转验证页）：{}", e.getMessage());
+                    if (checkMainPageRiskAndTrip(keyword)) {
+                        return;
+                    }
+                    String errHint = e.getMessage() != null && e.getMessage().contains("navigated away")
+                            ? "页面发生异常跳转（疑似触发 Boss 安全验证）"
+                            : "岗位详情响应解析失败";
+                    if (safetyGuard.recordErrorAndCheckBreaker("BOSS直聘", errHint,
+                            accountRiskService != null ? null : notificationService)) {
+                        if (accountRiskService != null) {
+                            accountRiskService.raiseHumanTakeoverAlert("BOSS直聘", safetyGuard.getTrippedReason());
+                        }
+                        emitStatus("[风控熔断] " + safetyGuard.getTrippedReason());
+                        return;
+                    }
                     safetyGuard.paceCardBrowse(page, "div.job-detail-box, .job-detail-body", 0, this::isStopRequested, this::emitStatus);
                     continue;
                 }
@@ -723,17 +775,13 @@ public class Boss {
                 // 按 wait_time 降速，别把风控刷出来
                 pauseBetweenJobs();
 
-                // 停顿期间可能已经被弹到安全验证页，发现了就停下来等人工过验证，
-                // 而不是继续闷头点下去（继续点只会让后面的关键词全部失败）
-                if (isSecurityVerifyUrl(safeUrl())) {
-                    log.warn("【{}】遍历过程中被跳转到安全验证页：{}", keyword, safeUrl());
-                    if (progressCallback != null) {
-                        progressCallback.accept("触发Boss安全校验，请在浏览器中手动完成验证", i + 1, count);
-                    }
-                    waitForSliderVerify(page);
+                // 停顿期间可能已经被弹到安全验证页，发现后立即熔断并提醒人工处理
+                if (checkMainPageRiskAndTrip(keyword)) {
+                    return;
                 }
             }
-            log.info("【{}】岗位已投递完毕！已投递岗位数量:{}", keyword, postCount);
+            log.info("【{}】本关键词分段处理结束 | 已投递：{} | 点击详情：{} 次 | 点击前预过滤免请求：{} 条",
+                    keyword, postCount, detailClicksInKeyword, preFilteredInKeyword);
             } catch (Exception e) {
                 log.error("【{}】处理失败，跳过该关键词继续下一个：{}", keyword, e.getMessage(), e);
                 if (progressCallback != null) {
@@ -1282,20 +1330,28 @@ public class Boss {
             return false;
         }
 
-        // 1. 查找"查看更多信息"按钮（必须存在且新开页）
+        // 1. 查找"查看更多信息"按钮，优先通过真实点击打开详情标签页（保留正常 Referer 与用户交互链路）
         Locator moreInfoBtn = page.locator("a.more-job-btn");
         if (moreInfoBtn.count() == 0) {
             log.warn("未找到\"查看更多信息\"按钮，跳过...");
             return false;
         }
-        // 强制用js新开tab
         String href = moreInfoBtn.first().getAttribute("href");
         if (href == null || !href.startsWith("/job_detail/")) {
             log.warn("未获取到岗位详情链接，跳过...");
             return false;
         }
         String detailUrl = "https://www.zhipin.com" + href;
-        return deliverDirectUrl(keyword, job, detailUrl, preGeneratedAiMessage);
+        Page naturalPopup = null;
+        try {
+            naturalPopup = page.waitForPopup(
+                    new Page.WaitForPopupOptions().setTimeout(8_000),
+                    () -> moreInfoBtn.first().click(new Locator.ClickOptions().setTimeout(5_000))
+            );
+        } catch (Throwable popupEx) {
+            log.debug("真实点击详情按钮未触发新标签页，回退到直开详情链接：{}", popupEx.getMessage());
+        }
+        return deliverOnDetailPage(keyword, job, detailUrl, preGeneratedAiMessage, naturalPopup);
     }
 
     private void saveBossCandidate(
@@ -1337,10 +1393,23 @@ public class Boss {
 
     @SneakyThrows
     private boolean deliverDirectUrl(String keyword, Job job, String detailUrl, String preGeneratedAiMessage) {
-        // 2. 在新窗口打开详情页
-        Page detailPage = page.context().newPage();
+        return deliverOnDetailPage(keyword, job, detailUrl, preGeneratedAiMessage, null);
+    }
+
+    @SneakyThrows
+    private boolean deliverOnDetailPage(String keyword, Job job, String detailUrl, String preGeneratedAiMessage, Page existingPopup) {
+        // 2. 优先使用真实点击弹出的详情标签页；仅在定向投递或未弹出时新建标签页访问
+        Page detailPage = existingPopup != null ? existingPopup : page.context().newPage();
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
-            detailPage.navigate(detailUrl);
+            if (existingPopup == null) {
+                detailPage.navigate(detailUrl);
+            } else {
+                try {
+                    detailPage.waitForLoadState(
+                            com.microsoft.playwright.options.LoadState.DOMCONTENTLOADED,
+                            new Page.WaitForLoadStateOptions().setTimeout(LOAD_STATE_TIMEOUT));
+                } catch (Exception ignored) {}
+            }
             if (checkDetailPageRiskAndTrip(detailPage)) {
                 return false;
             }
@@ -1453,10 +1522,19 @@ public class Boss {
                 log.warn("未找到发送按钮，自动跳过！岗位：{}", job.getJobName());
             }
 
-            // 8. 发送图片简历（可选）
+            // 8. 发送图片简历（可选；养号恢复期自动暂停首句发图，常规模式增加 4–8.5 秒自然间隔）
             boolean imgResume = false;
             if (sendSuccess && Boolean.TRUE.equals(config.getSendImgResume())) {
-                imgResume = sendImageResume(detailPage);
+                if (safetyGuard.shouldSuppressFirstImgResume()) {
+                    log.info("[Boss][养号恢复期] 已自动暂停首句发送图片简历（建议等 HR 回复后再发，以降低风控风险） | 公司：{} | 岗位：{}",
+                            job.getCompanyName(), job.getJobName());
+                } else {
+                    com.getjobs.worker.common.HumanBehaviorPacer.preImageUploadPause(
+                            safetyGuard.getPreset(), this::isStopRequested);
+                    if (!isStopRequested()) {
+                        imgResume = sendImageResume(detailPage);
+                    }
+                }
             }
 
             log.info("投递完成 | 公司：{} | 岗位：{} | 薪资：{} | 招呼语：{} | 图片简历：{}", job.getCompanyName(), job.getJobName(), job.getSalary(), message, imgResume ? "已发送" : "未发送");
@@ -2130,7 +2208,193 @@ public class Boss {
                     : ThreadLocalRandom.current().nextInt(min, waitTime + 1);
         }
         log.debug("岗位间停顿 {} 秒（wait_time={}，debugger={}）", seconds, waitTime, config.getDebugger());
-        PlaywrightUtil.sleep(seconds);
+        com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(seconds * 1000L, this::isStopRequested);
+    }
+
+    /** 左侧列表卡片 DOM 轻量摘要（点击前预过滤使用，零 detail.json 请求）。 */
+    public record CardPreview(String jobName, String companyName, String salary, String location) {}
+
+    /** 点击前预过滤拦截结论（返回 null 表示通过预检，可以点击详情）。 */
+    public record PreFilterDecision(String decision, String reason, int score) {}
+
+    private CardPreview readCardPreview(Locator card) {
+        if (card == null) return null;
+        try {
+            Object raw = card.evaluate(
+                    """
+                    el => {
+                      const pick = (sels) => {
+                        for (const s of sels) {
+                          const n = el.querySelector(s);
+                          if (n && n.innerText && n.innerText.trim()) return n.innerText.trim();
+                        }
+                        return '';
+                      };
+                      return JSON.stringify({
+                        jobName: pick(['a.job-name', '.job-name', '.job-title']),
+                        companyName: pick(['span.boss-name', '.boss-name', 'a.company-name', '.company-name', 'h3.company-name']),
+                        salary: pick(['span.job-salary', '.job-salary', 'span.salary', '.salary']),
+                        location: pick(['span.company-location', '.company-location', '.job-area'])
+                      });
+                    }
+                    """,
+                    null,
+                    new Locator.EvaluateOptions().setTimeout(1500)
+            );
+            if (raw == null) return null;
+            JSONObject obj = new JSONObject(String.valueOf(raw));
+            String jobName = obj.optString("jobName", "").trim();
+            String companyName = obj.optString("companyName", "").trim();
+            String rawSalary = obj.optString("salary", "").trim();
+            String decodedSalary = rawSalary.isEmpty() ? "" : decodeSalary(rawSalary);
+            String location = obj.optString("location", "").trim();
+            return new CardPreview(jobName, companyName, decodedSalary, location);
+        } catch (Throwable e) {
+            log.debug("读取左侧卡片 DOM 摘要失败，回退为常规点击：{}", e.getMessage());
+            return null;
+        }
+    }
+
+    private PreFilterDecision evaluateCardPreFilter(CardPreview preview, String keyword) {
+        if (preview == null) return null;
+        boolean allowIntern = (keyword != null && keyword.contains("实习"))
+                || (config != null && config.getKeywords() != null
+                && config.getKeywords().stream().anyMatch(k -> k != null && k.contains("实习")));
+        String dupPlatform = null;
+        if (resumeMatchService != null
+                && !preview.companyName().isBlank()
+                && !preview.jobName().isBlank()) {
+            dupPlatform = resumeMatchService.findDeliveredPlatformCrossPlatform("boss", preview.companyName(), preview.jobName());
+        }
+        return evaluateCardPreFilterRules(
+                preview,
+                allowIntern,
+                blackCompanies,
+                blackJobs,
+                blackCompanyRoles,
+                config != null ? config.getExpectedSalary() : null,
+                dupPlatform
+        );
+    }
+
+    /**
+     * 纯逻辑点击前 DOM 预过滤（可单测）：仅当左侧卡片文本明确命中硬规则时才跳过，
+     * 防止因页面局部改版或字体加密未解码导致误杀优质岗位。
+     */
+    public static PreFilterDecision evaluateCardPreFilterRules(
+            CardPreview preview,
+            boolean allowIntern,
+            Collection<String> blackCompanies,
+            Collection<String> blackJobs,
+            Collection<String> blackCompanyRoles,
+            List<Integer> expectedSalary,
+            String crossPlatformDuplicate
+    ) {
+        if (preview == null) return null;
+        String company = preview.companyName() != null ? preview.companyName().trim() : "";
+        String jobName = preview.jobName() != null ? preview.jobName().trim() : "";
+        String salary = preview.salary() != null ? preview.salary().trim() : "";
+
+        String outsourcingReason = com.getjobs.worker.common.JobRelevanceFilter.findOutsourcingReason(company, jobName, null);
+        if (outsourcingReason != null) {
+            return new PreFilterDecision("SKIP_OUTSOURCING", outsourcingReason + "（点击前预过滤）", 0);
+        }
+        String blacklistReason = com.getjobs.worker.common.JobRelevanceFilter.findBlacklistReason(
+                company, jobName, null, blackCompanies, blackJobs, null);
+        if (blacklistReason != null) {
+            return new PreFilterDecision("SKIP_BLACKLIST", blacklistReason + "（点击前预过滤）", 0);
+        }
+        if (!company.isEmpty() && !jobName.isEmpty()
+                && com.getjobs.application.service.RoleFamilyNormalizer.matchesAny(blackCompanyRoles, company, jobName)) {
+            return new PreFilterDecision("SKIP_BLACKLIST", "同公司同类岗位已被拒（点击前预过滤）", 0);
+        }
+        if (!allowIntern && !jobName.isEmpty() && jobName.contains("实习")) {
+            return new PreFilterDecision("SKIP_BLACKLIST", "实习岗位（点击前预过滤）", 5);
+        }
+        if (crossPlatformDuplicate != null && !crossPlatformDuplicate.isBlank()) {
+            return new PreFilterDecision("SKIP_DUPLICATE", "已在 " + crossPlatformDuplicate + " 投递过同公司同类岗位（点击前预过滤）", 0);
+        }
+        if (!salary.isEmpty() && expectedSalary != null && !expectedSalary.isEmpty()
+                && looksLikeCleanSalaryRange(salary)
+                && isSalaryOutOfExpectedRangeStatic(salary, expectedSalary)) {
+            return new PreFilterDecision("SKIP_SALARY", "薪资(" + salary + ")不在期望范围" + expectedSalary + "（点击前预过滤）", 10);
+        }
+        return null;
+    }
+
+    private static boolean looksLikeCleanSalaryRange(String salary) {
+        // 仅当包含清晰的 ASCII 数字与 K/元/天 单位时才在点击前按薪资跳过，避免 Boss 私有字体未解码时误杀
+        return salary != null && salary.matches("^\\s*\\d{1,4}\\s*-\\s*\\d{1,4}\\s*(?:[Kk]|元/天).*$");
+    }
+
+    private static boolean isSalaryOutOfExpectedRangeStatic(String rawSalary, List<Integer> expectedSalary) {
+        try {
+            String s = rawSalary.replaceAll("·\\d+薪", "").trim();
+            boolean isDay = s.contains("元/天");
+            s = s.replace("K", "").replace("k", "").replace("元/天", "");
+            int dotIdx = s.indexOf('·');
+            if (dotIdx >= 0) s = s.substring(0, dotIdx);
+            String[] parts = s.split("-");
+            if (parts.length < 1) return false;
+            int jobMin = Integer.parseInt(parts[0].replaceAll("[^0-9]", ""));
+            int jobMax = parts.length > 1 ? Integer.parseInt(parts[1].replaceAll("[^0-9]", "")) : jobMin;
+            Integer minExp = expectedSalary.get(0);
+            Integer maxExp = expectedSalary.size() > 1 ? expectedSalary.get(1) : null;
+            if (minExp == null) return false;
+            if (isDay) {
+                minExp = BigDecimal.valueOf(minExp).multiply(BigDecimal.valueOf(1000))
+                        .divide(BigDecimal.valueOf(21.75), 0, RoundingMode.HALF_UP).intValue();
+                if (maxExp != null) {
+                    maxExp = BigDecimal.valueOf(maxExp).multiply(BigDecimal.valueOf(1000))
+                            .divide(BigDecimal.valueOf(21.75), 0, RoundingMode.HALF_UP).intValue();
+                }
+            }
+            if (jobMax < minExp) return true;
+            return maxExp != null && maxExp > 0 && jobMin > maxExp;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    /**
+     * 主列表页实时风控/安全验证探测（含 URL 跳转、正文提示与页内极验/滑块浮层）：
+     * 一旦命中立即触发人工接管告警并熔断暂停，彻底杜绝触发风控后继续盲点撞墙。
+     */
+    private boolean checkMainPageRiskAndTrip(String keyword) {
+        if (page == null) return false;
+        try {
+            String url = safeUrl();
+            if (isSecurityVerifyUrl(url)) {
+                String reason = "检测到 Boss 直聘跳转至安全验证页（" + url + "），已立即熔断暂停，请手动完成验证后休整冷却";
+                triggerBossTakeoverAlert(keyword, reason);
+                return true;
+            }
+            boolean inlineVerifyVisible = false;
+            try {
+                Locator modal = page.locator("div.geetest_panel, div.geetest_popup_box, .verify-slider-dialog, .sec-verify-dialog, iframe[src*='verify'], iframe[src*='captcha']");
+                if (modal.count() > 0 && modal.first().isVisible()) {
+                    inlineVerifyVisible = true;
+                }
+            } catch (Exception ignored) {}
+            if (inlineVerifyVisible) {
+                String reason = "检测到 Boss 直聘页内弹出人机安全验证浮层，已立即熔断暂停保护账号";
+                triggerBossTakeoverAlert(keyword, reason);
+                return true;
+            }
+            if (checkDetailPageRiskAndTrip(page)) {
+                return true;
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private void triggerBossTakeoverAlert(String keyword, String reason) {
+        log.warn("【{}】[风控熔断] {}", keyword, reason);
+        emitStatus("[风控熔断] " + reason);
+        if (accountRiskService != null) {
+            accountRiskService.raiseHumanTakeoverAlert("BOSS直聘", reason);
+        }
+        safetyGuard.tripForHumanTakeover("BOSS直聘", reason, accountRiskService != null ? null : notificationService);
     }
 
     /**

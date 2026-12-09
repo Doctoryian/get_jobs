@@ -159,6 +159,61 @@ class NotificationClawbotRecoveryTest {
             assertFalse(res.ok());
             assertEquals("", cfg.get(NotificationService.KEY_CLAWBOT_CONTEXT_TOKEN), "expired context_token should be cleared");
             assertTrue(res.message().contains("状态"));
+            assertTrue(svc.isClawbotBackoffActive(), "ret=-2 with expired context should activate 10m backoff");
+        } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void backgroundBroadcastHonorsClawbotBackoffAfterRetMinusTwo() throws Exception {
+        AtomicInteger sendCalls = new AtomicInteger(0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        try {
+            server.createContext("/ilink/bot/sendmessage", exchange -> {
+                sendCalls.incrementAndGet();
+                byte[] bytes = "{\"ret\":-2,\"errmsg\":\"prepare failed\"}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, bytes.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(bytes);
+                }
+            });
+            server.createContext("/ilink/bot/getupdates", exchange -> {
+                byte[] bytes = "{\"ret\":0,\"msgs\":[]}".getBytes(StandardCharsets.UTF_8);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, bytes.length);
+                try (OutputStream os = exchange.getResponseBody()) {
+                    os.write(bytes);
+                }
+            });
+            server.start();
+
+            String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
+            Map<String, String> cfg = new ConcurrentHashMap<>();
+            cfg.put(NotificationService.KEY_CLAWBOT_ENABLED, "true");
+            cfg.put(NotificationService.KEY_CLAWBOT_MODE, "ilink");
+            cfg.put(NotificationService.KEY_CLAWBOT_BASE_URL, baseUrl);
+            cfg.put(NotificationService.KEY_CLAWBOT_TOKEN, "bot-token-test");
+            cfg.put(NotificationService.KEY_CLAWBOT_TO_USER_ID, "owner_wx_id");
+            cfg.put(NotificationService.KEY_CLAWBOT_CONTEXT_TOKEN, "expired-ctx-old");
+
+            NotificationService svc = new NotificationService(mapStore(cfg), null);
+            try {
+                // 第 1 次触发退避
+                svc.broadcastWithDetailInternal("进度 1", true);
+                int afterFirst = sendCalls.get();
+                assertTrue(afterFirst >= 1);
+                assertTrue(svc.isClawbotBackoffActive());
+
+                // 紧接 3 次后台进度推送均应直接跳过，不再撞 iLink 接口
+                svc.broadcastWithDetailInternal("进度 2", true);
+                svc.broadcastWithDetailInternal("进度 3", true);
+                svc.broadcastWithDetailInternal("进度 4", true);
+                assertEquals(afterFirst, sendCalls.get(), "backoff must suppress repeated ret=-2 spam during run");
+            } finally {
+                svc.closeHttpClient();
+            }
         } finally {
             server.stop(0);
         }

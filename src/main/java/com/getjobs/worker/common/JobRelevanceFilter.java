@@ -262,8 +262,23 @@ public final class JobRelevanceFilter {
         return new JobTags(new ArrayList<>(benefits), new ArrayList<>(redFlags));
     }
 
+    /** 多样化开场风格轮换池：防止连续多条打招呼语使用完全相同的固定开头句式（降低平台反垃圾特征）。 */
+    static final List<String> GREETING_OPENING_STYLES = List.of(
+            "从对方 JD 的具体业务/技术场景切入，先呼应岗位关注点，再引出自己最相关的一段实战经历，严禁以「您好，我有X年…」固定模板开头",
+            "先简短问好并提及对方具体岗位名称，直接点出 1–2 个与该岗位最匹配的落地项目成果，语气像真人聊天而非背简历",
+            "以「能帮团队快速上手解决什么具体问题」的务实口吻开场，重点聚焦对方最看重的核心技能，控制在 70–115 字，避免套话",
+            "结合贵司所在业务方向切入，用自然口语化但不失专业的表达说明契合点，结尾礼貌询问是否方便进一步交流，严禁套用「您好，我有N年XX经验」句式",
+            "先亮出自己最具代表性的相关项目亮点，再自然对应到该岗位的职责要求，简短真诚，避免自我介绍模板堆砌"
+    );
+
+    static String selectGreetingStyle(String company, String jobTitle) {
+        String key = (company != null ? company.trim() : "") + "|" + (jobTitle != null ? jobTitle.trim() : "");
+        int idx = Math.floorMod(key.hashCode(), GREETING_OPENING_STYLES.size());
+        return GREETING_OPENING_STYLES.get(idx);
+    }
+
     /**
-     * 结构化 0-100 证据流 AI 匹配打分（支持 24h 评分缓存、可配置 AI 异常保守跳过与定制招呼语）。
+     * 结构化 0-100 证据流 AI 匹配打分（支持 24h 评分缓存、可配置 AI 异常保守跳过与去模板化定制招呼语）。
      */
     public static ScoreResult scoreJobWithAi(
             AiService aiService,
@@ -321,14 +336,18 @@ public final class JobRelevanceFilter {
             if (!cleanJd.isBlank()) {
                 prompt.append("【岗位描述】：\n").append(cleanJd).append("\n");
             }
-            if (needGreeting && sampleGreeting != null && !sampleGreeting.isBlank()) {
-                prompt.append("【参考招呼语风格】：").append(sampleGreeting).append("\n");
+            if (needGreeting) {
+                String styleHint = selectGreetingStyle(company, jobTitle);
+                prompt.append("【本条招呼语表达风格要求】：").append(styleHint).append("\n");
+                if (sampleGreeting != null && !sampleGreeting.isBlank()) {
+                    prompt.append("【个人核心信息参考（仅借鉴事实与语气，禁止照搬开头句式）】：").append(sampleGreeting).append("\n");
+                }
             }
             prompt.append("\n请只输出一个合法 JSON 对象（不要 markdown 代码块或额外解释），格式如下：\n");
             prompt.append("{\"score\": 0到100整数, \"matchedEvidence\": \"30字内，仅引用简历真实技能/项目\", \"riskReason\": \"30字内，写明缺口或外包/不匹配原因，无风险写无\"");
             if (needGreeting) {
                 prompt.append(", \"greeting\": \"当score>=").append(threshold)
-                        .append("时输出80-140字中文打招呼语，严禁编造经历；否则输出空字符串\"");
+                        .append("时输出70-130字自然中文打招呼语，严禁编造经历、严禁使用「您好，我有X年…」雷同开头；否则输出空字符串\"");
             }
             prompt.append("}");
 

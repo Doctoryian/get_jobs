@@ -188,7 +188,14 @@ public class ResumeMatchService {
     }
 
     public DeliverySafetyGuard createSafetyGuard(Integer maxPerRunOverride) {
-        return DeliverySafetyGuard.fromPreset(getPacePreset(), maxPerRunOverride);
+        DeliverySafetyGuard guard = DeliverySafetyGuard.fromPreset(getPacePreset(), maxPerRunOverride);
+        if (accountRiskService != null) {
+            guard.withExternalCardClickTracker(
+                    accountRiskService::getHourlyCardClickCount,
+                    accountRiskService::recordHourlyCardClick
+            );
+        }
+        return guard;
     }
 
     public boolean isAutoRouteResume() {
@@ -417,6 +424,10 @@ public class ResumeMatchService {
         res.put("minScore", minScore);
         res.put("pacePreset", pace.code);
         res.put("paceLabel", pace.label);
+        res.put("maxCardClicksPerHour", pace.maxCardClicksPerHour);
+        res.put("maxCardsPerKeyword", pace.maxCardsPerKeyword);
+        res.put("maxSessionMinutes", pace.maxSessionMinutes);
+        res.put("suppressFirstImgResume", pace.suppressFirstImgResume);
         res.put("autoRouteResume", isAutoRouteResume());
         res.put("crossPlatformDedup", isCrossPlatformDedup());
         res.put("todayDeliveredCount", getTodayDeliveredCount());

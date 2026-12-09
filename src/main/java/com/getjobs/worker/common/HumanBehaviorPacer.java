@@ -75,14 +75,42 @@ public final class HumanBehaviorPacer {
     public static void lazyLoadScrollPause(DeliverySafetyGuard.PacePreset preset, BooleanSupplier shouldStop) {
         DeliverySafetyGuard.PacePreset p = preset != null ? preset : DeliverySafetyGuard.PacePreset.BALANCED;
         long minMs = switch (p) {
+            case RECOVERY -> 1300L;
             case CONSERVATIVE -> 850L;
             case FAST -> 420L;
             default -> 620L;
         };
         long maxMs = switch (p) {
+            case RECOVERY -> 2800L;
             case CONSERVATIVE -> 1850L;
             case FAST -> 950L;
             default -> 1400L;
+        };
+        interruptibleSleepMillis(sampleHumanDelayMillis(minMs, maxMs), shouldStop);
+    }
+
+    /** 列表卡片预过滤跳过时的极短扫视停顿（不触发详情接口，保持视线移动自然）。 */
+    public static void preFilterGlancePause(DeliverySafetyGuard.PacePreset preset, BooleanSupplier shouldStop) {
+        DeliverySafetyGuard.PacePreset p = preset != null ? preset : DeliverySafetyGuard.PacePreset.BALANCED;
+        long minMs = p == DeliverySafetyGuard.PacePreset.RECOVERY ? 350L : 180L;
+        long maxMs = p == DeliverySafetyGuard.PacePreset.RECOVERY ? 850L : 520L;
+        interruptibleSleepMillis(sampleHumanDelayMillis(minMs, maxMs), shouldStop);
+    }
+
+    /** 发送文本招呼语后、上传图片简历前的自然停顿（4.0–8.5s），避免文本与图片瞬时连发触发反垃圾评分。 */
+    public static void preImageUploadPause(DeliverySafetyGuard.PacePreset preset, BooleanSupplier shouldStop) {
+        DeliverySafetyGuard.PacePreset p = preset != null ? preset : DeliverySafetyGuard.PacePreset.BALANCED;
+        long minMs = switch (p) {
+            case RECOVERY -> 6000L;
+            case CONSERVATIVE -> 4800L;
+            case FAST -> 3200L;
+            default -> 4000L;
+        };
+        long maxMs = switch (p) {
+            case RECOVERY -> 10_500L;
+            case CONSERVATIVE -> 8800L;
+            case FAST -> 6000L;
+            default -> 7800L;
         };
         interruptibleSleepMillis(sampleHumanDelayMillis(minMs, maxMs), shouldStop);
     }
@@ -119,11 +147,13 @@ public final class HumanBehaviorPacer {
         if (shouldStop != null && shouldStop.getAsBoolean()) return;
         DeliverySafetyGuard.PacePreset p = preset != null ? preset : DeliverySafetyGuard.PacePreset.BALANCED;
         long baseMin = switch (p) {
+            case RECOVERY -> 3500L;
             case CONSERVATIVE -> 2100L;
             case FAST -> 950L;
             default -> 1500L;
         };
         long baseMax = switch (p) {
+            case RECOVERY -> 7500L;
             case CONSERVATIVE -> 4800L;
             case FAST -> 2200L;
             default -> 3500L;
@@ -222,11 +252,13 @@ public final class HumanBehaviorPacer {
     public static void checkboxSelectPause(DeliverySafetyGuard.PacePreset preset, BooleanSupplier shouldStop) {
         DeliverySafetyGuard.PacePreset p = preset != null ? preset : DeliverySafetyGuard.PacePreset.BALANCED;
         long minMs = switch (p) {
+            case RECOVERY -> 1600L;
             case CONSERVATIVE -> 1100L;
             case FAST -> 500L;
             default -> 800L;
         };
         long maxMs = switch (p) {
+            case RECOVERY -> 3400L;
             case CONSERVATIVE -> 2600L;
             case FAST -> 1250L;
             default -> 2000L;
@@ -326,6 +358,7 @@ public final class HumanBehaviorPacer {
         private static int rollCardThreshold(DeliverySafetyGuard.PacePreset p) {
             ThreadLocalRandom rng = ThreadLocalRandom.current();
             return switch (p) {
+                case RECOVERY -> rng.nextInt(6, 10);      // 6–9 张
                 case CONSERVATIVE -> rng.nextInt(10, 14); // 10–13 张
                 case FAST -> rng.nextInt(16, 22);         // 16–21 张
                 default -> rng.nextInt(12, 17);           // 12–16 张
@@ -335,6 +368,7 @@ public final class HumanBehaviorPacer {
         private static int rollDeliveryThreshold(DeliverySafetyGuard.PacePreset p) {
             ThreadLocalRandom rng = ThreadLocalRandom.current();
             return switch (p) {
+                case RECOVERY -> rng.nextInt(2, 5);       // 2–4 次投递
                 case CONSERVATIVE -> rng.nextInt(4, 7);   // 4–6 次投递
                 case FAST -> rng.nextInt(7, 11);          // 7–10 次投递
                 default -> rng.nextInt(5, 8);             // 5–7 次投递
@@ -346,22 +380,26 @@ public final class HumanBehaviorPacer {
             long maxMs;
             if (isDeliveryBreak) {
                 minMs = switch (p) {
+                    case RECOVERY -> 65_000L;
                     case CONSERVATIVE -> 42_000L;
                     case FAST -> 16_000L;
                     default -> 28_000L;
                 };
                 maxMs = switch (p) {
+                    case RECOVERY -> 130_000L;
                     case CONSERVATIVE -> 90_000L;
                     case FAST -> 34_000L;
                     default -> 60_000L;
                 };
             } else {
                 minMs = switch (p) {
+                    case RECOVERY -> 40_000L;
                     case CONSERVATIVE -> 24_000L;
                     case FAST -> 10_000L;
                     default -> 16_000L;
                 };
                 maxMs = switch (p) {
+                    case RECOVERY -> 90_000L;
                     case CONSERVATIVE -> 55_000L;
                     case FAST -> 22_000L;
                     default -> 36_000L;

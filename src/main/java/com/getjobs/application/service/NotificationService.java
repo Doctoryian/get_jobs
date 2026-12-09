@@ -102,12 +102,23 @@ public class NotificationService {
     private final HttpClient sharedHttpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
+    private final java.util.concurrent.ExecutorService asyncNotifyExecutor =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "notify-async-worker");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /** 微信 ClawBot 被动会话过期（ret=-2）后的自动退避窗口（10 分钟），收到用户新消息或手动测试时立即清零。 */
+    private static final long CLAWBOT_EXPIRED_BACKOFF_MS = 10L * 60L * 1000L;
+    private volatile long clawbotSessionBackoffUntil = 0L;
 
     @Value("${getjobs.notify.allow-loopback-override:false}")
     private boolean allowLoopbackOverride = false;
 
     @PreDestroy
     public void closeHttpClient() {
+        asyncNotifyExecutor.shutdownNow();
         sharedHttpClient.close();
     }
 
@@ -318,6 +329,9 @@ public class NotificationService {
         if (toWrite.containsKey(KEY_CLAWBOT_TOKEN) && toWrite.get(KEY_CLAWBOT_TOKEN).isEmpty()) {
             configService.updateConfig(KEY_CLAWBOT_UPDATES_BUF, "");
         }
+        if (toWrite.containsKey(KEY_CLAWBOT_TOKEN) || toWrite.containsKey(KEY_CLAWBOT_CONTEXT_TOKEN)) {
+            clawbotSessionBackoffUntil = 0L;
+        }
         log.info("通知配置已更新 {} 项", n);
         return n;
     }
@@ -476,6 +490,11 @@ public class NotificationService {
 
     /** 发送到所有已启用且已配置的渠道，并返回汇总结果说明。 */
     public DeliveryResult broadcastWithDetail(String text) {
+        return broadcastWithDetailInternal(text, false);
+    }
+
+    /** 自动后台推送入口：若 ClawBot 会话已过期正处于退避窗口，跳过重复撞 ret=-2 避免日志刷屏与无效请求。 */
+    DeliveryResult broadcastWithDetailInternal(String text, boolean honorClawbotBackoff) {
         boolean feishu = flag(KEY_FEISHU_ENABLED, false) && !get(KEY_FEISHU_WEBHOOK, "").isEmpty();
         boolean feishuApp = flag(KEY_FEISHU_APP_ENABLED, false) && isFeishuAppConfigured();
         boolean wechat = flag(KEY_WECHAT_ENABLED, false) && !get(KEY_WECHAT_WEBHOOK, "").isEmpty();
@@ -503,7 +522,7 @@ public class NotificationService {
             appendChannelSummary(details, "企业微信", r);
         }
         if (clawbot) {
-            DeliveryResult r = sendClawbot(text);
+            DeliveryResult r = sendClawbot(text, honorClawbotBackoff);
             if (r.ok()) succeeded++; else failed++;
             appendChannelSummary(details, "微信 ClawBot", r);
         }
@@ -658,10 +677,14 @@ public class NotificationService {
     }
 
     private DeliveryResult sendClawbot(String text) {
+        return sendClawbot(text, false);
+    }
+
+    private DeliveryResult sendClawbot(String text, boolean honorBackoff) {
         if ("webhook".equals(clawbotMode())) {
             return sendClawbotWebhook(text);
         }
-        return sendClawbotIlink(text);
+        return sendClawbotIlink(text, honorBackoff);
     }
 
     private DeliveryResult sendClawbotWebhook(String text) {
@@ -685,13 +708,19 @@ public class NotificationService {
 
     private record ClawbotHttpAttempt(boolean ok, int httpStatus, int code, String errMsg, boolean networkError) {}
 
-    private DeliveryResult sendClawbotIlink(String text) {
+    private DeliveryResult sendClawbotIlink(String text, boolean honorBackoff) {
         String baseUrl = clawbotBaseUrl(null);
         String botToken = get(KEY_CLAWBOT_TOKEN, "");
         String toUserId = get(KEY_CLAWBOT_TO_USER_ID, "");
         if (botToken.isEmpty() || toUserId.isEmpty()) {
             log.warn("微信 ClawBot (iLink) 凭证未配置完整，跳过发送");
             return new DeliveryResult(false, "请先扫码绑定或填写 Bot Token 与接收人 ID");
+        }
+        long now = System.currentTimeMillis();
+        if (honorBackoff && now < clawbotSessionBackoffUntil) {
+            long remainSec = Math.max(1L, (clawbotSessionBackoffUntil - now) / 1000L);
+            log.debug("微信 ClawBot 被动会话过期退避中（剩余 {} 秒），跳过本次后台推送；在微信发一条消息给 Bot 即可立即恢复", remainSec);
+            return new DeliveryResult(false, "微信 ClawBot 会话过期冷却中（等待用户在微信向 Bot 发消息激活）");
         }
         String contextToken = get(KEY_CLAWBOT_CONTEXT_TOKEN, "");
         boolean syncedThisCall = false;
@@ -710,6 +739,7 @@ public class NotificationService {
 
         ClawbotHttpAttempt first = postClawbotMessage(baseUrl, botToken, toUserId, contextToken, text);
         if (first.ok()) {
+            clawbotSessionBackoffUntil = 0L;
             log.info("微信 ClawBot (iLink) 通知发送成功");
             if (contextToken.isEmpty()) {
                 return new DeliveryResult(true, "已提交到微信 ClawBot（未检测到 Context Token，如手机未收到请先在微信给 Bot 发一条消息再点同步会话）");
@@ -734,6 +764,7 @@ public class NotificationService {
                     log.info("微信 ClawBot 检测到新入站会话，已刷新 Context Token 并自动重发");
                     ClawbotHttpAttempt retryFresh = postClawbotMessage(baseUrl, botToken, toUserId, refreshedToken, text);
                     if (retryFresh.ok()) {
+                        clawbotSessionBackoffUntil = 0L;
                         log.info("微信 ClawBot (iLink) 刷新 Context Token 后重发成功");
                         return new DeliveryResult(true, "微信 ClawBot 已自动刷新会话并发送成功");
                     }
@@ -749,13 +780,18 @@ public class NotificationService {
             contextToken = "";
             ClawbotHttpAttempt retryBare = postClawbotMessage(baseUrl, botToken, toUserId, "", text);
             if (retryBare.ok()) {
+                clawbotSessionBackoffUntil = 0L;
                 log.info("微信 ClawBot 已清理过期 Context Token 并发送成功");
                 return new DeliveryResult(true, "微信 ClawBot 已清理过期 Context Token 并发送（如手机未收到请在微信给 Bot 发条消息续期会话）");
             }
-            log.warn("微信 ClawBot (iLink) 会话 Context Token 已过期（ret=-2），已清理失效缓存；请在微信向 Bot 发送任意消息（如「状态」）激活会话窗口");
+            clawbotSessionBackoffUntil = System.currentTimeMillis() + CLAWBOT_EXPIRED_BACKOFF_MS;
+            log.warn("微信 ClawBot (iLink) 会话 Context Token 已过期（ret=-2），已清理失效缓存并开启 10 分钟自动退避；请在微信向 Bot 发送任意消息（如「状态」）激活会话窗口");
             return new DeliveryResult(false, "微信被动推送会话已过期（ret=-2），请在手机微信向 ClawBot 发一条消息（如「状态」）即可自动续期");
         }
 
+        if (first.code() == -2) {
+            clawbotSessionBackoffUntil = System.currentTimeMillis() + CLAWBOT_EXPIRED_BACKOFF_MS;
+        }
         log.warn("微信 ClawBot (iLink) 发送失败: status={}, code={}, msg={}",
                 first.httpStatus(), first.code(), shorten(first.errMsg()));
         String hint = contextToken.isEmpty()
@@ -982,6 +1018,7 @@ public class NotificationService {
                 if (!latestUser.isEmpty()) {
                     configService.updateConfig(KEY_CLAWBOT_TO_USER_ID, latestUser);
                 }
+                clawbotSessionBackoffUntil = 0L;
                 log.info("已同步微信 ClawBot 最新会话上下文");
                 return new ClawbotSessionSync(true, true, "已捕获最新会话 Context Token 与接收人，现在可发送测试消息");
             }
@@ -1047,9 +1084,10 @@ public class NotificationService {
                 if (msgId.isEmpty()) {
                     msgId = from + "|" + ctx + "|" + text;
                 }
-                // 仅当发送人是已绑定本人时才刷新 context_token
+                // 仅当发送人是已绑定本人时才刷新 context_token 并立即解除退避窗口
                 if (!boundOwner.isEmpty() && boundOwner.equals(from) && !ctx.isEmpty()) {
                     configService.updateConfig(KEY_CLAWBOT_CONTEXT_TOKEN, ctx);
+                    clawbotSessionBackoffUntil = 0L;
                 }
                 if (!text.isEmpty()) {
                     out.add(new ClawbotInboundMessage(from, ctx, text, msgId));
@@ -1320,17 +1358,37 @@ public class NotificationService {
     }
 
     /**
-     * 推送一条消息；summary=true 且 AI 汇总开启时，先让模型把统计改写成一段总结。
+     * 异步推送任务生命周期通知（绝不阻塞 playwright-thread 浏览器线程）；
+     * summary=true 且 AI 汇总开启时，在后台通知线程中改写摘要后再发。
      */
     private void dispatch(String rawText, boolean allowSummary) {
-        String text = rawText;
-        if (allowSummary && flag(KEY_SUMMARY_ENABLED, false)) {
-            String summarized = summarize(rawText);
-            if (summarized != null && !summarized.isBlank()) {
-                text = summarized.trim();
-            }
+        if (isDndActiveNow()) {
+            log.info("当前处于勿扰时段（{}-{}），已静默跳过常规通知",
+                    normalizeHhmm(get(KEY_DND_START, DEFAULT_DND_START), DEFAULT_DND_START),
+                    normalizeHhmm(get(KEY_DND_END, DEFAULT_DND_END), DEFAULT_DND_END));
+            return;
         }
-        broadcast(text);
+        try {
+            asyncNotifyExecutor.execute(() -> {
+                try {
+                    String text = rawText;
+                    if (allowSummary && flag(KEY_SUMMARY_ENABLED, false)) {
+                        String summarized = summarize(rawText);
+                        if (summarized != null && !summarized.isBlank()) {
+                            text = summarized.trim();
+                        }
+                    }
+                    broadcastWithDetailInternal(text, true);
+                } catch (Exception e) {
+                    log.debug("后台异步通知任务异常: {}", e.getMessage());
+                }
+            });
+        } catch (Exception ignored) {}
+    }
+
+    /** 仅用于单测/状态查询：当前 ClawBot 是否处于 ret=-2 会话过期退避窗口。 */
+    public boolean isClawbotBackoffActive() {
+        return System.currentTimeMillis() < clawbotSessionBackoffUntil;
     }
 
     /** 调 AI 把原始统计改写成一段可直接发群里的战报；失败返回 null 由调用方降级。 */

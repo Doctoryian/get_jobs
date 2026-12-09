@@ -100,7 +100,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
- * Get Job 全功能 Windows 桌面控制中心（v2.4.3）：
+ * Get Job 全功能 Windows 桌面控制中心（v2.5.0）：
  * - 单窗口秒开（<0.5s 立即显示），重复双击静默唤起已有窗口（零干扰弹窗）；
  * - 零原生 JOptionPane：关闭/退出/报错/风控人工接管全部使用与深墨绿主界面统一的自绘圆角 FlatDialog + 柔和遮罩；
  * - 自定义现代扁平托盘右键菜单 + 三态色点动态托盘图标（青绿空闲 / 橙色运行 / 红色人工接管告警）；
@@ -202,7 +202,7 @@ public final class FullDesktopLauncher {
             int port = resolvePort();
             String accessCode = resolveAccessCode(dataDir);
             URI homeUrl = URI.create("http://127.0.0.1:" + port + "/");
-            String version = System.getProperty("getjobs.desktop.version", "2.4.3");
+            String version = System.getProperty("getjobs.desktop.version", "2.5.0");
 
             AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
             AtomicReference<ControlWindow> windowRef = new AtomicReference<>();
@@ -1350,10 +1350,11 @@ public final class FullDesktopLauncher {
         private final FlatButton toggleScheduleBtn;
         private final FlatButton stopAllBtn;
 
-        // 策略微调控件（AI 门槛 ±5 + 风控节奏 3 档 + 跨平台去重）
+        // 策略微调控件（AI 门槛 ±5 + 风控节奏 4 档 + 跨平台去重）
         private final FlatButton scoreMinusBtn;
         private final JLabel scoreValuePill;
         private final FlatButton scorePlusBtn;
+        private final FlatButton paceRecoveryBtn;
         private final FlatButton paceConservativeBtn;
         private final FlatButton paceBalancedBtn;
         private final FlatButton paceFastBtn;
@@ -1586,16 +1587,20 @@ public final class FullDesktopLauncher {
             JLabel paceLbl = new JLabel("风控节奏:");
             paceLbl.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 11));
             paceLbl.setForeground(TEXT_MUTED);
+            paceRecoveryBtn = new FlatButton("养号恢复期", ButtonStyle.PILL_IDLE, 7, true);
+            paceRecoveryBtn.setToolTipText("25–55秒慢节奏 · 每小时详情点击≤25 · 每日≤6投 · 暂停首句发图");
+            paceRecoveryBtn.setEnabled(false);
+            paceRecoveryBtn.addActionListener(e -> changePacePreset("recovery"));
             paceConservativeBtn = new FlatButton("保守护号", ButtonStyle.PILL_IDLE, 7, true);
-            paceConservativeBtn.setToolTipText("14–28秒随机停顿 · 每小时上限12条 · 连续异常2次熔断");
+            paceConservativeBtn.setToolTipText("14–28秒随机停顿 · 详情点击≤45/时 · 投递≤12/时 · 连续异常2次熔断");
             paceConservativeBtn.setEnabled(false);
             paceConservativeBtn.addActionListener(e -> changePacePreset("conservative"));
             paceBalancedBtn = new FlatButton("标准均衡", ButtonStyle.PILL_ACTIVE, 7, true);
-            paceBalancedBtn.setToolTipText("8–18秒随机停顿 · 每小时上限20条 · 连续异常3次熔断");
+            paceBalancedBtn.setToolTipText("8–18秒随机停顿 · 详情点击≤70/时 · 投递≤20/时 · 连续异常3次熔断");
             paceBalancedBtn.setEnabled(false);
             paceBalancedBtn.addActionListener(e -> changePacePreset("balanced"));
             paceFastBtn = new FlatButton("高效冲刺", ButtonStyle.PILL_IDLE, 7, true);
-            paceFastBtn.setToolTipText("4–10秒随机停顿 · 每小时上限35条 · 连续异常3次熔断");
+            paceFastBtn.setToolTipText("4–10秒随机停顿 · 详情点击≤110/时 · 投递≤35/时 · 连续异常3次熔断");
             paceFastBtn.setEnabled(false);
             paceFastBtn.addActionListener(e -> changePacePreset("fast"));
 
@@ -1612,6 +1617,8 @@ public final class FullDesktopLauncher {
             strategyRow.add(sep1);
             strategyRow.add(paceLbl);
             strategyRow.add(Box.createHorizontalStrut(6));
+            strategyRow.add(paceRecoveryBtn);
+            strategyRow.add(Box.createHorizontalStrut(5));
             strategyRow.add(paceConservativeBtn);
             strategyRow.add(Box.createHorizontalStrut(5));
             strategyRow.add(paceBalancedBtn);
@@ -1881,6 +1888,7 @@ public final class FullDesktopLauncher {
                 toggleScheduleBtn.setEnabled(true);
                 scoreMinusBtn.setEnabled(true);
                 scorePlusBtn.setEnabled(true);
+                paceRecoveryBtn.setEnabled(true);
                 paceConservativeBtn.setEnabled(true);
                 paceBalancedBtn.setEnabled(true);
                 paceFastBtn.setEnabled(true);
@@ -2245,6 +2253,7 @@ public final class FullDesktopLauncher {
                     toggleScheduleBtn.setEnabled(true);
 
                     scoreValuePill.setText(minScore + " 分");
+                    paceRecoveryBtn.setButtonStyle("recovery".equals(pace) ? ButtonStyle.PILL_ACTIVE : ButtonStyle.PILL_IDLE);
                     paceConservativeBtn.setButtonStyle("conservative".equals(pace) ? ButtonStyle.PILL_ACTIVE : ButtonStyle.PILL_IDLE);
                     paceBalancedBtn.setButtonStyle("balanced".equals(pace) ? ButtonStyle.PILL_ACTIVE : ButtonStyle.PILL_IDLE);
                     paceFastBtn.setButtonStyle("fast".equals(pace) ? ButtonStyle.PILL_ACTIVE : ButtonStyle.PILL_IDLE);
@@ -2323,9 +2332,10 @@ public final class FullDesktopLauncher {
                 try {
                     ctx.getBean(ResumeMatchService.class).updateSettings(null, null, preset, null, null);
                     String label = switch (preset) {
-                        case "conservative" -> "保守护号（14–28s / 12条每小时）";
-                        case "fast" -> "高效冲刺（4–10s / 35条每小时）";
-                        default -> "标准均衡（8–18s / 20条每小时）";
+                        case "recovery" -> "养号恢复期（25–55s / 详情≤25次/时 / 暂停首句发图）";
+                        case "conservative" -> "保守护号（14–28s / 详情≤45次/时 / 12条每小时）";
+                        case "fast" -> "高效冲刺（4–10s / 详情≤110次/时 / 35条每小时）";
+                        default -> "标准均衡（8–18s / 详情≤70次/时 / 20条每小时）";
                     };
                     SwingUtilities.invokeLater(() -> setFeedback("风控节奏已切换为：" + label));
                 } catch (Exception e) {

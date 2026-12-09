@@ -61,8 +61,8 @@ export function CommandPalette({
       { id: 'view-radar', group: '切换视图', label: '岗位雷达（筛选与对比）', keywords: '岗位 雷达 搜索 筛选 对比', icon: Radar, run: go('radar') },
       { id: 'view-pipeline', group: '切换视图', label: '求职进度（阶段与面试）', keywords: '求职 进度 跟进 面试 offer', icon: CalendarClock, run: go('pipeline') },
       { id: 'view-materials', group: '切换视图', label: '简历材料（版本与面试准备）', keywords: '简历 材料 版本 pdf 准备', icon: FileText, run: go('materials') },
-      { id: 'view-channels', group: '切换视图', label: DESKTOP_WORKSPACE ? '渠道与通知（本机岗位渠道）' : '渠道与通知（平台工具与设置）',
-        keywords: DESKTOP_WORKSPACE ? '渠道 历史 投递' : '渠道 通知 boss 猎聘 智联 51job ai', icon: Settings2, run: go('channels') },
+      { id: 'view-channels', group: '切换视图', label: DESKTOP_WORKSPACE ? '渠道与通知（本机岗位渠道）' : '全局策略与护号（简历、AI门槛、养号节奏与定时）',
+        keywords: DESKTOP_WORKSPACE ? '渠道 历史 投递' : '全局 策略 护号 养号 恢复 风控 定时 简历 ai 渠道 通知', icon: Settings2, run: go('channels') },
     ]
     const jobItems: CommandItem[] = jobs.map(job => ({
       id: `job-${job.id}`,

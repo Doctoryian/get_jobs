@@ -866,7 +866,10 @@ export default function BossPage() {
                       自动发送图片简历
                     </Label>
                     <p className="text-sm text-muted-foreground">
-                      开启后，系统会在打招呼语发送成功后发送上方图片；上传图片不会自动开启。
+                      开启后，系统会在打招呼语发送成功并自然停顿 4–8 秒后发送上方图片；上传图片不会自动开启。
+                    </p>
+                    <p className="text-xs text-amber-700 dark:text-amber-300">
+                      护号建议：刚触发验证或处于「养号恢复期」时系统会自动暂停首句发图；日常也建议先文字沟通，待 HR 回复后再发附件简历以降低风控概率。
                     </p>
                     {!resumeImage.exists && (
                       <p className="text-xs text-amber-600">请先上传图片简历，再开启此选项。</p>

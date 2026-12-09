@@ -1,14 +1,15 @@
 import { useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
-import { ArrowRight, Bot, BriefcaseBusiness, CalendarClock, FileText, PlayCircle, Radio, Radar, Settings2, type LucideIcon } from 'lucide-react'
+import { ArrowRight, Bot, BriefcaseBusiness, CalendarClock, FileText, PlayCircle, Radar, Settings2, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { applicationWorklist, nextApplicationWorklistGroup } from '@/lib/application-worklist'
 import { interviewAgenda, jobQueue, manualUnscheduledFollowUps, todayFollowUps, type TodayFollowUpAction, type TodayFollowUpReason } from '@/lib/workspace'
 import { ApplicationWorklist, type WorklistNavigation } from './ApplicationWorklist'
+import { GlobalStrategyCenter } from './GlobalStrategyCenter'
 import { InterviewReminders } from './InterviewFollowUp'
 import { ManualDailyReport, ManualReviewQueue } from './ManualActions'
 import { ManualWeeklyReview } from './ManualWeeklyReview'
-import { DESKTOP_WORKSPACE, LOCAL_PREVIEW_PATH, platformTools, selectWorkspaceView, toolHref, type WorkspaceView } from './navigation'
+import { DESKTOP_WORKSPACE, LOCAL_PREVIEW_PATH, selectWorkspaceView, toolHref, type WorkspaceView } from './navigation'
 import type { Desk } from './ui'
 import { OnboardingBanner } from './UsageGuide'
 
@@ -194,11 +195,11 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
     </section>}
     <section className="ws-panel ws-heading">
       <div>
-        <h2>{DESKTOP_WORKSPACE ? 'AI 与消息通知设置' : '准备好再配置渠道'}</h2>
+        <h2>{DESKTOP_WORKSPACE ? 'AI 与消息通知设置' : '全局策略与护号中心'}</h2>
         <p>{DESKTOP_WORKSPACE ? '整理简历和岗位不需要启用 AI。需要配置 AI 模型、微信 ClawBot 或飞书通知时，可在此进入设置。'
-          : '整理简历和岗位不需要连接平台。只有需要平台工具、AI 或通知时，再打开设置。'}</p>
+          : '统一设置四平台共用的简历绑定、AI 分数门槛、养号恢复期/护号节奏与每日定时定量。'}</p>
       </div>
-      <Button variant="outline" type="button" onClick={() => selectWorkspaceView('channels')}><Settings2 aria-hidden="true" />查看渠道与通知</Button>
+      <Button variant="outline" type="button" onClick={() => selectWorkspaceView('channels')}><Settings2 aria-hidden="true" />{DESKTOP_WORKSPACE ? '查看渠道与通知' : '打开全局策略与护号'}</Button>
     </section>
   </div>
 }
@@ -230,31 +231,5 @@ export function ChannelDirectory({ demo }: { demo: boolean }) {
     </section>
   </div>
 
-  return <div className="ws-today-grid">
-    <section className="ws-panel ws-stack">
-      <div className="ws-heading">
-        <div><h2><BriefcaseBusiness size={19} aria-hidden="true" />招聘平台</h2><p>按平台打开原有设置与投递分析。打开页面不会替你启动投递。</p></div>
-      </div>
-      <ul className="ws-tool-list">
-        {platformTools.map(tool => <li key={tool.path}>
-          <Link href={toolHref(tool.path, 'channels')} prefetch={false}>
-            <span>{tool.label}</span><ArrowRight size={17} aria-hidden="true" />
-          </Link>
-        </li>)}
-      </ul>
-    </section>
-    <section className="ws-panel ws-stack">
-      <div className="ws-heading">
-        <div><h2><Settings2 size={19} aria-hidden="true" />配置工具</h2><p>连接状态在对应设置页查看；这里不会读取账号或配置。</p></div>
-      </div>
-      <ul className="ws-tool-list">
-        <li><Link href={toolHref('/ai-config', 'channels')} prefetch={false}>
-          <span><Bot size={17} aria-hidden="true" />AI 与通知（推荐统一入口）</span><ArrowRight size={17} aria-hidden="true" />
-        </Link></li>
-        <li><Link href={toolHref('/env-config', 'channels')} prefetch={false}>
-          <span><Radio size={17} aria-hidden="true" />环境配置（旧版兼容）</span><ArrowRight size={17} aria-hidden="true" />
-        </Link></li>
-      </ul>
-    </section>
-  </div>
+  return <GlobalStrategyCenter />
 }

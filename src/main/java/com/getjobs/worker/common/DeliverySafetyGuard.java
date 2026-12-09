@@ -26,6 +26,8 @@ public class DeliverySafetyGuard {
         SKIP_COMPANY_ROLE_REJECTED,
         STOP_RUN_LIMIT,
         STOP_HOURLY_LIMIT,
+        STOP_CARD_CLICK_LIMIT,
+        STOP_SESSION_DURATION_LIMIT,
         STOP_HUMAN_TAKEOVER
     }
 
@@ -37,6 +39,8 @@ public class DeliverySafetyGuard {
         public boolean shouldStopRun() {
             return decision == Decision.STOP_RUN_LIMIT
                     || decision == Decision.STOP_HOURLY_LIMIT
+                    || decision == Decision.STOP_CARD_CLICK_LIMIT
+                    || decision == Decision.STOP_SESSION_DURATION_LIMIT
                     || decision == Decision.STOP_HUMAN_TAKEOVER;
         }
     }
@@ -48,18 +52,28 @@ public class DeliverySafetyGuard {
     private final int minDelaySeconds;
     private final int maxDelaySeconds;
     private final int maxConsecutiveErrors;
+    private final int maxCardClicksPerRun;
+    private final int maxCardClicksPerHour;
+    private final int maxCardsPerKeyword;
+    private final int maxSessionMinutes;
     private final PacePreset preset;
     private final HumanBehaviorPacer.MicroBreakTracker breakTracker;
+    private final long sessionStartMillis;
 
     private final Deque<Long> hourlyWindow = new ArrayDeque<>();
+    private final Deque<Long> hourlyCardClickWindow = new ArrayDeque<>();
     private int runDeliveries = 0;
+    private int runCardClicks = 0;
     private int consecutiveErrors = 0;
     private volatile String trippedReason;
+    private volatile java.util.function.IntSupplier externalHourlyCardClickSupplier;
+    private volatile Runnable externalCardClickRecorder;
 
     public enum PacePreset {
-        CONSERVATIVE("conservative", "保守护号", 15, 12, 14, 28, 2),
-        BALANCED("balanced", "标准均衡", 30, 20, 8, 18, 3),
-        FAST("fast", "高效冲刺", 40, 35, 4, 10, 3);
+        RECOVERY("recovery", "养号恢复期", 6, 6, 25, 55, 2, 25, 25, 25, 12, true),
+        CONSERVATIVE("conservative", "保守护号", 15, 12, 14, 28, 2, 45, 45, 35, 20, false),
+        BALANCED("balanced", "标准均衡", 30, 20, 8, 18, 3, 70, 70, 45, 25, false),
+        FAST("fast", "高效冲刺", 40, 35, 4, 10, 3, 110, 110, 65, 35, false);
 
         public final String code;
         public final String label;
@@ -68,8 +82,26 @@ public class DeliverySafetyGuard {
         public final int minDelaySec;
         public final int maxDelaySec;
         public final int maxConsecutiveErrors;
+        public final int maxCardClicksPerRun;
+        public final int maxCardClicksPerHour;
+        public final int maxCardsPerKeyword;
+        public final int maxSessionMinutes;
+        public final boolean suppressFirstImgResume;
 
-        PacePreset(String code, String label, int maxPerRun, int maxPerHour, int minDelaySec, int maxDelaySec, int maxConsecutiveErrors) {
+        PacePreset(
+                String code,
+                String label,
+                int maxPerRun,
+                int maxPerHour,
+                int minDelaySec,
+                int maxDelaySec,
+                int maxConsecutiveErrors,
+                int maxCardClicksPerRun,
+                int maxCardClicksPerHour,
+                int maxCardsPerKeyword,
+                int maxSessionMinutes,
+                boolean suppressFirstImgResume
+        ) {
             this.code = code;
             this.label = label;
             this.maxPerRun = maxPerRun;
@@ -77,12 +109,18 @@ public class DeliverySafetyGuard {
             this.minDelaySec = minDelaySec;
             this.maxDelaySec = maxDelaySec;
             this.maxConsecutiveErrors = maxConsecutiveErrors;
+            this.maxCardClicksPerRun = maxCardClicksPerRun;
+            this.maxCardClicksPerHour = maxCardClicksPerHour;
+            this.maxCardsPerKeyword = maxCardsPerKeyword;
+            this.maxSessionMinutes = maxSessionMinutes;
+            this.suppressFirstImgResume = suppressFirstImgResume;
         }
 
         public static PacePreset parse(String raw) {
             if (raw == null || raw.isBlank()) return BALANCED;
             String normalized = raw.trim().toLowerCase();
             return switch (normalized) {
+                case "recovery", "warmup", "nurture", "cool", "cooldown" -> RECOVERY;
                 case "conservative", "safe", "slow" -> CONSERVATIVE;
                 case "fast", "sprint", "turbo" -> FAST;
                 default -> BALANCED;
@@ -113,7 +151,21 @@ public class DeliverySafetyGuard {
     public int getMinDelaySeconds() { return minDelaySeconds; }
     public int getMaxDelaySeconds() { return maxDelaySeconds; }
     public int getMaxConsecutiveErrors() { return maxConsecutiveErrors; }
+    public int getMaxCardClicksPerRun() { return maxCardClicksPerRun; }
+    public int getMaxCardClicksPerHour() { return maxCardClicksPerHour; }
+    public int getMaxCardsPerKeyword() { return maxCardsPerKeyword; }
+    public int getMaxSessionMinutes() { return maxSessionMinutes; }
+    public boolean shouldSuppressFirstImgResume() { return preset.suppressFirstImgResume; }
     public PacePreset getPreset() { return preset; }
+
+    public DeliverySafetyGuard withExternalCardClickTracker(
+            java.util.function.IntSupplier hourlyCountSupplier,
+            Runnable clickRecorder
+    ) {
+        this.externalHourlyCardClickSupplier = hourlyCountSupplier;
+        this.externalCardClickRecorder = clickRecorder;
+        return this;
+    }
 
     public DeliverySafetyGuard() {
         this(
@@ -131,13 +183,30 @@ public class DeliverySafetyGuard {
     }
 
     public DeliverySafetyGuard(int maxPerRun, int maxPerHour, int minDelaySeconds, int maxDelaySeconds, int maxConsecutiveErrors, PacePreset preset) {
+        this(maxPerRun, maxPerHour, minDelaySeconds, maxDelaySeconds, maxConsecutiveErrors, preset, System.currentTimeMillis());
+    }
+
+    public DeliverySafetyGuard(
+            int maxPerRun,
+            int maxPerHour,
+            int minDelaySeconds,
+            int maxDelaySeconds,
+            int maxConsecutiveErrors,
+            PacePreset preset,
+            long sessionStartMillis
+    ) {
         this.maxPerRun = Math.max(1, maxPerRun);
         this.maxPerHour = Math.max(1, maxPerHour);
         this.minDelaySeconds = Math.max(0, minDelaySeconds);
         this.maxDelaySeconds = Math.max(this.minDelaySeconds, maxDelaySeconds);
         this.maxConsecutiveErrors = Math.max(1, maxConsecutiveErrors);
         this.preset = preset != null ? preset : PacePreset.BALANCED;
+        this.maxCardClicksPerRun = readIntEnv("GETJOBS_SAFE_MAX_CARDS_PER_RUN", this.preset.maxCardClicksPerRun, 5, 300);
+        this.maxCardClicksPerHour = readIntEnv("GETJOBS_SAFE_MAX_CARDS_PER_HOUR", this.preset.maxCardClicksPerHour, 5, 300);
+        this.maxCardsPerKeyword = readIntEnv("GETJOBS_SAFE_MAX_CARDS_PER_KEYWORD", this.preset.maxCardsPerKeyword, 5, 200);
+        this.maxSessionMinutes = readIntEnv("GETJOBS_SAFE_MAX_SESSION_MIN", this.preset.maxSessionMinutes, 3, 120);
         this.breakTracker = new HumanBehaviorPacer.MicroBreakTracker(this.preset);
+        this.sessionStartMillis = sessionStartMillis;
     }
 
     public synchronized CheckResult checkBeforeDelivery(
@@ -177,6 +246,76 @@ public class DeliverySafetyGuard {
             );
         }
         return new CheckResult(Decision.ALLOW, "OK");
+    }
+
+    public synchronized CheckResult checkBeforeCardClick() {
+        return checkBeforeCardClickAt(System.currentTimeMillis());
+    }
+
+    /**
+     * 每次准备点击卡片触发详情接口（如 Boss /wapi/zpgeek/job/detail.json）前检查：
+     * - 是否已触发人工接管熔断；
+     * - 本轮/跨轮滑动 1 小时详情点击数是否达到护号上限；
+     * - 单次会话连续运行时长是否已到休整上限。
+     */
+    public synchronized CheckResult checkBeforeCardClickAt(long nowMillis) {
+        if (trippedReason != null) {
+            return new CheckResult(Decision.STOP_HUMAN_TAKEOVER, trippedReason);
+        }
+        long elapsedMs = Math.max(0L, nowMillis - sessionStartMillis);
+        if (elapsedMs >= maxSessionMinutes * 60_000L) {
+            return new CheckResult(
+                    Decision.STOP_SESSION_DURATION_LIMIT,
+                    "本轮已连续运行满 " + maxSessionMinutes + " 分钟（" + preset.label + "），自动收尾休整以防长时间高频刷岗触发风控"
+            );
+        }
+        if (runCardClicks >= maxCardClicksPerRun) {
+            return new CheckResult(
+                    Decision.STOP_CARD_CLICK_LIMIT,
+                    "本轮详情卡片浏览已达上限（" + maxCardClicksPerRun + " 次，" + preset.label + "），自动收尾保护账号"
+            );
+        }
+        evictExpiredCardClicks(nowMillis);
+        int localHourly = hourlyCardClickWindow.size();
+        int externalHourly = 0;
+        java.util.function.IntSupplier supplier = this.externalHourlyCardClickSupplier;
+        if (supplier != null) {
+            try {
+                externalHourly = Math.max(0, supplier.getAsInt());
+            } catch (Exception ignored) {}
+        }
+        int effectiveHourly = Math.max(localHourly, externalHourly);
+        if (effectiveHourly >= maxCardClicksPerHour) {
+            return new CheckResult(
+                    Decision.STOP_CARD_CLICK_LIMIT,
+                    "本小时岗位详情点击已达护号上限（" + effectiveHourly + "/" + maxCardClicksPerHour + " 次/时），自动休眠避开风控"
+            );
+        }
+        return new CheckResult(Decision.ALLOW, "OK");
+    }
+
+    public synchronized void recordCardClick() {
+        recordCardClickAt(System.currentTimeMillis());
+    }
+
+    public synchronized void recordCardClickAt(long nowMillis) {
+        evictExpiredCardClicks(nowMillis);
+        hourlyCardClickWindow.addLast(nowMillis);
+        runCardClicks++;
+        Runnable recorder = this.externalCardClickRecorder;
+        if (recorder != null) {
+            try {
+                recorder.run();
+            } catch (Exception ignored) {}
+        }
+    }
+
+    public synchronized void recordCardClickSuccess() {
+        consecutiveErrors = 0;
+    }
+
+    public synchronized int getRunCardClicks() {
+        return runCardClicks;
     }
 
     public synchronized void recordDeliverySuccess() {
@@ -276,17 +415,37 @@ public class DeliverySafetyGuard {
         return runDeliveries;
     }
 
-    /** 关键词切换间自然冷却（右偏态 4-11 秒，保守档更缓，可随时被停止信号中断）。 */
+    /** 关键词切换间自然冷却（右偏态 4-22 秒，养号恢复期与保守档更缓，可随时被停止信号中断）。 */
     public void keywordSwitchCooldown(BooleanSupplier shouldStop) {
-        long minMs = preset == PacePreset.CONSERVATIVE ? 6000L : (preset == PacePreset.FAST ? 3000L : 4500L);
-        long maxMs = preset == PacePreset.CONSERVATIVE ? 13000L : (preset == PacePreset.FAST ? 6500L : 10000L);
+        long minMs = switch (preset) {
+            case RECOVERY -> 10_000L;
+            case CONSERVATIVE -> 6000L;
+            case FAST -> 3000L;
+            default -> 4500L;
+        };
+        long maxMs = switch (preset) {
+            case RECOVERY -> 22_000L;
+            case CONSERVATIVE -> 13000L;
+            case FAST -> 6500L;
+            default -> 10000L;
+        };
         HumanBehaviorPacer.interruptibleSleepMillis(HumanBehaviorPacer.sampleHumanDelayMillis(minMs, maxMs), shouldStop);
     }
 
-    /** 列表翻页间自然冷却（右偏态 2.5-7 秒，可随时被停止信号中断）。 */
+    /** 列表翻页间自然冷却（右偏态 2.5-11 秒，可随时被停止信号中断）。 */
     public void pageTurnCooldown(BooleanSupplier shouldStop) {
-        long minMs = preset == PacePreset.CONSERVATIVE ? 3800L : (preset == PacePreset.FAST ? 1800L : 2600L);
-        long maxMs = preset == PacePreset.CONSERVATIVE ? 8500L : (preset == PacePreset.FAST ? 4200L : 6500L);
+        long minMs = switch (preset) {
+            case RECOVERY -> 5500L;
+            case CONSERVATIVE -> 3800L;
+            case FAST -> 1800L;
+            default -> 2600L;
+        };
+        long maxMs = switch (preset) {
+            case RECOVERY -> 11_000L;
+            case CONSERVATIVE -> 8500L;
+            case FAST -> 4200L;
+            default -> 6500L;
+        };
         HumanBehaviorPacer.interruptibleSleepMillis(HumanBehaviorPacer.sampleHumanDelayMillis(minMs, maxMs), shouldStop);
     }
 
@@ -321,6 +480,13 @@ public class DeliverySafetyGuard {
         long cutoff = nowMillis - ONE_HOUR_MILLIS;
         while (!hourlyWindow.isEmpty() && hourlyWindow.peekFirst() < cutoff) {
             hourlyWindow.removeFirst();
+        }
+    }
+
+    private void evictExpiredCardClicks(long nowMillis) {
+        long cutoff = nowMillis - ONE_HOUR_MILLIS;
+        while (!hourlyCardClickWindow.isEmpty() && hourlyCardClickWindow.peekFirst() < cutoff) {
+            hourlyCardClickWindow.removeFirst();
         }
     }
 

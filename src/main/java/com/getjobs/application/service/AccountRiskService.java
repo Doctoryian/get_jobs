@@ -29,6 +29,7 @@ public class AccountRiskService {
     public static final String KEY_ACTIVE_START = "RISK_ACTIVE_START";
     public static final String KEY_ACTIVE_END = "RISK_ACTIVE_END";
     public static final String KEY_HOURLY_TIMESTAMPS = "RISK_HOURLY_TIMESTAMPS";
+    public static final String KEY_HOURLY_CARD_TIMESTAMPS = "RISK_HOURLY_CARD_TIMESTAMPS";
     public static final String KEY_AI_FAIL_CLOSED = "MATCH_AI_FAIL_CLOSED";
 
     public static final String DEFAULT_ACTIVE_START = "08:30";
@@ -86,9 +87,9 @@ public class AccountRiskService {
 
     public int recordHourlyDeliveryAt(long nowMillis) {
         synchronized (hourlyLock) {
-            List<Long> valid = loadValidTimestamps(nowMillis);
+            List<Long> valid = loadValidTimestamps(KEY_HOURLY_TIMESTAMPS, nowMillis);
             valid.add(nowMillis);
-            persistTimestamps(valid);
+            persistTimestamps(KEY_HOURLY_TIMESTAMPS, valid);
             return valid.size();
         }
     }
@@ -99,7 +100,32 @@ public class AccountRiskService {
 
     public int getHourlyDeliveredCountAt(long nowMillis) {
         synchronized (hourlyLock) {
-            List<Long> valid = loadValidTimestamps(nowMillis);
+            List<Long> valid = loadValidTimestamps(KEY_HOURLY_TIMESTAMPS, nowMillis);
+            return valid.size();
+        }
+    }
+
+    /** 记录一次岗位详情卡片点击（跨抓岗/投递会话与重启持久化 1 小时滑动窗口，防止短时连点刷爆详情接口）。 */
+    public int recordHourlyCardClick() {
+        return recordHourlyCardClickAt(System.currentTimeMillis());
+    }
+
+    public int recordHourlyCardClickAt(long nowMillis) {
+        synchronized (hourlyLock) {
+            List<Long> valid = loadValidTimestamps(KEY_HOURLY_CARD_TIMESTAMPS, nowMillis);
+            valid.add(nowMillis);
+            persistTimestamps(KEY_HOURLY_CARD_TIMESTAMPS, valid);
+            return valid.size();
+        }
+    }
+
+    public int getHourlyCardClickCount() {
+        return getHourlyCardClickCountAt(System.currentTimeMillis());
+    }
+
+    public int getHourlyCardClickCountAt(long nowMillis) {
+        synchronized (hourlyLock) {
+            List<Long> valid = loadValidTimestamps(KEY_HOURLY_CARD_TIMESTAMPS, nowMillis);
             return valid.size();
         }
     }
@@ -195,7 +221,11 @@ public class AccountRiskService {
         String activeEnd = getActiveEnd();
         boolean withinActiveHours = isWithinActiveHoursNow();
         int hourlyCount = getHourlyDeliveredCount();
+        int hourlyCardClicks = getHourlyCardClickCount();
+        com.getjobs.worker.common.DeliverySafetyGuard.PacePreset preset =
+                com.getjobs.worker.common.DeliverySafetyGuard.PacePreset.parse(pacePreset);
         int safeHourlyLimit = Math.max(1, hourlyLimit);
+        int safeHourlyCardClickLimit = Math.max(1, preset.maxCardClicksPerHour);
         int safeDailyLimit = Math.max(1, dailyLimit);
         boolean hasAlert = hasActiveAlert();
 
@@ -206,24 +236,26 @@ public class AccountRiskService {
             healthLevel = "alert";
             healthLabel = "需人工接管";
             healthSummary = activeAlertPlatform + "：" + activeAlertReason;
-        } else if (hourlyCount >= safeHourlyLimit || todayDelivered >= safeDailyLimit) {
+        } else if (hourlyCount >= safeHourlyLimit || todayDelivered >= safeDailyLimit || hourlyCardClicks >= safeHourlyCardClickLimit) {
             healthLevel = "caution";
             healthLabel = "额度已满";
-            healthSummary = hourlyCount >= safeHourlyLimit
+            healthSummary = hourlyCardClicks >= safeHourlyCardClickLimit
+                    ? "本小时详情卡片点击已达上限（" + hourlyCardClicks + "/" + safeHourlyCardClickLimit + "），建议休整 30–60 分钟"
+                    : (hourlyCount >= safeHourlyLimit
                     ? "本小时保守额度已用满（" + hourlyCount + "/" + safeHourlyLimit + "），建议稍作休整"
-                    : "今日定量额度已用满（" + todayDelivered + "/" + safeDailyLimit + "），明日自动重置";
+                    : "今日定量额度已用满（" + todayDelivered + "/" + safeDailyLimit + "），明日自动重置");
         } else if (!withinActiveHours) {
             healthLevel = "caution";
             healthLabel = "非活跃时段";
             healthSummary = "当前不在安全工作时段（" + activeStart + "–" + activeEnd + "），定时任务将自动避让";
-        } else if (hourlyCount * 100 >= safeHourlyLimit * 75 || todayDelivered * 100 >= safeDailyLimit * 80) {
+        } else if (hourlyCount * 100 >= safeHourlyLimit * 75 || todayDelivered * 100 >= safeDailyLimit * 80 || hourlyCardClicks * 100 >= safeHourlyCardClickLimit * 80) {
             healthLevel = "caution";
             healthLabel = "节流提醒";
-            healthSummary = "本小时/今日额度已接近上限，系统正按保守节奏护号";
+            healthSummary = "本小时浏览/投递额度已接近上限，系统正按保守节奏护号";
         } else {
             healthLevel = "healthy";
             healthLabel = "风控健康";
-            healthSummary = "安全时段内 · 配额充足 · 异常熔断护栏运行中";
+            healthSummary = "安全时段内 · 配额充足 · 卡片预过滤与异常熔断护栏运行中";
         }
 
         Map<String, Object> out = new LinkedHashMap<>();
@@ -236,10 +268,15 @@ public class AccountRiskService {
         out.put("withinActiveHours", withinActiveHours);
         out.put("hourlyCount", hourlyCount);
         out.put("hourlyLimit", safeHourlyLimit);
+        out.put("hourlyCardClicks", hourlyCardClicks);
+        out.put("hourlyCardClickLimit", safeHourlyCardClickLimit);
+        out.put("maxSessionMinutes", preset.maxSessionMinutes);
+        out.put("maxCardsPerKeyword", preset.maxCardsPerKeyword);
         out.put("todayDelivered", Math.max(0, todayDelivered));
         out.put("dailyLimit", safeDailyLimit);
         out.put("pendingHighScoreCount", Math.max(0, pendingHighScoreCount));
-        out.put("pacePreset", pacePreset != null ? pacePreset : "balanced");
+        out.put("pacePreset", preset.code);
+        out.put("paceLabel", preset.label);
         out.put("aiFailClosed", isAiFailClosed());
         out.put("activeAlert", hasAlert);
         out.put("alertId", activeAlertId);
@@ -249,8 +286,8 @@ public class AccountRiskService {
         return out;
     }
 
-    private List<Long> loadValidTimestamps(long nowMillis) {
-        String raw = getConfigOrDefault(KEY_HOURLY_TIMESTAMPS, "");
+    private List<Long> loadValidTimestamps(String configKey, long nowMillis) {
+        String raw = getConfigOrDefault(configKey, "");
         List<Long> valid = new ArrayList<>();
         if (raw.isEmpty()) return valid;
         long cutoff = nowMillis - ONE_HOUR_MILLIS;
@@ -267,9 +304,9 @@ public class AccountRiskService {
         return valid;
     }
 
-    private void persistTimestamps(List<Long> timestamps) {
+    private void persistTimestamps(String configKey, List<Long> timestamps) {
         String joined = timestamps.stream().map(String::valueOf).reduce((a, b) -> a + "," + b).orElse("");
-        configService.updateConfig(KEY_HOURLY_TIMESTAMPS, joined);
+        configService.updateConfig(configKey, joined);
     }
 
     private String getConfigOrDefault(String key, String fallback) {

@@ -402,11 +402,28 @@ public class Liepin {
             return;
         }
         
-        // 等待分页元素加载
-        page.waitForSelector(PAGINATION_BOX, new Page.WaitForSelectorOptions().setTimeout(10000));
+        // 兼容仅有 1 页或无结果（页面不渲染 .list-pagination-box）的场景，避免因等待分页条超时导致整个猎聘任务中断
+        try {
+            page.waitForSelector(
+                    JOB_CARDS + ", " + PAGINATION_BOX,
+                    new Page.WaitForSelectorOptions().setState(WaitForSelectorState.ATTACHED).setTimeout(10000)
+            );
+        } catch (Exception waitEx) {
+            if (checkPageRiskAndTrip(page)) {
+                return;
+            }
+            log.info("[猎聘] 关键词【{}】未检测到岗位列表或分页条（可能无匹配岗位），优雅跳过本关键词：{}", cleanKeyword, waitEx.getMessage());
+            info(String.format("【%s】暂未找到匹配岗位，自动跳过该关键词", cleanKeyword));
+            return;
+        }
         Locator paginationBox = page.locator(PAGINATION_BOX);
-        Locator lis = paginationBox.locator("li");
-        setMaxPage(lis);
+        if (paginationBox.count() > 0) {
+            Locator lis = paginationBox.locator("li");
+            setMaxPage(lis);
+        } else {
+            this.maxPage = 1;
+            log.info("[猎聘] 关键词【{}】仅 1 页结果（无分页条），按单页模式继续处理", cleanKeyword);
+        }
         
         for (int i = 0; i < maxPage; i++) {
             if (shouldStop() || safetyGuard.isTripped() || limitReached) {

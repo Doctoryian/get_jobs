@@ -36,7 +36,7 @@ import { commitWorkspace } from '@/lib/workspace-store'
 
 type PlatformFilter = 'all' | 'boss' | 'liepin' | '51job' | 'zhilian'
 type DecisionFilter = 'all' | 'PENDING' | 'DELIVERED' | 'INTERCEPTED'
-type PacePreset = 'conservative' | 'balanced' | 'fast'
+type PacePreset = 'recovery' | 'conservative' | 'balanced' | 'fast'
 
 interface CandidateItem {
   id: number
@@ -73,6 +73,9 @@ interface RiskStatus {
   withinActiveHours: boolean
   hourlyCount: number
   hourlyLimit: number
+  hourlyCardClicks?: number
+  hourlyCardClickLimit?: number
+  maxSessionMinutes?: number
   todayDelivered: number
   dailyLimit: number
   pendingHighScoreCount: number
@@ -153,9 +156,10 @@ const DECISION_META: Record<string, { label: string; cls: string }> = {
 }
 
 const PACE_OPTIONS: Array<{ value: PacePreset; label: string; desc: string }> = [
-  { value: 'conservative', label: '保守护号', desc: '14–28s · 12条/时' },
-  { value: 'balanced', label: '标准均衡', desc: '8–18s · 20条/时' },
-  { value: 'fast', label: '高效冲刺', desc: '4–10s · 35条/时' },
+  { value: 'recovery', label: '养号恢复期', desc: '25–55s · 详情≤25/时 · 每日≤6投 · 停发首图' },
+  { value: 'conservative', label: '保守护号', desc: '14–28s · 详情≤45/时 · 12条/时' },
+  { value: 'balanced', label: '标准均衡', desc: '8–18s · 详情≤70/时 · 20条/时' },
+  { value: 'fast', label: '高效冲刺', desc: '4–10s · 详情≤110/时 · 35条/时' },
 ]
 
 function scoreTone(score: number) {
@@ -214,6 +218,17 @@ function downloadBlob(filename: string, content: string, mime: string) {
 export default function CandidatesPoolPage() {
   const [platform, setPlatform] = useState<PlatformFilter>('all')
   const [decision, setDecision] = useState<DecisionFilter>('all')
+
+  useEffect(() => {
+    try {
+      const p = new URLSearchParams(window.location.search).get('platform')
+      if (p === 'boss' || p === 'liepin' || p === '51job' || p === 'zhilian') {
+        setPlatform(p)
+      }
+    } catch {
+      // ignore
+    }
+  }, [])
   const [minScoreFilter, setMinScoreFilter] = useState<number>(0)
   const [queryText, setQueryText] = useState('')
   const [onlyDoubleRest, setOnlyDoubleRest] = useState(false)
@@ -700,7 +715,10 @@ export default function CandidatesPoolPage() {
             <span className="font-semibold">{riskStatus.healthLabel}</span>
             <span>{riskStatus.healthSummary}</span>
             <span className="rounded-full border bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
-              本小时 {riskStatus.hourlyCount}/{riskStatus.hourlyLimit}
+              本小时投递 {riskStatus.hourlyCount}/{riskStatus.hourlyLimit}
+            </span>
+            <span className="rounded-full border bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
+              详情点击 {riskStatus.hourlyCardClicks ?? 0}/{riskStatus.hourlyCardClickLimit ?? 45}
             </span>
             <span className="rounded-full border bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
               安全时段 {riskStatus.activeHoursEnabled ? `${riskStatus.activeStart}–${riskStatus.activeEnd}` : '未限'}
@@ -716,11 +734,11 @@ export default function CandidatesPoolPage() {
               </Button>
             )}
             <Link
-              href="/ai-config"
+              href="/#channels"
               prefetch={false}
               className="rounded-md border bg-background/80 px-2.5 py-1 text-[11px] font-medium text-foreground hover:bg-background"
             >
-              调整风控策略
+              全局策略与护号
             </Link>
           </div>
         </div>
