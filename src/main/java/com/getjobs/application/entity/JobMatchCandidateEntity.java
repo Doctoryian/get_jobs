@@ -1,9 +1,12 @@
 package com.getjobs.application.entity;
 
+import com.baomidou.mybatisplus.annotation.FieldStrategy;
 import com.baomidou.mybatisplus.annotation.IdType;
 import com.baomidou.mybatisplus.annotation.TableField;
 import com.baomidou.mybatisplus.annotation.TableId;
 import com.baomidou.mybatisplus.annotation.TableName;
+import com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 
 import java.time.LocalDateTime;
@@ -12,8 +15,12 @@ import java.time.LocalDateTime;
  * 简历与岗位 JD 匹配候选记录（先抓取 AI 打分，支持界面预览与人工勾选投递）。
  */
 @Data
-@TableName("gj_job_match_candidate")
+@TableName(value = "gj_job_match_candidate", autoResultMap = true)
 public class JobMatchCandidateEntity {
+
+    /** 只记录本机观察到的动作和当时用于匹配的材料，不代表平台已收件。 */
+    public record DeliveryTrace(String day, String kind, String resumeVersionId, String resumeLabel,
+                                String greetingDraft, String jdSummary, String jdSource) {}
 
     @TableId(type = IdType.AUTO)
     private Long id;
@@ -41,6 +48,13 @@ public class JobMatchCandidateEntity {
 
     @TableField("encrypt_id")
     private String encryptId;
+
+    @JsonIgnore
+    @TableField("posting_key")
+    private String postingKey;
+
+    @TableField("jd_source")
+    private String jdSource;
 
     @TableField("jd_summary")
     private String jdSummary;
@@ -78,8 +92,12 @@ public class JobMatchCandidateEntity {
     @TableField("red_flag_tags")
     private String redFlagTags;
 
-    @TableField("delivered")
+    // 动作与快照只能通过同一条条件更新写入，重评分和编辑草稿不能回退或覆盖。
+    @TableField(value = "delivered", updateStrategy = FieldStrategy.NEVER)
     private Integer delivered;
+
+    @TableField(value = "delivery_trace", typeHandler = JacksonTypeHandler.class, updateStrategy = FieldStrategy.NEVER)
+    private DeliveryTrace deliveryTrace;
 
     @TableField("created_at")
     private LocalDateTime createdAt;

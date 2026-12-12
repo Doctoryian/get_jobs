@@ -4,10 +4,28 @@ import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 class ScheduledDeliveryServiceTest {
+
+    @Test
+    void digestKeepsUnscoredAndRejectedSeparateWithoutSendingMessages() {
+        var pool = mock(ResumeMatchService.class);
+        when(pool.getAnalytics("all")).thenReturn(Map.of("totals", Map.of(
+                "skipOutsourcing", 0, "skipBlacklist", 0, "skipDuplicate", 1,
+                "skipAi", 2, "unscored", 4, "scoreFailed", 3, "matchPending", 0)));
+        when(pool.getTopPendingCandidates(8)).thenReturn(List.of());
+        var scheduler = new ScheduledDeliveryService(null, pool, null, null, null, null, null, null, null);
+        String digest = scheduler.buildWeChatDigest("试算完成", "scan");
+        assertTrue(digest.contains("候选池累计"));
+        assertTrue(digest.contains("AI 未达标 2｜未评分待核实 4（其中评分失败 3）｜达标待投 0"));
+        assertFalse(digest.contains("微调门槛"));
+        assertFalse(digest.contains("null"));
+    }
 
     @Test
     void parsesTimesAndPlatformsSafely() {

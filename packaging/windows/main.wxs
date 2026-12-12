@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="$(var.JpProductCode)" Name="$(var.JpAppName)" Version="$(var.JpAppVersion)"
+           Language="1033" Manufacturer="$(var.JpAppVendor)" UpgradeCode="$(var.JpProductUpgradeCode)">
+    <Package InstallScope="perUser" Platform="x64" InstallerVersion="200" Compressed="yes"
+             Description="$(var.JpAppDescription)" Manufacturer="$(var.JpAppVendor)" />
+    <Media Id="1" Cabinet="Data.cab" EmbedCab="yes" />
+
+    <!-- Get Job has three-part MSI versions. Native detection must not be overwritten
+         by jpackage's second lookup, which can miss an existing per-user product. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of Get Job is already installed." />
+
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPCOMMENTS" Value="$(var.JpAppDescription)" />
+    <Property Id="ARPCONTACT" Value="$(var.JpAppVendor)" />
+    <Property Id="ARPSIZE" Value="$(var.JpAppSizeKb)" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Doctoryian/get_jobs" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Doctoryian/get_jobs/releases/latest" />
+    <!-- Windows Installer rebuilds the uninstall entry on a repair as well. -->
+    <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize" Sequence="execute">
+      NOT Installed OR REINSTALL
+    </SetProperty>
+    <?ifdef JpIcon ?>
+      <Icon Id="GetJobIcon" SourceFile="$(var.JpIcon)" />
+      <Property Id="ARPPRODUCTICON" Value="GetJobIcon" />
+    <?endif?>
+
+    <!-- This is jpackage's directory ID for the existing 'Get Job' Start menu group. -->
+    <Directory Id="TARGETDIR" Name="SourceDir" />
+    <DirectoryRef Id="dir5a1250a65e033f82a6c0dee1cc258816">
+      <Component Id="GetJobUninstallShortcutComp" Guid="B867590C-CE84-4AF3-ABD8-90B629F0133B" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\Get Job (Noncommercial Trial)\GetJob\UninstallEntry"
+                       Name="installed" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="UninstallGetJobShortcut" Name="卸载 GetJob" Target="[System64Folder]msiexec.exe"
+                  Arguments="/x [ProductCode]" Description="卸载 Get Job 应用程序（保留个人资料目录）" />
+      </Component>
+    </DirectoryRef>
+    <Feature Id="DefaultFeature" Title="!(loc.MainFeatureTitle)" Level="1">
+      <ComponentGroupRef Id="Shortcuts" />
+      <ComponentRef Id="GetJobUninstallShortcutComp" />
+      <ComponentGroupRef Id="Files" />
+      <ComponentGroupRef Id="FileAssociations" />
+    </Feature>
+    <UIRef Id="JpUI" />
+  </Product>
+</Wix>

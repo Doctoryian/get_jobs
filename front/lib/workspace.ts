@@ -51,10 +51,23 @@ export type JobDraft = {
   title: string; company: string; location: string; salary: string; workplace: Workplace
   experience: string; degree: string; skills: string; description: string; url: string
 }
+export const JD_SOURCES = {
+  DETAIL: '岗位详情', CARD: '招聘卡片', SUMMARY: '平台摘要', TRUNCATED: '原文已截断',
+  MISSING: '缺少岗位说明', LEGACY: '历史资料，完整度未知',
+} as const
+export const TRACE_KINDS = {
+  CONTACT_CLICK: '已点击沟通 · 待核实', APPLICATION_CLICK: '已点击申请 · 待核实',
+  BATCH_REPORTED: '平台报告整批成功',
+} as const
+export type DeliveryTrace = {
+  day: string; kind: keyof typeof TRACE_KINDS; resumeVersionId: string; resumeLabel: string
+  jdSummary: string; jdSource: keyof typeof JD_SOURCES; greetingDraft: string
+}
 export type Job = JobDraft & {
   id: string; source: Source; sourceApplied: boolean; createdAt: string; stage: JobStage
   appliedOn: string; followUp: string; note: string; resumeId: string; prep: PrepStep[]
   interviews?: InterviewRound[]
+  deliveryTrace?: DeliveryTrace
 }
 export type Filters = {
   query: string; exclude: string; location: string; source: Source | 'any'; stage: JobStage | 'any'
@@ -160,6 +173,7 @@ export function updateJobDetails(current: Job[], id: string, draft: JobDraft) {
   if (url && current.some(x => x.id !== id && linkKey(x.url) === url)) throw new Error('此渠道链接已存在于另一条岗位记录。')
   return current.map(x => x.id === id ? {
     ...next, stage: x.stage, appliedOn: x.appliedOn, followUp: x.followUp, note: x.note, resumeId: x.resumeId, prep: x.prep,
+    ...(x.deliveryTrace ? { deliveryTrace: x.deliveryTrace } : {}),
     ...(x.interviews ? { interviews: x.interviews } : {}),
   } : x)
 }
@@ -290,6 +304,7 @@ export function jobApplicationSignal(job: Job, manual: ManualApplicationSignal |
   if (manual) return manual
   if (job.sourceApplied) return 'imported'
   if (job.appliedOn || job.stage === 'applied') return 'progress'
+  if (job.deliveryTrace) return 'review'
 }
 
 export function isUnreviewedOpportunity(job: Job, signal: ApplicationSignal | undefined) {
@@ -822,11 +837,16 @@ function validFilters(v: unknown) {
     orAny(v.source, SOURCES) && orAny(v.stage, JOB_STAGES) && orAny(v.workplace, WORKPLACES) &&
     key(v.order, ORDER) && typeof v.includeUnknownSalary === 'boolean'
 }
+function validTrace(v: unknown) {
+  return isRecord(v) && Object.keys(v).length === 7 && key(v.kind, TRACE_KINDS) && key(v.jdSource, JD_SOURCES) &&
+    v.day !== '' && date(v.day) && fields(v, { resumeVersionId: 128, resumeLabel: 120, greetingDraft: 600, jdSummary: 4000 })
+}
 function validJob(v: RecordValue) {
   return fields(v, { title: 120, company: 120, location: 100, salary: 100, experience: 100, degree: 100, skills: 400, description: 4000, note: 1600 }) &&
     required(v.title) && required(v.company) && safeLink(v.url) && key(v.workplace, WORKPLACES) &&
     key(v.source, SOURCES) && key(v.stage, JOB_STAGES) && typeof v.sourceApplied === 'boolean' &&
     stamp(v.createdAt) && date(v.appliedOn) && date(v.followUp) && (v.resumeId === '' || isWorkspaceId(v.resumeId)) &&
+    (!Object.hasOwn(v, 'deliveryTrace') || (v.source !== 'manual' && validTrace(v.deliveryTrace))) &&
     Array.isArray(v.prep) && v.prep.length <= Object.keys(PREP_STEPS).length &&
     v.prep.every(x => key(x, PREP_STEPS)) && new Set(v.prep).size === v.prep.length &&
     (!Object.hasOwn(v, 'interviews') || validInterviews(v.interviews))

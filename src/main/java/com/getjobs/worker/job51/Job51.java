@@ -1,5 +1,6 @@
 package com.getjobs.worker.job51;
 
+import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.service.Job51Service;
 import com.getjobs.worker.utils.JobUtils;
 import com.getjobs.worker.utils.PlaywrightUtil;
@@ -69,10 +70,9 @@ public class Job51 {
     private final java.util.Set<String> processedRequestIds = new java.util.HashSet<>();
     @Getter
     private int currentPageNum = 0;
-    // 当前页从JSON拦截到的jobId列表
-    private final java.util.List<Long> currentPageJobIds = new java.util.ArrayList<>();
 
     private static final int DEFAULT_MAX_PAGE = 50;
+    private static final int MAX_BATCH_SIZE = 5;
     private static final String BASE_URL = "https://we.51job.com/pc/search?";
 
     /**
@@ -92,9 +92,6 @@ public class Job51 {
         scanMatchedCount = 0;
         scannedInKeyword = 0;
         processedRequestIds.clear();
-        synchronized (currentPageJobIds) {
-            currentPageJobIds.clear();
-        }
         safetyGuard = resumeMatchService != null
                 ? resumeMatchService.createSafetyGuard(maxPerRunOverride)
                 : com.getjobs.worker.common.DeliverySafetyGuard.fromPreset("balanced", maxPerRunOverride);
@@ -147,7 +144,7 @@ public class Job51 {
                     PlaywrightUtil.sleep(2);
                     sent++;
                     if (resumeMatchService != null && item.getId() != null) {
-                        resumeMatchService.markDeliveredById(item.getId());
+                        resumeMatchService.markCandidateAction(item);
                     }
                     safetyGuard.recordDeliverySuccess();
                     final int stepNum = idx + 1;
@@ -212,7 +209,7 @@ public class Job51 {
             long duration = System.currentTimeMillis() - startTime;
             String message = scanOnlyMode
                     ? String.format("51job抓岗打分完成，共发现%d个达标岗位，用时%s", scanMatchedCount, formatDuration(duration))
-                    : String.format("51job投递完成，共投递%d个简历，用时%s", resultList.size(), formatDuration(duration));
+                    : String.format("51job 本轮已记录 %d 个申请操作，实际结果请核对平台回执，用时%s", resultList.size(), formatDuration(duration));
             sendProgress(message, null, null);
 
         } catch (Exception e) {
@@ -281,13 +278,6 @@ public class Job51 {
                                     } catch (Throwable ignored) {}
                                     if (isJson) {
                                         job51Service.parseAndPersistJob51SearchJson(text);
-                                        List<Long> jobIds = extractJobIdsFromJson(text);
-                                        if (jobIds != null && !jobIds.isEmpty()) {
-                                            synchronized (currentPageJobIds) {
-                                                currentPageJobIds.clear();
-                                                currentPageJobIds.addAll(jobIds);
-                                            }
-                                        }
                                         if (requestId != null && !requestId.isBlank()) processedRequestIds.add(requestId);
                                     }
                                 }
@@ -368,7 +358,7 @@ public class Job51 {
 
                 // 投递/抓岗当前页面的所有职位
                 deliverCurrentPage();
-                if (reachedDailyLimit) break;
+                if (reachedDailyLimit || safetyGuard.isTripped() || shouldStop()) break;
                 if (scanOnlyMode && scannedInKeyword >= scanCapPerKeyword()) {
                     sendProgress(String.format("【%s】已达抓岗上限(%d)，切换下一关键词", keyword, scanCapPerKeyword()), null, null);
                     break;
@@ -415,24 +405,15 @@ public class Job51 {
         try {
             PlaywrightUtil.sleep(1);
 
-            // 查找所有职位的checkbox
-            Locator checkboxes = page.locator("div.ick");
-            if (checkboxes.count() == 0) { return; }
-
-            // 查找职位名称、公司名称、薪资、地区与卡片容器
-            Locator titles = page.locator("[class*='jname text-cut']");
-            Locator companies = page.locator("[class*='cname text-cut']");
-            Locator salaries = page.locator("[class*='sal shrink-0'], span.sal");
+            // 同一张卡片内取字段和勾选框。独立的全页数组遇到缺字段会把相邻职位错配。
             Locator cards = page.locator("div.joblist-item");
-
-            int jobCount = checkboxes.count();
+            int jobCount = cards.count();
 
             // 选中未命中外包/黑名单/跨平台去重/同司同类拒投且未超安全上限的职位
             java.util.Set<String> blackCompanies = bossService != null ? bossService.getBlackCompanies() : java.util.Collections.emptySet();
             java.util.Set<String> blackJobs = bossService != null ? bossService.getBlackJobs() : java.util.Collections.emptySet();
             java.util.Set<String> rejectedRoles = bossService != null ? bossService.getBlackCompanyRoles() : java.util.Collections.emptySet();
-            int selectedCount = 0;
-            java.util.List<String[]> checkedBatch = new java.util.ArrayList<>();
+            List<JobMatchCandidateEntity> checkedBatch = new ArrayList<>();
             for (int i = 0; i < jobCount; i++) {
                 if (shouldStop()) {
                     return;
@@ -443,30 +424,18 @@ public class Job51 {
                 scannedInKeyword++;
 
                 try {
-                    String title = i < titles.count() ? safeTrim(titles.nth(i).textContent()) : "未知职位";
-                    String company = i < companies.count() ? safeTrim(companies.nth(i).textContent()) : "未知公司";
-                    String salary = i < salaries.count() ? safeTrim(salaries.nth(i).textContent()) : "";
-                    String location = "";
-                    String jobUrl = null;
-                    String jdSummary = null;
-                    if (i < cards.count()) {
-                        Locator card = cards.nth(i);
-                        try {
-                            Locator linkEl = card.locator("a[href*='51job.com']").first();
-                            if (linkEl.count() > 0) jobUrl = normalize51Url(linkEl.getAttribute("href"));
-                        } catch (Exception ignored) {}
-                        try {
-                            String areaTxt = card.locator(".area, [class*='shrink-0']").last().textContent();
-                            if (areaTxt != null) location = safeTrim(areaTxt);
-                        } catch (Exception ignored) {}
-                        try {
-                            String rawCard = safeTrim(card.innerText());
-                            if (!rawCard.isEmpty()) {
-                                jdSummary = rawCard.replaceAll("\\s+", " ");
-                                if (jdSummary.length() > 360) jdSummary = jdSummary.substring(0, 360);
-                            }
-                        } catch (Exception ignored) {}
+                    Locator card = cards.nth(i);
+                    String title = cardText(card, "[class*='jname text-cut']");
+                    String company = cardText(card, "[class*='cname text-cut']");
+                    if (title.isBlank() || company.isBlank()) {
+                        log.warn("[51job] 第 {} 张卡片缺少岗位名或公司名，未归入相邻岗位", i + 1);
+                        continue;
                     }
+                    String salary = cardText(card, "[class*='sal shrink-0'], span.sal");
+                    String location = cardText(card, ".area, [class*='job-area']");
+                    Locator link = card.locator("a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href]").first();
+                    String jobUrl = link.count() == 0 ? null : normalize51Url(link.getAttribute("href"));
+                    String jdSummary = safeTrim(card.innerText()).replaceAll("\\s+", " ");
 
                     String outsourcingReason = com.getjobs.worker.common.JobRelevanceFilter.findOutsourcingReason(
                             company, title, jdSummary);
@@ -501,7 +470,7 @@ public class Job51 {
                         log.warn("[51job] {}", guard.reason());
                         sendProgress(guard.reason(), resultList.size(), null);
                         reachedDailyLimit = true;
-                        break;
+                        return;
                     }
                     int minScore = resumeMatchService != null ? resumeMatchService.getMinScore() : com.getjobs.worker.common.JobRelevanceFilter.DEFAULT_MIN_SCORE;
                     com.getjobs.application.service.ResumeMatchService.SelectedResume sel = resumeMatchService != null
@@ -514,12 +483,12 @@ public class Job51 {
                             com.getjobs.worker.common.JobRelevanceFilter.evaluateAiScore(
                                     aiService, resumeText, company, title, salary, jdSummary, currentKeyword, minScore);
                     if (!aiScore.matched()) {
-                        log.info("[51job] AI评分不足({}<{})，跳过 | 公司：{} | 岗位：{} | 原因：{}", aiScore.score(), minScore, company, title, aiScore.riskReason());
-                        record51Candidate(company, title, salary, location, jobUrl, jdSummary, aiScore.score(), "SKIP_AI", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
+                        log.info("[51job] 未达标或未判定（{}，门槛{}），跳过 | 公司：{} | 岗位：{} | 原因：{}", aiScore.decision(), minScore, company, title, aiScore.riskReason());
+                        record51Candidate(company, title, salary, location, jobUrl, jdSummary, aiScore.score(), aiScore.decision(), aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
                         continue;
                     }
                     // 修复 Bug：批量点击提交前先记 delivered=false
-                    record51Candidate(company, title, salary, location, jobUrl, jdSummary, aiScore.score(), "MATCH", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
+                    var candidate = record51Candidate(company, title, salary, location, jobUrl, jdSummary, aiScore.score(), "MATCH", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
                     if (scanOnlyMode) {
                         scanMatchedCount++;
                         sendProgress(String.format("[51job] 抓岗达标(%d分)：%s · %s", aiScore.score(), company, title), scanMatchedCount, null);
@@ -527,31 +496,34 @@ public class Job51 {
                         continue;
                     }
 
-                    // 限制单页单批最多勾选 5 个，避免整页 20 条瞬间批量轰炸触发风控
-                    if (selectedCount >= 5) {
-                        log.info("[51job] 单页批量勾选已达保守上限(5条)，本页其余达标岗延后处理");
-                        break;
-                    }
+                    if (candidate == null || candidate.getId() == null || Integer.valueOf(1).equals(candidate.getDelivered())
+                            || checkedBatch.stream().anyMatch(item -> item.getId().equals(candidate.getId()))) continue;
+                    if (checkedBatch.size() >= batchCapacity()) break;
 
-                    Locator checkbox = checkboxes.nth(i);
+                    Locator checkbox = card.locator("div.ick");
+                    if (checkbox.count() != 1) continue;
                     com.getjobs.worker.common.HumanBehaviorPacer.smoothScrollIntoView(page, checkbox, this::shouldStop);
                     com.getjobs.worker.common.HumanBehaviorPacer.checkboxSelectPause(safetyGuard.getPreset(), this::shouldStop);
+                    if (shouldStop() || safetyGuard.isTripped()) return;
                     try {
                         checkbox.click(new Locator.ClickOptions().setTimeout(3000));
-                    } catch (Exception clickErr) {
-                        checkbox.evaluate("el => el.click()");
+                    } catch (RuntimeException clickErr) {
+                        pauseBatch("勾选状态不明确，未提交本批岗位，请在原页面核实");
+                        return;
                     }
 
-                    checkedBatch.add(new String[]{company, title});
-                    selectedCount++;
-                } catch (Exception e) { /* 静默 */ }
+                    checkedBatch.add(candidate);
+                    if (checkedBatch.size() >= batchCapacity()) break;
+                } catch (Exception e) {
+                    log.warn("[51job] 第 {} 张岗位卡片处理失败：{}", i + 1, e.getClass().getSimpleName());
+                }
             }
 
             if (scanOnlyMode) {
                 return;
             }
 
-            if (selectedCount == 0) {
+            if (checkedBatch.isEmpty()) {
                 log.info("[51job] 当前页无可投递岗位（均被规则跳过或达到保守上限），跳过批量投递");
                 return;
             }
@@ -565,21 +537,20 @@ public class Job51 {
                     com.getjobs.worker.common.HumanBehaviorPacer.sampleHumanDelayMillis(800L, 1600L), this::shouldStop);
 
             // 点击批量投递按钮
-            clickBatchDeliverButton();
+            if (!clickBatchDeliverButton(checkedBatch.size())) return;
 
-            // 仅在批量投递点击完成后再记为已投递并累加安全计数
-            for (String[] pair : checkedBatch) {
-                resultList.add(pair[0] + " | " + pair[1]);
+            // 只记录本次有明确 ID 的勾选项；点击不是逐岗成功回执。
+            boolean allRecorded = true;
+            for (var candidate : checkedBatch) {
+                resultList.add(candidate.getCompanyName() + " | " + candidate.getJobName());
                 safetyGuard.recordDeliverySuccess();
-                if (resumeMatchService != null) {
-                    resumeMatchService.markDeliveredByJob("51job", pair[0], pair[1]);
-                }
+                if (!resumeMatchService.markCandidateAction(candidate)) allRecorded = false;
             }
 
             PlaywrightUtil.sleep(3);
 
             // 处理投递成功弹窗
-            handleDeliverySuccessDialog();
+            handleDeliverySuccessDialog(allRecorded ? checkedBatch : List.of());
 
             // 处理单独投递申请弹窗
             handleSeparateDeliveryDialog();
@@ -590,6 +561,11 @@ public class Job51 {
         } catch (Exception e) {
             log.error("投递当前页面失败", e);
         }
+    }
+
+    private static String cardText(Locator card, String selector) {
+        var field = card.locator(selector).first();
+        return field.count() == 0 ? "" : safeTrim(field.textContent());
     }
 
     private static String safeTrim(String s) {
@@ -604,13 +580,13 @@ public class Job51 {
         return t;
     }
 
-    private void record51Candidate(
+    private JobMatchCandidateEntity record51Candidate(
             String company, String title, String salary, String location, String jobUrl, String jdSummary,
             int score, String decision, String evidence, String risk, boolean delivered,
             String resumeVersionId, String resumeLabel
     ) {
-        if (resumeMatchService == null) return;
-        com.getjobs.application.entity.JobMatchCandidateEntity c = new com.getjobs.application.entity.JobMatchCandidateEntity();
+        if (resumeMatchService == null) return null;
+        JobMatchCandidateEntity c = new JobMatchCandidateEntity();
         c.setPlatform("51job");
         c.setKeyword(currentKeyword);
         c.setCompanyName(company != null ? company : "");
@@ -626,53 +602,53 @@ public class Job51 {
         c.setResumeVersionId(resumeVersionId);
         c.setResumeLabel(resumeLabel);
         c.setDelivered(delivered ? 1 : 0);
-        resumeMatchService.recordCandidate(c);
+        return resumeMatchService.recordCandidate(c);
     }
 
-    private void clickBatchDeliverButton() {
-        int retryCount = 0;
-        boolean success = false;
+    private int batchCapacity() {
+        return Math.min(MAX_BATCH_SIZE, safetyGuard.remainingDeliverySlots());
+    }
 
-        while (!success && retryCount < 5) {
-            try {
-                if (shouldStop()) {
-                    return;
-                }
+    private void pauseBatch(String reason) {
+        safetyGuard.tripForHumanTakeover("前程无忧", reason, null);
+        sendProgress(reason, resultList.size(), null);
+    }
 
-                // 查找批量投递按钮
-                Locator parent = page.locator("div.tabs_in");
-                Locator buttons = parent.locator("button.p_but");
-
-                if (buttons.count() > 1) {
-                    PlaywrightUtil.sleep(1);
-                    buttons.nth(1).click();
-                    
-                    // 🚨 点击后立即检测“日投递上限”提示（短暂出现，需快速多次检测）
-                    for (int i = 0; i < 10; i++) {
-                        try { Thread.sleep(200); } catch (InterruptedException ignored) {} // 每200ms检测一次
-                        if (detectDailyLimitToast51job()) {
-                            reachedDailyLimit = true;
-                            log.warn("点击投递按钮后，检测到 51job 日投递上限提示，停止投递");
-                            sendProgress("检测到日投递上限，任务已停止", null, null);
-                            return;
-                        }
-                    }
-                    
-                    success = true;
-                } else {
-                    break;
-                }
-            } catch (Exception e) {
-                retryCount++;
-                PlaywrightUtil.sleep(1);
+    // 提交是不可安全重试的操作。异常可能发生在平台已经接收请求之后。
+    boolean clickBatchDeliverButton(int selected) {
+        if (selected <= 0 || selected > batchCapacity() || shouldStop() || reachedDailyLimit) return false;
+        try {
+            Locator buttons = page.locator("div.tabs_in").locator("button.p_but");
+            if (buttons.count() != 2) {
+                pauseBatch("批量操作按钮不明确，未提交本批岗位，请在原页面核实");
+                return false;
             }
+            PlaywrightUtil.sleep(1);
+            if (shouldStop() || selected > batchCapacity() || Thread.currentThread().isInterrupted()) return false;
+            buttons.nth(1).click();
+            for (int i = 0; i < 10; i++) {
+                Thread.sleep(200);
+                if (detectDailyLimitToast51job()) {
+                    reachedDailyLimit = true;
+                    sendProgress("检测到日投递上限，任务已停止", null, null);
+                    return false;
+                }
+            }
+            return true;
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            pauseBatch("提交检查中断，不会重复提交，请核对平台记录");
+        } catch (RuntimeException problem) {
+            log.warn("[51job] 批量操作状态不明：{}", problem.getClass().getSimpleName());
+            pauseBatch("批量操作状态不明，不会重复提交，请核对平台记录");
         }
+        return false;
     }
 
     /**
      * 处理投递成功弹窗
      */
-    private void handleDeliverySuccessDialog() {
+    private void handleDeliverySuccessDialog(List<JobMatchCandidateEntity> checkedBatch) {
         try {
             PlaywrightUtil.sleep(2);
 
@@ -691,42 +667,26 @@ public class Job51 {
             }
 
             // 兼容提示弹框：投递成功N个，未投递M个（更稳健选择器）
-            Locator elDialogBody = page.locator(".el-dialog__body");
-            if (elDialogBody.count() > 0) {
+            Locator elDialogBody = page.locator(".el-dialog__body:visible");
+            if (elDialogBody.count() == 1) {
                 String dialogText = elDialogBody.first().innerText();
                 if (dialogText != null && dialogText.contains("投递成功")) {
-                    Integer successNum = null;
-                    Integer failNum = null;
-                    try {
-                        java.util.regex.Matcher m1 = java.util.regex.Pattern.compile("投递成功\\D*(\\d+)").matcher(dialogText);
-                        if (m1.find()) successNum = Integer.parseInt(m1.group(1));
-                        java.util.regex.Matcher m2 = java.util.regex.Pattern.compile("未投递\\D*(\\d+)").matcher(dialogText);
-                        if (m2.find()) failNum = Integer.parseInt(m2.group(1));
-                    } catch (Exception ignored) {}
+                    Integer successNum = receiptCount(dialogText, "投递成功");
+                    Integer failNum = receiptCount(dialogText, "未投递");
                     log.info("[51job] 投递结果：成功 {} 个，未投递 {} 个", successNum, failNum);
                     sendProgress(String.format("投递结果：成功 %s 个，未投递 %s 个", successNum == null ? "?" : successNum, failNum == null ? "?" : failNum), null, null);
 
-                    // ✅ 投递成功后，标记数据库中的岗位为已投递
-                    if (successNum != null && successNum > 0) {
-                        try {
-                            List<Long> deliveredIds = new ArrayList<>();
-                            synchronized (currentPageJobIds) {
-                                deliveredIds.addAll(currentPageJobIds);
+                    // 仅有成功数量时不能猜测哪几个职位成功，更不能按整页前 N 个岗位回写。
+                    var confirmed = confirmedJobIds(checkedBatch, successNum, failNum);
+                    if (!confirmed.isEmpty()) {
+                        for (var row : checkedBatch) {
+                            if (!resumeMatchService.confirm51JobReceipt(row)) {
+                                log.warn("[51job] 首次操作记录不一致，未替换岗位 {} 的材料", row.getId());
                             }
-                            if (!deliveredIds.isEmpty()) {
-                                // 只标记成功投递的数量（取成功数和缓存数的较小值）
-                                int markCount = Math.min(successNum, deliveredIds.size());
-                                List<Long> toMark = deliveredIds.subList(0, markCount);
-                                job51Service.markDeliveredBatch(toMark);
-                                log.info("[51job] 标记已投递 {} 个职位", toMark.size());
-                            } else {
-                                log.warn("[51job] 当前页没有缓存的jobId，无法标记投递状态");
-                            }
-                        } catch (Exception e) {
-                            log.warn("[51job] 标记投递状态失败: {}", e.getMessage());
                         }
+                        job51Service.markDeliveredBatch(confirmed);
                     } else {
-                        log.warn("[51job] 投递成功数量为0或未解析到，不标记投递状态");
+                        log.warn("[51job] 无法逐岗核实批次回执，保留待核实记录");
                     }
 
                     // 优先点击“确定/关闭”按钮，其次点右上角关闭，再次退格键
@@ -1047,92 +1007,6 @@ public class Job51 {
         return url.toString();
     }
 
-    /**
-     * 采集当前页所有岗位的 jobId（解析 jobdetail 链接/数据属性）
-     */
-    private List<Long> collectJobIdsOnPage() {
-        List<Long> ids = new ArrayList<>();
-        try {
-            // 1) 解析常见 jobdetail 链接形态
-            Locator anchors = page.locator(
-                    "a[href*='/pc/jobdetail?jobId='], " +
-                    "a[href*='/pc/jobdetail'], " +
-                    "a[href*='jobs.51job.com/'], " +
-                    "a.jname[href]"
-            );
-            int count = anchors.count();
-            for (int i = 0; i < count; i++) {
-                try {
-                    String href = anchors.nth(i).getAttribute("href");
-                    Long id = parseJobIdFromHref(href);
-                    if (id != null) ids.add(id);
-                } catch (Exception ignored) {}
-            }
-
-            // 2) 解析卡片上的数据属性（部分页面存在）
-            try {
-                Locator cards = page.locator("[data-jobid], [data-analysis-jobid], [data-job-id]");
-                int c = cards.count();
-                for (int i = 0; i < c; i++) {
-                    try {
-                        String v = null;
-                        Locator card = cards.nth(i);
-                        v = v == null ? card.getAttribute("data-jobid") : v;
-                        v = v == null ? card.getAttribute("data-analysis-jobid") : v;
-                        v = v == null ? card.getAttribute("data-job-id") : v;
-                        if (v != null) {
-                            try {
-                                Long id = Long.parseLong(v.replaceAll("[^0-9]", ""));
-                                if (id != null) ids.add(id);
-                            } catch (Exception ignored) {}
-                        }
-                    } catch (Exception ignored) {}
-                }
-            } catch (Exception ignored) {}
-
-            // 去重
-            java.util.Set<Long> uniq = new java.util.LinkedHashSet<>(ids);
-            ids = new java.util.ArrayList<>(uniq);
-
-            // 记录采集到的数量与部分样例，便于诊断
-            try {
-                if (!ids.isEmpty()) {
-                    String sample = ids.stream().limit(5).map(String::valueOf).collect(java.util.stream.Collectors.joining(", "));
-                    log.info("[51job] 当前页采集到 {} 个 jobId, 示例: {}", ids.size(), sample);
-                } else {
-                    // 采集为空：按用户约定视为达到投递上限/页面结构变化，立即通知并停止
-                    log.warn("[51job] 当前页未采集到任何 jobId，可能页面结构变化或选择器不匹配");
-                    // 向前端推送警告，便于按钮重置
-                    sendProgress("[51job] 当前页未采集到任何 jobId，可能页面结构变化或选择器不匹配", null, null);
-                    // 设置达上限标记，外层循环将终止
-                    reachedDailyLimit = true;
-                }
-            } catch (Exception ignored) {}
-        } catch (Exception e) {
-            log.debug("采集当前页 jobId 失败: {}", e.getMessage());
-        }
-        return ids;
-    }
-
-    private Long parseJobIdFromHref(String href) {
-        if (href == null || href.isEmpty()) return null;
-        try {
-            java.util.regex.Matcher m = java.util.regex.Pattern.compile("[?&]jobId=(\\d+)").matcher(href);
-            if (m.find()) {
-                return Long.parseLong(m.group(1));
-            }
-            java.util.regex.Matcher m2 = java.util.regex.Pattern.compile("/(\\d+)\\.html").matcher(href);
-            if (m2.find()) {
-                return Long.parseLong(m2.group(1));
-            }
-            // 兜底：从路径段中找较长数字片段
-            java.util.regex.Matcher m3 = java.util.regex.Pattern.compile("(\\d{5,})").matcher(href);
-            if (m3.find()) {
-                return Long.parseLong(m3.group(1));
-            }
-        } catch (Exception ignored) {}
-        return null;
-    }
 
     /**
      * 格式化时长
@@ -1167,51 +1041,24 @@ public class Job51 {
         return shouldStopCallback != null && shouldStopCallback.get();
     }
 
-    /**
-     * 从JSON文本中提取jobId列表
-     */
-    private List<Long> extractJobIdsFromJson(String json) {
-        List<Long> jobIds = new ArrayList<>();
-        if (json == null || json.trim().isEmpty()) {
-            return jobIds;
+    static Integer receiptCount(String text, String label) {
+        var match = java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(label)
+                + "[\\s:：]*([0-9]{1,3})(?![0-9]|\\s*[./．／,，]\\s*[0-9])").matcher(text);
+        if (!match.find()) return null;
+        int count = Integer.parseInt(match.group(1));
+        return match.find() ? null : count;
+    }
+
+    static List<Long> confirmedJobIds(List<JobMatchCandidateEntity> checked,
+                                      Integer success, Integer failed) {
+        if (success == null || success != checked.size() || !Integer.valueOf(0).equals(failed)) return List.of();
+        var result = new java.util.LinkedHashSet<Long>();
+        for (var row : checked) {
+            if (row == null || !"51job".equals(row.getPlatform())) return List.of();
+            String key = row.getPostingKey();
+            if (key == null || !key.matches("id:[1-9][0-9]{0,17}")) return List.of();
+            result.add(Long.valueOf(key.substring(3)));
         }
-        
-        try {
-            com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
-            com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(json);
-            
-            // 兼容多种列表命名
-            com.fasterxml.jackson.databind.JsonNode list = root.path("data").path("items");
-            if (!list.isArray()) list = root.path("data").path("jobList");
-            if (!list.isArray()) list = root.path("data").path("list");
-            if (!list.isArray()) list = root.path("data").path("jobs");
-            if (!list.isArray()) list = root.path("resultbody").path("job").path("items");
-            if (!list.isArray()) list = root.path("job").path("items");
-            if (!list.isArray()) list = root.path("resultbody").path("items");
-            
-            if (!list.isArray()) {
-                return jobIds;
-            }
-            
-            // 提取每个jobId
-            for (com.fasterxml.jackson.databind.JsonNode item : list) {
-                com.fasterxml.jackson.databind.JsonNode jobIdNode = item.path("jobId");
-                if (!jobIdNode.isMissingNode() && !jobIdNode.isNull()) {
-                    try {
-                        Long jobId = jobIdNode.asLong();
-                        if (jobId != null && jobId > 0) {
-                            jobIds.add(jobId);
-                        }
-                    } catch (Exception e) {
-                        // 忽略单个解析失败
-                    }
-                }
-            }
-            
-        } catch (Exception e) {
-            log.warn("[51job] 解析JSON提取jobId失败: {}", e.getMessage());
-        }
-        
-        return jobIds;
+        return result.size() == checked.size() ? List.copyOf(result) : List.of();
     }
 }

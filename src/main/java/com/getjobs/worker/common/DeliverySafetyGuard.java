@@ -248,6 +248,13 @@ public class DeliverySafetyGuard {
         return new CheckResult(Decision.ALLOW, "OK");
     }
 
+    /** 批量提交前也必须逐岗占用剩余名额；查询不消耗额度。 */
+    public synchronized int remainingDeliverySlots() {
+        if (trippedReason != null) return 0;
+        evictExpired(System.currentTimeMillis());
+        return Math.max(0, Math.min(maxPerRun - runDeliveries, maxPerHour - hourlyWindow.size()));
+    }
+
     public synchronized CheckResult checkBeforeCardClick() {
         return checkBeforeCardClickAt(System.currentTimeMillis());
     }

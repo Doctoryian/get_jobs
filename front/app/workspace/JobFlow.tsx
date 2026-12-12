@@ -8,7 +8,7 @@ import { archiveSameCompanyRoleSiblings, findActiveSameCompanyRoleSiblings, inde
 import { reviewedSource } from '@/lib/resume-import'
 import { canSkipRejectedRole } from '@/lib/role-family'
 import {
-  ACTION_CHANNELS, APPLICATION_SIGNALS, EMPTY_JOB, JOB_STAGES, PREP_STEPS, SOURCES, WORKPLACES, addJobs, buildPitch, createJob,
+  ACTION_CHANNELS, APPLICATION_SIGNALS, EMPTY_JOB, JD_SOURCES, JOB_STAGES, PREP_STEPS, SOURCES, TRACE_KINDS, WORKPLACES, addJobs, buildPitch, createJob,
   extractJobFields, interviewAgenda, jobApplicationSignal, jobQueue, manualApplicationSignals, manualUnscheduledFollowUps, matchJob, mergeJobProgress, normalizeLink,
   resumeEvidence, resumeIndependentPrep, sameResumeMaterial, updateJobDetails,
   type Job, type JobDraft, type JobStage, type Preferences, type PrepStep,
@@ -323,6 +323,21 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
             <dt>技能</dt><dd>{job.skills || '未注明'}</dd>
           </dl>
           <p className="ws-pre">{job.description || '暂无职位描述，可以通过「编辑资料」补充。'}</p>
+          {job.deliveryTrace && (
+            <details className="ws-panel">
+              <summary className="cursor-pointer font-medium">
+                {job.deliveryTrace.day} · {TRACE_KINDS[job.deliveryTrace.kind]} · 查看当时的材料
+              </summary>
+              <div className="ws-stack mt-3 break-words">
+                <p>当时匹配的简历：{job.deliveryTrace.resumeLabel || '未记录'}</p>
+                {job.deliveryTrace.resumeVersionId && <p className="ws-muted">版本编号：{job.deliveryTrace.resumeVersionId}</p>}
+                <p className="ws-muted">匹配版本和沟通草稿不是平台收件证明。核实结果后，可在人工操作中登记。</p>
+                {job.deliveryTrace.greetingDraft && <p className="ws-pre">沟通草稿：{job.deliveryTrace.greetingDraft}</p>}
+                <strong>当时的岗位说明 · {JD_SOURCES[job.deliveryTrace.jdSource]}</strong>
+                <p className="ws-pre">{job.deliveryTrace.jdSummary || '当时没有记录岗位说明。'}</p>
+              </div>
+            </details>
+          )}
           <p className="ws-muted">{desk.demo ? '示例岗位不会打开外部网站。' : !url ? '未提供可打开的 HTTPS 渠道链接。可以补充，也可在原平台按公司和岗位搜索。' : '这条链接不会自动打开或发送数据。请在原渠道确认岗位是否仍在招聘。'}</p>
         </section>
         <section className="ws-panel ws-stack">

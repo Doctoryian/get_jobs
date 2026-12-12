@@ -114,12 +114,12 @@ public class ZhiLian {
         return (scanMaxJobsPerKeyword != null && scanMaxJobsPerKeyword > 0) ? scanMaxJobsPerKeyword : 20;
     }
 
-    private void recordZhilianCandidate(
+    private com.getjobs.application.entity.JobMatchCandidateEntity recordZhilianCandidate(
             String company, String title, String salary, String location, String jobUrl, String jdSummary,
             int score, String decision, String evidence, String risk, boolean delivered,
             String resumeVersionId, String resumeLabel
     ) {
-        if (resumeMatchService == null) return;
+        if (resumeMatchService == null) return null;
         com.getjobs.application.entity.JobMatchCandidateEntity c = new com.getjobs.application.entity.JobMatchCandidateEntity();
         c.setPlatform("zhilian");
         c.setKeyword(currentKeyword);
@@ -136,7 +136,7 @@ public class ZhiLian {
         c.setResumeVersionId(resumeVersionId);
         c.setResumeLabel(resumeLabel);
         c.setDelivered(delivered ? 1 : 0);
-        resumeMatchService.recordCandidate(c);
+        return resumeMatchService.recordCandidate(c);
     }
 
     /**
@@ -197,7 +197,7 @@ public class ZhiLian {
                     PlaywrightUtil.sleep(2);
                     sent++;
                     if (resumeMatchService != null && item.getId() != null) {
-                        resumeMatchService.markDeliveredById(item.getId());
+                        resumeMatchService.markCandidateAction(item);
                     }
                     safetyGuard.recordDeliverySuccess();
                     final int stepNum = idx + 1;
@@ -577,12 +577,12 @@ public class ZhiLian {
                             com.getjobs.worker.common.JobRelevanceFilter.evaluateAiScore(
                                     aiService, resumeText, pj.companyName, pj.jobTitle, pj.salary, pj.jdSummary, currentKeyword, minScore);
                     if (!aiScore.matched()) {
-                        log.info("[智联] AI评分不足({}<{})，跳过 | 公司：{} | 岗位：{} | 原因：{}", aiScore.score(), minScore, pj.companyName, pj.jobTitle, aiScore.riskReason());
-                        recordZhilianCandidate(pj.companyName, pj.jobTitle, pj.salary, pj.location, pj.jobLink, pj.jdSummary, aiScore.score(), "SKIP_AI", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
+                        log.info("[智联] 未达标或未判定（{}，门槛{}），跳过 | 公司：{} | 岗位：{} | 原因：{}", aiScore.decision(), minScore, pj.companyName, pj.jobTitle, aiScore.riskReason());
+                        recordZhilianCandidate(pj.companyName, pj.jobTitle, pj.salary, pj.location, pj.jobLink, pj.jdSummary, aiScore.score(), aiScore.decision(), aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
                         continue;
                     }
                     // 修复 Bug：点击成功前先记录 delivered=false，防止点击失败误标已投递
-                    recordZhilianCandidate(pj.companyName, pj.jobTitle, pj.salary, pj.location, pj.jobLink, pj.jdSummary, aiScore.score(), "MATCH", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
+                    var candidate = recordZhilianCandidate(pj.companyName, pj.jobTitle, pj.salary, pj.location, pj.jobLink, pj.jdSummary, aiScore.score(), "MATCH", aiScore.matchedEvidence(), aiScore.riskReason(), false, routedVerId, routedLabel);
                     if (scanOnlyMode) {
                         scanMatchedCount++;
                         sendProgress(String.format("[智联] 抓岗达标(%d分)：%s · %s", aiScore.score(), pj.companyName, pj.jobTitle), scanMatchedCount, null);
@@ -604,22 +604,21 @@ public class ZhiLian {
                             if (pj.jobId != null && !pj.jobId.isEmpty()) {
                                 zhilianService.markDeliveredByJobId(pj.jobId);
                                 log.info("已标记投递：jobId={}，title={}，company={}", pj.jobId, pj.jobTitle, pj.companyName);
-                            } else if (pj.jobTitle != null && pj.companyName != null) {
-                                zhilianService.markDeliveredByTitleAndCompany(pj.jobTitle, pj.companyName);
-                                log.info("已标记投递：title={}，company={}", pj.jobTitle, pj.companyName);
+                            } else {
+                                log.warn("缺少精确岗位 ID，不按同公司同名批量更新历史记录");
                             }
                         } catch (Exception ex) {
                             log.warn("更新投递状态失败: {}", ex.getMessage());
                         }
                         if (resumeMatchService != null) {
-                            resumeMatchService.markDeliveredByJob("zhilian", pj.companyName, pj.jobTitle);
+                            resumeMatchService.markCandidateAction(candidate);
                         }
                         Job delivered = new Job();
                         delivered.setJobName(pj.jobTitle != null ? pj.jobTitle : "");
                         delivered.setCompanyName(pj.companyName != null ? pj.companyName : "");
                         resultList.add(delivered);
                         safetyGuard.recordDeliverySuccess();
-                        sendProgress("已投递：" + (pj.jobTitle != null ? pj.jobTitle : ""), resultList.size(), null);
+                        sendProgress("已点击申请，结果待核实：" + (pj.jobTitle != null ? pj.jobTitle : ""), resultList.size(), null);
                         safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, null, null));
                     } catch (Exception clickEx) {
                         log.warn("投递失败，继续下一个岗位: {}", clickEx.getMessage());

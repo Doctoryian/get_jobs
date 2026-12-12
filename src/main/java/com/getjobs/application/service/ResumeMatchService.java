@@ -1,6 +1,7 @@
 package com.getjobs.application.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.application.entity.AiEntity;
 import com.getjobs.application.entity.BossConfigEntity;
@@ -124,6 +125,10 @@ public class ResumeMatchService {
             if (!cols.contains("red_flag_tags")) {
                 safeAlter(candidateMapper::addRedFlagTagsColumn, "red_flag_tags");
             }
+            if (!cols.contains("posting_key")) candidateMapper.addPostingKeyColumn();
+            if (!cols.contains("jd_source")) candidateMapper.addJdSourceColumn();
+            if (!cols.contains("delivery_trace")) candidateMapper.addDeliveryTraceColumn();
+            candidateMapper.createPostingIndex();
             backfillMissingJobTags();
         } catch (Exception e) {
             log.warn("初始化/升级 gj_job_match_candidate 表失败: {}", e.getMessage());
@@ -249,8 +254,8 @@ public class ResumeMatchService {
     public int countPendingMatchedCandidates() {
         try {
             LambdaQueryWrapper<JobMatchCandidateEntity> q = new LambdaQueryWrapper<>();
-            q.eq(JobMatchCandidateEntity::getDelivered, 0)
-                    .eq(JobMatchCandidateEntity::getDecision, "MATCH");
+            q.eq(JobMatchCandidateEntity::getDelivered, 0);
+            JobMatchCandidateMapper.filterDecision(q, "MATCH");
             Long count = candidateMapper.selectCount(q);
             return count != null ? count.intValue() : 0;
         } catch (Exception e) {
@@ -260,7 +265,9 @@ public class ResumeMatchService {
 
     public JobMatchCandidateEntity findCandidateById(Long id) {
         if (id == null) return null;
-        return candidateMapper.selectById(id);
+        var view = new QueryWrapper<JobMatchCandidateEntity>();
+        JobMatchCandidateMapper.selectPoolFields(view);
+        return candidateMapper.selectOne(view.lambda().eq(JobMatchCandidateEntity::getId, id));
     }
 
     public String getBoundVersionId() {
@@ -588,137 +595,99 @@ public class ResumeMatchService {
 
     // ==================== 漏斗与关键词命中率分析 ====================
 
+    private static final Set<String> UNSCORED = Set.of("SCORE_FAILED", "NEEDS_REVIEW", "MISSING_INFO", "NO_AI");
+
+    private static final class Funnel {
+        int total, matched, pending, delivered, intercepted, unscored, scoreCount;
+        long scoreSum;
+
+        void add(JobMatchCandidateEntity row) {
+            total++;
+            boolean acted = Integer.valueOf(1).equals(row.getDelivered());
+            if (acted) delivered++;
+            if (UNSCORED.contains(row.getDecision())) {
+                if (!acted) unscored++;
+                return;
+            }
+            boolean pass = "MATCH".equals(row.getDecision());
+            if (pass) {
+                matched++;
+                if (!acted) pending++;
+            } else if (!acted) {
+                intercepted++;
+            }
+            if (pass || "SKIP_AI".equals(row.getDecision())) {
+                scoreSum += row.getScore();
+                scoreCount++;
+            }
+        }
+
+        Map<String, Object> summary() {
+            Map<String, Object> out = new LinkedHashMap<>();
+            out.put("total", total);
+            out.put("matched", matched);
+            out.put("pending", pending);
+            out.put("delivered", delivered);
+            out.put("intercepted", intercepted);
+            out.put("unscored", unscored);
+            out.put("scoreCount", scoreCount);
+            out.put("avgScore", scoreCount == 0 ? 0 : Math.round((double) scoreSum / scoreCount));
+            out.put("hitRate", scoreCount == 0 ? 0.0 : Math.round(matched * 1000.0 / scoreCount) / 10.0);
+            return out;
+        }
+    }
+
     public Map<String, Object> getAnalytics(String platformFilter) {
-        LambdaQueryWrapper<JobMatchCandidateEntity> q = new LambdaQueryWrapper<>();
+        var q = JobMatchCandidateMapper.analyticsFields();
         if (platformFilter != null && !platformFilter.isBlank() && !"all".equalsIgnoreCase(platformFilter)) {
             q.eq(JobMatchCandidateEntity::getPlatform, platformFilter.trim().toLowerCase(Locale.ROOT));
         }
-        q.orderByDesc(JobMatchCandidateEntity::getScore).orderByDesc(JobMatchCandidateEntity::getUpdatedAt);
-        List<JobMatchCandidateEntity> all = candidateMapper.selectList(q);
-        if (all == null) all = List.of();
-
-        int total = all.size();
-        int delivered = 0;
-        int matchPending = 0;
-        int skipOutsourcing = 0;
-        int skipBlacklist = 0;
-        int skipDuplicate = 0;
-        int skipAi = 0;
-        int matchScoreSum = 0;
-        int matchScoreCount = 0;
-
-        Map<String, int[]> platformBuckets = new LinkedHashMap<>();
-        for (String pk : List.of("boss", "liepin", "51job", "zhilian")) {
-            platformBuckets.put(pk, new int[5]); // [total, matched, pending, delivered, intercepted]
+        var overall = new Funnel();
+        Map<String, Funnel> platforms = new LinkedHashMap<>();
+        for (String pk : List.of("boss", "liepin", "51job", "zhilian")) platforms.put(pk, new Funnel());
+        Map<String, Funnel> keywords = new LinkedHashMap<>();
+        Map<String, Integer> reasons = new HashMap<>();
+        long matchSum = 0;
+        for (var c : candidateMapper.selectList(q)) {
+            overall.add(c);
+            platforms.computeIfAbsent(c.getPlatform(), k -> new Funnel()).add(c);
+            String keyword = safeStr(c.getKeyword());
+            keywords.computeIfAbsent(keyword.isBlank() ? "未标记关键词" : keyword, k -> new Funnel()).add(c);
+            if (Integer.valueOf(0).equals(c.getDelivered())) reasons.merge(c.getDecision(), 1, Integer::sum);
+            if ("MATCH".equals(c.getDecision())) matchSum += c.getScore();
         }
-        Map<String, int[]> keywordBuckets = new LinkedHashMap<>(); // [total, matched, delivered, intercepted, scoreSum]
-        List<JobMatchCandidateEntity> topPending = new ArrayList<>();
-
-        for (JobMatchCandidateEntity c : all) {
-            String p = c.getPlatform() != null ? c.getPlatform().trim().toLowerCase(Locale.ROOT) : "other";
-            String dec = c.getDecision() != null ? c.getDecision().trim().toUpperCase(Locale.ROOT) : "";
-            boolean isDelivered = c.getDelivered() != null && c.getDelivered() == 1;
-            int score = c.getScore() != null ? c.getScore() : 0;
-            boolean isMatch = "MATCH".equals(dec) || isDelivered;
-
-            if (isDelivered) {
-                delivered++;
-            } else if ("MATCH".equals(dec)) {
-                matchPending++;
-                if (topPending.size() < 8) topPending.add(c);
-            } else if ("SKIP_OUTSOURCING".equals(dec)) {
-                skipOutsourcing++;
-            } else if ("SKIP_BLACKLIST".equals(dec)) {
-                skipBlacklist++;
-            } else if ("SKIP_DUPLICATE".equals(dec)) {
-                skipDuplicate++;
-            } else {
-                skipAi++;
-            }
-
-            if (isMatch && score > 0) {
-                matchScoreSum += score;
-                matchScoreCount++;
-            }
-
-            int[] pb = platformBuckets.computeIfAbsent(p, k -> new int[5]);
-            pb[0]++;
-            if (isMatch) pb[1]++;
-            if (!isDelivered && "MATCH".equals(dec)) pb[2]++;
-            if (isDelivered) pb[3]++;
-            if (!isMatch) pb[4]++;
-
-            String kw = (c.getKeyword() != null && !c.getKeyword().isBlank()) ? c.getKeyword().trim() : "未标记关键词";
-            int[] kb = keywordBuckets.computeIfAbsent(kw, k -> new int[5]);
-            kb[0]++;
-            if (isMatch) kb[1]++;
-            if (isDelivered) kb[2]++;
-            if (!isMatch) kb[3]++;
-            kb[4] += score;
-        }
-
-        Map<String, Object> totals = new LinkedHashMap<>();
-        totals.put("total", total);
-        totals.put("matchPending", matchPending);
-        totals.put("delivered", delivered);
-        totals.put("skipOutsourcing", skipOutsourcing);
-        totals.put("skipBlacklist", skipBlacklist);
-        totals.put("skipDuplicate", skipDuplicate);
-        totals.put("skipAi", skipAi);
-        totals.put("intercepted", skipOutsourcing + skipBlacklist + skipDuplicate + skipAi);
-        totals.put("avgMatchScore", matchScoreCount > 0 ? Math.round((double) matchScoreSum / matchScoreCount) : 0);
-        totals.put("hitRate", total > 0 ? Math.round(((delivered + matchPending) * 1000.0) / total) / 10.0 : 0.0);
+        var totals = overall.summary();
+        totals.put("matchPending", overall.pending);
+        totals.put("skipOutsourcing", reasons.getOrDefault("SKIP_OUTSOURCING", 0));
+        totals.put("skipBlacklist", reasons.getOrDefault("SKIP_BLACKLIST", 0));
+        totals.put("skipDuplicate", reasons.getOrDefault("SKIP_DUPLICATE", 0));
+        totals.put("skipAi", reasons.getOrDefault("SKIP_AI", 0) + reasons.getOrDefault("SKIP_AI_REJECT", 0));
+        totals.put("scoreFailed", reasons.getOrDefault("SCORE_FAILED", 0));
+        totals.put("avgMatchScore", overall.matched == 0 ? 0 : Math.round((double) matchSum / overall.matched));
 
         List<Map<String, Object>> byPlatform = new ArrayList<>();
-        for (Map.Entry<String, int[]> e : platformBuckets.entrySet()) {
-            int[] b = e.getValue();
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("platform", e.getKey());
-            row.put("label", PLATFORM_LABELS.getOrDefault(e.getKey(), e.getKey()));
-            row.put("total", b[0]);
-            row.put("matched", b[1]);
-            row.put("pending", b[2]);
-            row.put("delivered", b[3]);
-            row.put("intercepted", b[4]);
-            row.put("hitRate", b[0] > 0 ? Math.round((b[1] * 1000.0) / b[0]) / 10.0 : 0.0);
+        platforms.forEach((key, bucket) -> {
+            var row = bucket.summary();
+            row.put("platform", key);
+            row.put("label", PLATFORM_LABELS.getOrDefault(key, key));
             byPlatform.add(row);
-        }
-
+        });
         List<Map<String, Object>> byKeyword = new ArrayList<>();
-        for (Map.Entry<String, int[]> e : keywordBuckets.entrySet()) {
-            int[] b = e.getValue();
-            Map<String, Object> row = new LinkedHashMap<>();
-            row.put("keyword", e.getKey());
-            row.put("total", b[0]);
-            row.put("matched", b[1]);
-            row.put("delivered", b[2]);
-            row.put("intercepted", b[3]);
-            row.put("avgScore", b[0] > 0 ? Math.round((double) b[4] / b[0]) : 0);
-            row.put("hitRate", b[0] > 0 ? Math.round((b[1] * 1000.0) / b[0]) / 10.0 : 0.0);
+        keywords.forEach((key, bucket) -> {
+            var row = bucket.summary();
+            row.put("keyword", key);
             byKeyword.add(row);
-        }
+        });
         byKeyword.sort(Comparator
                 .<Map<String, Object>>comparingInt(m -> ((Number) m.get("matched")).intValue()).reversed()
                 .thenComparing(Comparator.<Map<String, Object>>comparingDouble(m -> ((Number) m.get("hitRate")).doubleValue()).reversed()));
-
-        Map<String, Object> out = new LinkedHashMap<>();
-        out.put("totals", totals);
-        out.put("byPlatform", byPlatform);
-        out.put("byKeyword", byKeyword);
-        out.put("topPending", topPending);
-        return out;
+        var topPending = listCandidates(platformFilter, null, true, "PENDING", null, false, false, 1, 8, null).items();
+        return Map.of("totals", totals, "byPlatform", byPlatform, "byKeyword", byKeyword, "topPending", topPending);
     }
 
     public List<JobMatchCandidateEntity> getTopPendingCandidates(int limit) {
         int safeLimit = Math.max(1, Math.min(20, limit));
-        LambdaQueryWrapper<JobMatchCandidateEntity> q = new LambdaQueryWrapper<>();
-        q.eq(JobMatchCandidateEntity::getDelivered, 0)
-                .eq(JobMatchCandidateEntity::getDecision, "MATCH")
-                .orderByDesc(JobMatchCandidateEntity::getScore)
-                .orderByDesc(JobMatchCandidateEntity::getUpdatedAt)
-                .last("LIMIT " + safeLimit);
-        List<JobMatchCandidateEntity> res = candidateMapper.selectList(q);
-        return res != null ? res : List.of();
+        return listCandidates("all", null, true, "PENDING", null, false, false, 1, safeLimit, null).items();
     }
 
     // ==================== 单岗 AI 深度诊断与定制开场白 ====================
@@ -727,11 +696,12 @@ public class ResumeMatchService {
         if (candidateId == null) {
             throw new IllegalArgumentException("候选岗位 ID 不能为空");
         }
-        JobMatchCandidateEntity entity = candidateMapper.selectById(candidateId);
+        JobMatchCandidateEntity entity = findCandidateById(candidateId);
         if (entity == null) {
             throw new IllegalArgumentException("未找到该候选岗位记录");
         }
         String resumeText = "";
+        String versionId = entity.getResumeVersionId();
         String resumeLabel = entity.getResumeLabel();
         if (resumeImportStore != null && entity.getResumeVersionId() != null && !entity.getResumeVersionId().isBlank()) {
             Optional<ResumeImportData.Version> opt = resumeImportStore.findConfirmedVersionById(entity.getResumeVersionId());
@@ -744,8 +714,7 @@ public class ResumeMatchService {
             SelectedResume selected = selectBestResumeForJob(entity.getJobName(), entity.getJdSummary(), entity.getKeyword());
             resumeText = selected.text();
             resumeLabel = selected.label();
-            entity.setResumeVersionId(selected.versionId());
-            entity.setResumeLabel(resumeLabel);
+            versionId = selected.versionId();
         }
         if (resumeText.isBlank()) {
             throw new IllegalStateException("请先导入并核对简历，或在 AI 配置中填写个人简介。");
@@ -762,7 +731,7 @@ public class ResumeMatchService {
 
                 【目标岗位】：
                 平台：%s | 公司：%s | 岗位：%s | 薪资：%s | 城市：%s
-                JD摘要：%s
+                岗位资料（可能仅含卡片信息，未提到的要求请标为待核实，不得推测）：%s
                 已有匹配亮点：%s
 
                 请只输出一个合法 JSON 对象（不要 markdown 代码块）：
@@ -779,32 +748,42 @@ public class ResumeMatchService {
                 safeStr(entity.getJobName()),
                 safeStr(entity.getSalary()),
                 safeStr(entity.getLocation()),
-                truncate(safeStr(entity.getJdSummary()), 600),
+                JobRelevanceFilter.sanitizeJdText(entity.getJdSummary(), JobRelevanceFilter.MAX_JD_LENGTH),
                 safeStr(entity.getMatchedEvidence())
         );
 
         String raw = aiService.sendRequest(prompt);
         Map<String, String> parsed = parseInsightsJson(raw, entity);
-        entity.setGreetingDraft(truncate(parsed.get("greetingDraft"), 600));
-        entity.setMissingSkills(truncate(parsed.get("missingSkills"), 600));
-        entity.setInterviewTips(truncate(parsed.get("interviewTips"), 800));
-        entity.setUpdatedAt(LocalDateTime.now());
-        candidateMapper.updateById(entity);
-        return entity;
+        var edit = new JobMatchCandidateEntity();
+        edit.setResumeVersionId(versionId);
+        edit.setResumeLabel(truncate(resumeLabel, 120));
+        edit.setGreetingDraft(truncate(parsed.get("greetingDraft"), 600));
+        edit.setMissingSkills(truncate(parsed.get("missingSkills"), 600));
+        edit.setInterviewTips(truncate(parsed.get("interviewTips"), 800));
+        edit.setUpdatedAt(LocalDateTime.now());
+        if (candidateMapper.saveInsightsIfCurrent(entity, edit) != 1) {
+            throw new IllegalStateException("岗位、简历或草稿已变化，已保留最新记录，请刷新后再生成。");
+        }
+        return readSavedCandidate(candidateId);
     }
 
     public JobMatchCandidateEntity updateCandidateGreeting(Long candidateId, String greetingDraft) {
         if (candidateId == null) {
             throw new IllegalArgumentException("候选岗位 ID 不能为空");
         }
-        JobMatchCandidateEntity entity = candidateMapper.selectById(candidateId);
-        if (entity == null) {
-            throw new IllegalArgumentException("未找到该候选岗位记录");
-        }
-        entity.setGreetingDraft(truncate(greetingDraft != null ? greetingDraft : "", 600));
-        entity.setUpdatedAt(LocalDateTime.now());
-        candidateMapper.updateById(entity);
-        return entity;
+        var edit = new JobMatchCandidateEntity();
+        edit.setId(candidateId);
+        edit.setGreetingDraft(truncate(greetingDraft, 600));
+        edit.setUpdatedAt(LocalDateTime.now());
+        if (candidateMapper.updateById(edit) != 1) throw new IllegalArgumentException("未找到该候选岗位记录");
+        return readSavedCandidate(candidateId);
+    }
+
+    private JobMatchCandidateEntity readSavedCandidate(Long candidateId) {
+        // 始终返回候选池使用的评分视图，不能因为编辑草稿而把旧版异常分数恢复成达标。
+        var saved = findCandidateById(candidateId);
+        if (saved == null) throw new IllegalArgumentException("该岗位已移除，请刷新候选池");
+        return saved;
     }
 
     public static Map<String, String> parseInsightsJson(String rawReply, JobMatchCandidateEntity entity) {
@@ -959,165 +938,155 @@ public class ResumeMatchService {
 
     // ==================== 候选池 CRUD ====================
 
-    /** 记录或更新候选岗位（按 platform + companyName + jobName 去重，保留已投递状态与已有诊断内容）。 */
+    /** 旧库按需认领：必须有相同的岗位身份，不能凭公司名和职位名继承投递记录。 */
+    private JobMatchCandidateEntity findPosting(JobMatchCandidateEntity job) {
+        String key = job.getPostingKey();
+        if (key == null) return null;
+        var exact = new LambdaQueryWrapper<JobMatchCandidateEntity>()
+                .eq(JobMatchCandidateEntity::getPlatform, job.getPlatform())
+                .eq(JobMatchCandidateEntity::getPostingKey, key);
+        var found = candidateMapper.selectOne(exact);
+        if (found != null) return found;
+
+        var old = new LambdaQueryWrapper<JobMatchCandidateEntity>()
+                .eq(JobMatchCandidateEntity::getPlatform, job.getPlatform())
+                .isNull(JobMatchCandidateEntity::getPostingKey);
+        if (key.startsWith("id:")) {
+            // 旧版没有单独的 posting_key。改名后仍按真实编号核对，LIKE 只缩小候选集。
+            String id = key.substring(3);
+            old.and(q -> q.eq(JobMatchCandidateEntity::getEncryptId, id)
+                    .or().like(JobMatchCandidateEntity::getJobUrl, id));
+        } else {
+            old.eq(JobMatchCandidateEntity::getCompanyName, job.getCompanyName())
+                    .eq(JobMatchCandidateEntity::getJobName, job.getJobName());
+        }
+        var compatible = candidateMapper.selectList(old).stream()
+                .filter(row -> key.equals(CandidateIdentity.key(row, null))).limit(2).toList();
+        return compatible.size() == 1 ? compatible.getFirst() : null;
+    }
+
+    private static String jdSource(JobMatchCandidateEntity job) {
+        if (job.getJdSummary() == null || job.getJdSummary().isBlank()) return "MISSING";
+        if (job.getJdSummary().trim().length() > JobRelevanceFilter.MAX_JD_LENGTH) return "TRUNCATED";
+        return switch (job.getPlatform()) {
+            case "boss" -> "DETAIL";
+            case "51job" -> "CARD";
+            default -> "SUMMARY";
+        };
+    }
+
     public JobMatchCandidateEntity recordCandidate(JobMatchCandidateEntity incoming) {
+        return recordCandidate(incoming, null);
+    }
+
+    public synchronized JobMatchCandidateEntity recordCandidate(JobMatchCandidateEntity incoming, String platformId) {
         if (incoming == null || incoming.getPlatform() == null || incoming.getCompanyName() == null || incoming.getJobName() == null) {
             return null;
         }
-        try {
-            LambdaQueryWrapper<JobMatchCandidateEntity> q = new LambdaQueryWrapper<>();
-            q.eq(JobMatchCandidateEntity::getPlatform, incoming.getPlatform())
-                    .eq(JobMatchCandidateEntity::getCompanyName, incoming.getCompanyName())
-                    .eq(JobMatchCandidateEntity::getJobName, incoming.getJobName())
-                    .last("LIMIT 1");
-            JobMatchCandidateEntity existing = candidateMapper.selectOne(q);
-            LocalDateTime now = LocalDateTime.now();
-            if (existing != null) {
-                existing.setKeyword(incoming.getKeyword());
-                if (incoming.getSalary() != null && !incoming.getSalary().isBlank()) {
-                    existing.setSalary(incoming.getSalary());
-                }
-                if (incoming.getLocation() != null && !incoming.getLocation().isBlank()) {
-                    existing.setLocation(incoming.getLocation());
-                }
-                if (incoming.getJobUrl() != null && !incoming.getJobUrl().isBlank()) {
-                    existing.setJobUrl(incoming.getJobUrl());
-                }
-                if (incoming.getEncryptId() != null && !incoming.getEncryptId().isBlank()) {
-                    existing.setEncryptId(incoming.getEncryptId());
-                }
-                if (incoming.getJdSummary() != null && !incoming.getJdSummary().isBlank()) {
-                    existing.setJdSummary(truncate(incoming.getJdSummary(), 600));
-                }
-                existing.setScore(incoming.getScore() != null ? incoming.getScore() : 0);
-                existing.setDecision(incoming.getDecision());
-                existing.setMatchedEvidence(truncate(incoming.getMatchedEvidence(), 300));
-                existing.setRiskReason(truncate(incoming.getRiskReason(), 300));
-                if (incoming.getGreetingDraft() != null && !incoming.getGreetingDraft().isBlank()) {
-                    existing.setGreetingDraft(truncate(incoming.getGreetingDraft(), 600));
-                }
-                if (incoming.getResumeVersionId() != null && !incoming.getResumeVersionId().isBlank()) {
-                    existing.setResumeVersionId(incoming.getResumeVersionId());
-                }
-                if (incoming.getResumeLabel() != null && !incoming.getResumeLabel().isBlank()) {
-                    existing.setResumeLabel(truncate(incoming.getResumeLabel(), 120));
-                }
-                if (incoming.getMissingSkills() != null && !incoming.getMissingSkills().isBlank()) {
-                    existing.setMissingSkills(truncate(incoming.getMissingSkills(), 600));
-                }
-                if (incoming.getInterviewTips() != null && !incoming.getInterviewTips().isBlank()) {
-                    existing.setInterviewTips(truncate(incoming.getInterviewTips(), 800));
-                }
-                JobRelevanceFilter.JobTags autoTags = JobRelevanceFilter.extractJobTags(
-                        existing.getCompanyName(), existing.getJobName(),
-                        incoming.getJdSummary() != null && !incoming.getJdSummary().isBlank() ? incoming.getJdSummary() : existing.getJdSummary()
-                );
-                String bTags = (incoming.getBenefitTags() != null && !incoming.getBenefitTags().isBlank())
-                        ? incoming.getBenefitTags() : autoTags.benefitCsv();
-                String rTags = (incoming.getRedFlagTags() != null && !incoming.getRedFlagTags().isBlank())
-                        ? incoming.getRedFlagTags() : autoTags.redFlagCsv();
-                if (!bTags.isBlank()) existing.setBenefitTags(truncate(bTags, 300));
-                if (!rTags.isBlank()) existing.setRedFlagTags(truncate(rTags, 300));
-                if (incoming.getDelivered() != null && incoming.getDelivered() == 1) {
-                    existing.setDelivered(1);
-                    invalidateDeliveredCache();
-                }
-                existing.setUpdatedAt(now);
-                candidateMapper.updateById(existing);
-                return existing;
-            }
-            JobRelevanceFilter.JobTags autoTags = JobRelevanceFilter.extractJobTags(
-                    incoming.getCompanyName(), incoming.getJobName(), incoming.getJdSummary());
-            if (incoming.getBenefitTags() == null || incoming.getBenefitTags().isBlank()) {
-                incoming.setBenefitTags(autoTags.benefitCsv());
-            }
-            if (incoming.getRedFlagTags() == null || incoming.getRedFlagTags().isBlank()) {
-                incoming.setRedFlagTags(autoTags.redFlagCsv());
-            }
-            incoming.setJdSummary(truncate(incoming.getJdSummary(), 600));
-            incoming.setMatchedEvidence(truncate(incoming.getMatchedEvidence(), 300));
-            incoming.setRiskReason(truncate(incoming.getRiskReason(), 300));
-            incoming.setGreetingDraft(truncate(incoming.getGreetingDraft(), 600));
-            incoming.setResumeLabel(truncate(incoming.getResumeLabel(), 120));
-            incoming.setMissingSkills(truncate(incoming.getMissingSkills(), 600));
-            incoming.setInterviewTips(truncate(incoming.getInterviewTips(), 800));
-            incoming.setBenefitTags(truncate(incoming.getBenefitTags(), 300));
-            incoming.setRedFlagTags(truncate(incoming.getRedFlagTags(), 300));
-            if (incoming.getScore() == null) incoming.setScore(0);
-            if (incoming.getDelivered() == null) incoming.setDelivered(0);
-            incoming.setCreatedAt(now);
-            incoming.setUpdatedAt(now);
-            candidateMapper.insert(incoming);
-            if (incoming.getDelivered() == 1) invalidateDeliveredCache();
-            return incoming;
-        } catch (Exception e) {
-            log.debug("记录候选岗位失败（不影响主流程）: {}", e.getMessage());
-            return null;
+        incoming.setPostingKey(CandidateIdentity.key(incoming, platformId));
+        JobMatchCandidateEntity existing = findPosting(incoming);
+        LocalDateTime now = LocalDateTime.now();
+        JobMatchCandidateEntity row = existing != null ? existing : incoming;
+        row.setPostingKey(incoming.getPostingKey());
+        row.setKeyword(incoming.getKeyword());
+        row.setCompanyName(incoming.getCompanyName());
+        row.setJobName(incoming.getJobName());
+        if (!safeStr(incoming.getSalary()).isBlank()) row.setSalary(incoming.getSalary());
+        if (!safeStr(incoming.getLocation()).isBlank()) row.setLocation(incoming.getLocation());
+        if (!safeStr(incoming.getJobUrl()).isBlank()) row.setJobUrl(incoming.getJobUrl());
+        if (!safeStr(incoming.getEncryptId()).isBlank()) row.setEncryptId(incoming.getEncryptId());
+
+        String source = jdSource(incoming);
+        if (existing == null || !"MISSING".equals(source)) {
+            row.setJdSource(source);
+            row.setJdSummary(truncate(incoming.getJdSummary(), JobRelevanceFilter.MAX_JD_LENGTH));
         }
+        row.setScore(incoming.getScore() != null ? incoming.getScore() : 0);
+        row.setDecision(incoming.getDecision());
+        row.setMatchedEvidence(truncate(incoming.getMatchedEvidence(), 300));
+        row.setRiskReason(truncate(incoming.getRiskReason(), 300));
+        if (existing == null || !safeStr(incoming.getGreetingDraft()).isBlank()) {
+            row.setGreetingDraft(truncate(incoming.getGreetingDraft(), 600));
+        }
+        if (incoming.getResumeVersionId() != null) row.setResumeVersionId(incoming.getResumeVersionId());
+        if (existing == null || incoming.getResumeLabel() != null) row.setResumeLabel(truncate(incoming.getResumeLabel(), 120));
+        if (existing == null || incoming.getMissingSkills() != null) row.setMissingSkills(truncate(incoming.getMissingSkills(), 600));
+        if (existing == null || incoming.getInterviewTips() != null) row.setInterviewTips(truncate(incoming.getInterviewTips(), 800));
+        var tags = JobRelevanceFilter.extractJobTags(row.getCompanyName(), row.getJobName(), row.getJdSummary());
+        row.setBenefitTags(truncate(safeStr(incoming.getBenefitTags()).isBlank() ? tags.benefitCsv() : incoming.getBenefitTags(), 300));
+        row.setRedFlagTags(truncate(safeStr(incoming.getRedFlagTags()).isBlank() ? tags.redFlagCsv() : incoming.getRedFlagTags(), 300));
+        row.setUpdatedAt(now);
+        if (existing == null) {
+            row.setCreatedAt(now);
+            if (row.getDelivered() == null) row.setDelivered(0);
+            candidateMapper.insert(row);
+            if (row.getDelivered() == 1) invalidateDeliveredCache();
+        } else {
+            candidateMapper.updateById(row);
+            if (Integer.valueOf(1).equals(incoming.getDelivered())) markCandidateAction(row);
+        }
+        return row;
     }
 
     public void markDeliveredById(Long id) {
-        if (id == null) return;
-        JobMatchCandidateEntity entity = candidateMapper.selectById(id);
-        if (entity != null) {
-            entity.setDelivered(1);
-            entity.setUpdatedAt(LocalDateTime.now());
-            candidateMapper.updateById(entity);
+        if (id != null) markCandidateAction(candidateMapper.selectById(id));
+    }
+
+    /** 用操作时的材料快照，不把后续编辑、重扫时间或生成的草稿当作收件回执。 */
+    public boolean markCandidateAction(JobMatchCandidateEntity row) {
+        if (row == null || row.getId() == null || Integer.valueOf(1).equals(row.getDelivered())) return false;
+        LocalDateTime now = LocalDateTime.now();
+        String kind = "boss".equals(row.getPlatform()) || "liepin".equals(row.getPlatform())
+                ? "CONTACT_CLICK" : "APPLICATION_CLICK";
+        var trace = new JobMatchCandidateEntity.DeliveryTrace(now.toLocalDate().toString(), kind,
+                truncate(row.getResumeVersionId(), 128), truncate(row.getResumeLabel(), 120),
+                truncate(row.getGreetingDraft(), 600), truncate(row.getJdSummary(), JobRelevanceFilter.MAX_JD_LENGTH),
+                row.getJdSource() == null ? "LEGACY" : row.getJdSource());
+        if (candidateMapper.recordFirstAction(row.getId(), now, trace) == 1) {
+            row.setDelivered(1);
+            row.setDeliveryTrace(trace);
             invalidateDeliveredCache();
+            return true;
         }
+        return false;
     }
 
-    public void markDeliveredByJob(String platform, String companyName, String jobName) {
-        if (platform == null || companyName == null || jobName == null) return;
-        try {
-            LambdaQueryWrapper<JobMatchCandidateEntity> q = new LambdaQueryWrapper<>();
-            q.eq(JobMatchCandidateEntity::getPlatform, platform)
-                    .eq(JobMatchCandidateEntity::getCompanyName, companyName)
-                    .eq(JobMatchCandidateEntity::getJobName, jobName)
-                    .last("LIMIT 1");
-            JobMatchCandidateEntity existing = candidateMapper.selectOne(q);
-            if (existing != null) {
-                existing.setDelivered(1);
-                existing.setUpdatedAt(LocalDateTime.now());
-                candidateMapper.updateById(existing);
-                invalidateDeliveredCache();
-            }
-        } catch (Exception e) {
-            log.debug("标记候选岗位已投递失败: {}", e.getMessage());
-        }
+    /** 只提升同一批次刚写入的点击记录；不能从后来重扫的简历或 JD 重新生成快照。 */
+    public boolean confirm51JobReceipt(JobMatchCandidateEntity row) {
+        if (row == null || row.getId() == null || !"51job".equals(row.getPlatform())) return false;
+        var clicked = row.getDeliveryTrace();
+        if (clicked == null || !"APPLICATION_CLICK".equals(clicked.kind())) return false;
+        var reported = new JobMatchCandidateEntity.DeliveryTrace(clicked.day(), "BATCH_REPORTED",
+                clicked.resumeVersionId(), clicked.resumeLabel(), clicked.greetingDraft(), clicked.jdSummary(), clicked.jdSource());
+        if (candidateMapper.confirmBatchReceipt(row.getId(), row.getPostingKey(), clicked, reported) != 1) return false;
+        row.setDeliveryTrace(reported);
+        return true;
     }
 
-    public List<JobMatchCandidateEntity> listCandidates(String platform, Integer minScore, Boolean onlyUndelivered) {
-        return listCandidates(platform, minScore, onlyUndelivered, null, null);
-    }
+    public record CandidatePage(List<JobMatchCandidateEntity> items, long total, int page, int size) {}
 
-    public List<JobMatchCandidateEntity> listCandidates(
-            String platform,
-            Integer minScore,
-            Boolean onlyUndelivered,
-            String decisionFilter,
-            String queryText
-    ) {
-        LambdaQueryWrapper<JobMatchCandidateEntity> q = new LambdaQueryWrapper<>();
+    public CandidatePage listCandidates(String platform, Integer minScore, boolean onlyUndelivered,
+                                        String decisionFilter, String queryText, boolean onlyDoubleRest,
+                                        boolean hideRedFlags, int page, int size, Long candidateId) {
+        if (page < 1 || size < 1 || size > 300) throw new IllegalArgumentException("页码或每页数量无效");
+        var view = new QueryWrapper<JobMatchCandidateEntity>();
+        var q = view.lambda();
+        if (candidateId != null) q.eq(JobMatchCandidateEntity::getId, candidateId);
         if (platform != null && !platform.isBlank() && !"all".equalsIgnoreCase(platform)) {
             q.eq(JobMatchCandidateEntity::getPlatform, platform.trim().toLowerCase(Locale.ROOT));
         }
         if (minScore != null && minScore > 0) {
-            q.ge(JobMatchCandidateEntity::getScore, minScore);
+            JobMatchCandidateMapper.filterScored(q, minScore);
         }
-        if (Boolean.TRUE.equals(onlyUndelivered)) {
-            q.eq(JobMatchCandidateEntity::getDelivered, 0);
-        }
+        if (onlyUndelivered) q.eq(JobMatchCandidateEntity::getDelivered, 0);
         if (decisionFilter != null && !decisionFilter.isBlank() && !"all".equalsIgnoreCase(decisionFilter)) {
             String df = decisionFilter.trim().toUpperCase(Locale.ROOT);
-            if ("PENDING".equals(df)) {
-                q.eq(JobMatchCandidateEntity::getDecision, "MATCH").eq(JobMatchCandidateEntity::getDelivered, 0);
-            } else if ("DELIVERED".equals(df)) {
-                q.eq(JobMatchCandidateEntity::getDelivered, 1);
-            } else if ("INTERCEPTED".equals(df)) {
-                q.ne(JobMatchCandidateEntity::getDecision, "MATCH").eq(JobMatchCandidateEntity::getDelivered, 0);
-            } else {
-                q.eq(JobMatchCandidateEntity::getDecision, df);
+            switch (df) {
+                case "PENDING" -> JobMatchCandidateMapper.filterDecision(q.eq(JobMatchCandidateEntity::getDelivered, 0), "MATCH");
+                case "DELIVERED" -> q.eq(JobMatchCandidateEntity::getDelivered, 1);
+                case "UNSCORED", "INTERCEPTED" -> JobMatchCandidateMapper.filterUnscored(
+                        q.eq(JobMatchCandidateEntity::getDelivered, 0), "UNSCORED".equals(df));
+                default -> JobMatchCandidateMapper.filterDecision(q, df);
             }
         }
         if (queryText != null && !queryText.isBlank()) {
@@ -1127,17 +1096,25 @@ public class ResumeMatchService {
                     .or().like(JobMatchCandidateEntity::getKeyword, kw)
                     .or().like(JobMatchCandidateEntity::getLocation, kw));
         }
+        JobMatchCandidateMapper.filterTags(q, onlyDoubleRest, hideRedFlags);
+        long total = candidateMapper.selectCount(q);
+        JobMatchCandidateMapper.selectPoolFields(view);
+        int current = (int) Math.min(page, Math.max(1L, (total + size - 1) / size));
         q.orderByDesc(JobMatchCandidateEntity::getScore)
                 .orderByDesc(JobMatchCandidateEntity::getUpdatedAt)
-                .last("LIMIT 300");
-        return candidateMapper.selectList(q);
+                .orderByDesc(JobMatchCandidateEntity::getId)
+                .last("LIMIT " + size + " OFFSET " + (long) (current - 1) * size);
+        return new CandidatePage(candidateMapper.selectList(q), total, current, size);
     }
 
+    /** 供定向申请入口使用。即使页面仍有旧的勾选，也不允许选中未判定或已拦截的岗位。 */
     public List<JobMatchCandidateEntity> findCandidatesByIds(List<Long> ids) {
-        if (ids == null || ids.isEmpty()) {
-            return List.of();
-        }
-        return candidateMapper.selectByIds(ids);
+        if (ids == null || ids.isEmpty()) return List.of();
+        var eligible = new LambdaQueryWrapper<JobMatchCandidateEntity>()
+                .in(JobMatchCandidateEntity::getId, ids)
+                .eq(JobMatchCandidateEntity::getDelivered, 0);
+        JobMatchCandidateMapper.filterDecision(eligible, "MATCH");
+        return candidateMapper.selectList(eligible);
     }
 
     public int clearCandidates(String platform) {
@@ -1218,7 +1195,7 @@ public class ResumeMatchService {
         if (platform == null || rawUrl == null || rawUrl.isBlank()) return false;
         try {
             java.net.URI uri = java.net.URI.create(rawUrl.trim());
-            if (!"https".equalsIgnoreCase(uri.getScheme())) return false;
+            if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getRawUserInfo() != null) return false;
             String host = uri.getHost();
             if (host == null) return false;
             String h = host.toLowerCase(Locale.ROOT);

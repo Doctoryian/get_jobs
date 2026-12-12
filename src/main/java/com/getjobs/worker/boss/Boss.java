@@ -203,7 +203,7 @@ public class Boss {
             if (deliverDirectUrl(item.getKeyword() != null ? item.getKeyword() : "", job, item.getJobUrl(), preferredMsg)) {
                 delivered++;
                 if (resumeMatchService != null) {
-                    resumeMatchService.markDeliveredById(item.getId());
+                    resumeMatchService.markCandidateAction(item);
                 }
                 safetyGuard.recordDeliverySuccess();
                 safetyGuard.humanPacedWaitAndMaybeBreak(this::isStopRequested, this::emitStatus);
@@ -696,7 +696,8 @@ public class Boss {
                 // 开启 AI（或抓岗打分预览模式）时，先在打开详情页和点击“立即沟通”之前做多简历自动路由 + 0-100 证据流打分
                 String preGeneratedAiMessage = null;
                 int minScore = resumeMatchService != null ? resumeMatchService.getMinScore() : com.getjobs.worker.common.JobRelevanceFilter.DEFAULT_MIN_SCORE;
-                int candidateScore = minScore;
+                boolean scoring = scanOnlyMode || Boolean.TRUE.equals(config.getEnableAI());
+                int candidateScore = 0;
                 String matchedEvidence = "";
                 String riskReason = "";
                 String routedVersionId = null;
@@ -706,7 +707,7 @@ public class Boss {
                             resumeMatchService.selectBestResumeForJob(job.getJobName(), jobDesc, keyword);
                     routedVersionId = sel.versionId();
                     routedResumeLabel = sel.label();
-                    if ((scanOnlyMode || Boolean.TRUE.equals(config.getEnableAI())) && jobDesc != null && !jobDesc.isBlank()) {
+                    if (scoring) {
                         com.getjobs.worker.common.JobRelevanceFilter.ScoreResult scoreRes =
                                 com.getjobs.worker.common.JobRelevanceFilter.scoreJobWithAi(
                                         aiService, sel.text(), job.getCompanyName(), job.getJobName(),
@@ -715,18 +716,18 @@ public class Boss {
                         matchedEvidence = scoreRes.matchedEvidence();
                         riskReason = scoreRes.riskReason();
                         if (!scoreRes.matched()) {
-                            log.info("AI匹配分不足({}<{})，跳过投递（未打开聊天） | 简历：{} | 公司：{} | 岗位：{} | 薪资：{} | 原因：{}",
-                                    candidateScore, minScore, routedResumeLabel, job.getCompanyName(), job.getJobName(), job.getSalary(), riskReason);
+                            log.info("AI未达标或未判定（{}，门槛{}），跳过投递（未打开聊天） | 简历：{} | 公司：{} | 岗位：{} | 薪资：{} | 原因：{}",
+                                    scoreRes.decision(), minScore, routedResumeLabel, job.getCompanyName(), job.getJobName(), job.getSalary(), riskReason);
                             saveBossCandidate(keyword, bossCompany, jobName, jobSalary, locationText, detailUrlHint, jobEncryptId, jobDesc,
-                                    candidateScore, "SKIP_AI", matchedEvidence, riskReason, null, false, routedVersionId, routedResumeLabel);
+                                    candidateScore, scoreRes.decision(), matchedEvidence, riskReason, null, false, routedVersionId, routedResumeLabel);
                             if (progressCallback != null) {
-                                progressCallback.accept("AI评分 " + candidateScore + " 分低于门槛(" + minScore + ")，跳过：" + job.getJobName(), i + 1, count);
+                                progressCallback.accept("岗位未达标或需核实，已跳过：" + job.getJobName(), i + 1, count);
                             }
                             continue;
                         }
                         preGeneratedAiMessage = scoreRes.greeting();
                     }
-                } else if ((scanOnlyMode || Boolean.TRUE.equals(config.getEnableAI())) && jobDesc != null && !jobDesc.isBlank()) {
+                } else if (scoring) {
                     com.getjobs.worker.common.JobRelevanceFilter.ScoreResult scoreRes =
                             com.getjobs.worker.common.JobRelevanceFilter.scoreJobWithAi(
                                     aiService, null, job.getCompanyName(), job.getJobName(),
@@ -738,8 +739,8 @@ public class Boss {
                     preGeneratedAiMessage = scoreRes.greeting();
                 }
 
-                saveBossCandidate(keyword, bossCompany, jobName, jobSalary, locationText, detailUrlHint, jobEncryptId, jobDesc,
-                        candidateScore, "MATCH", matchedEvidence, riskReason,
+                var candidate = saveBossCandidate(keyword, bossCompany, jobName, jobSalary, locationText, detailUrlHint, jobEncryptId, jobDesc,
+                        candidateScore, scoring ? "MATCH" : "NO_AI", matchedEvidence, riskReason,
                         isValidString(preGeneratedAiMessage) ? preGeneratedAiMessage : config.getSayHi(), false,
                         routedVersionId, routedResumeLabel);
 
@@ -754,11 +755,11 @@ public class Boss {
                 }
 
                 // 输出
-                progressCallback.accept("正在投递(" + candidateScore + "分)：" + jobName, i + 1, count);
+                progressCallback.accept((scoring ? "正在申请(" + candidateScore + "分)：" : "未启用 AI 评分：" ) + jobName, i + 1, count);
                 if (resumeSubmission(keyword, job, preGeneratedAiMessage)) {
                     postCount++;
                     if (resumeMatchService != null) {
-                        resumeMatchService.markDeliveredByJob("boss", job.getCompanyName(), job.getJobName());
+                        resumeMatchService.markCandidateAction(candidate);
                     }
                     safetyGuard.recordDeliverySuccess();
                     safetyGuard.humanPacedWaitAndMaybeBreak(this::isStopRequested, this::emitStatus);
@@ -1363,13 +1364,13 @@ public class Boss {
                 score, decision, matchedEvidence, riskReason, greetingDraft, delivered, null, null);
     }
 
-    private void saveBossCandidate(
+    private com.getjobs.application.entity.JobMatchCandidateEntity saveBossCandidate(
             String keyword, String company, String jobName, String salary, String location,
             String jobUrl, String encryptId, String jobDesc, int score, String decision,
             String matchedEvidence, String riskReason, String greetingDraft, boolean delivered,
             String resumeVersionId, String resumeLabel
     ) {
-        if (resumeMatchService == null) return;
+        if (resumeMatchService == null) return null;
         com.getjobs.application.entity.JobMatchCandidateEntity c = new com.getjobs.application.entity.JobMatchCandidateEntity();
         c.setPlatform("boss");
         c.setKeyword(keyword);
@@ -1388,7 +1389,7 @@ public class Boss {
         c.setResumeVersionId(resumeVersionId);
         c.setResumeLabel(resumeLabel);
         c.setDelivered(delivered ? 1 : 0);
-        resumeMatchService.recordCandidate(c);
+        return resumeMatchService.recordCandidate(c);
     }
 
     @SneakyThrows

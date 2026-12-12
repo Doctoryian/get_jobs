@@ -1,10 +1,9 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   Ban,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
@@ -22,6 +21,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { API_BASE } from '@/lib/api'
+import { actionLabel, candidateLink, canSelectCandidate, jdLabel, scoreLabel, unscoredLabels, type CandidateItem } from '@/lib/candidate-pool'
 
 type PlatformKey = 'boss' | 'liepin' | '51job' | 'zhilian'
 
@@ -41,22 +41,6 @@ interface MatchProfile {
   versions: ResumeVersionItem[]
 }
 
-interface CandidateItem {
-  id: number
-  platform: string
-  keyword?: string
-  companyName: string
-  jobName: string
-  salary?: string
-  location?: string
-  jobUrl?: string
-  score: number
-  decision: string
-  matchedEvidence?: string
-  riskReason?: string
-  resumeLabel?: string
-  delivered: number
-}
 
 interface ScheduleState {
   enabled: boolean
@@ -83,9 +67,10 @@ const PLATFORM_LABELS: Record<PlatformKey, string> = {
 const DECISION_LABELS: Record<string, { text: string; cls: string }> = {
   MATCH: { text: 'AI达标', cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' },
   SKIP_AI: { text: 'AI不符', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' },
+  SKIP_AI_REJECT: { text: 'AI 判定不符，未给分', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' },
   SKIP_OUTSOURCING: { text: '外包/派遣拦截', cls: 'bg-rose-100 text-rose-800 dark:bg-rose-950/60 dark:text-rose-300' },
   SKIP_BLACKLIST: { text: '黑名单拦截', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
-  SKIP_DUPLICATE: { text: '跨平台已投去重', cls: 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300' },
+  SKIP_DUPLICATE: { text: '跨平台去重', cls: 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300' },
   SKIP_SALARY: { text: '薪资不符', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
   SKIP_DEAD_HR: { text: 'HR不活跃', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
 }
@@ -121,6 +106,8 @@ export default function ResumeMatchPanel({
     todayDeliveredCount: 0,
   })
   const [candidates, setCandidates] = useState<CandidateItem[]>([])
+  const [total, setTotal] = useState(0)
+  const request = useRef<AbortController | null>(null)
   const [loadingCandidates, setLoadingCandidates] = useState(false)
   const [candidateFilter, setCandidateFilter] = useState<'all' | 'matched' | 'undelivered'>('matched')
   const [showPreview, setShowPreview] = useState(false)
@@ -153,24 +140,37 @@ export default function ResumeMatchPanel({
   }, [])
 
   const loadCandidates = useCallback(async () => {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
+    const { signal } = controller
     setLoadingCandidates(true)
     try {
-      const params = new URLSearchParams({ platform })
+      const params = new URLSearchParams({ platform, size: '25' })
       if (candidateFilter === 'matched') {
+        params.set('decision', 'PENDING')
         params.set('minScore', String(profile.minScore || 70))
       } else if (candidateFilter === 'undelivered') {
         params.set('onlyUndelivered', 'true')
       }
-      const res = await fetch(`${API_BASE}/api/match/candidates?${params.toString()}`, { cache: 'no-store' })
-      if (!res.ok) return
+      const res = await fetch(`${API_BASE}/api/match/candidates?${params}`, { cache: 'no-store', signal })
+      if (!res.ok) throw new Error('读取候选列表失败')
       const json = await res.json()
-      if (json?.success && Array.isArray(json.items)) {
-        setCandidates(json.items)
-      }
+      if (signal.aborted) return
+      if (!json?.success || !Array.isArray(json.items)) throw new Error('候选数据格式错误')
+      const items: CandidateItem[] = json.items
+      setCandidates(items)
+      setTotal(json.total)
+      const ids = new Set(items.filter(canSelectCandidate).map(item => item.id))
+      setSelectedIds(prev => prev.filter(id => ids.has(id)))
     } catch {
-      // ignore
+      if (signal.aborted) return
+      setCandidates([])
+      setSelectedIds([])
+      setTotal(0)
+      setNotice({ text: '读取候选预览失败，请刷新后重试。', error: true })
     } finally {
-      setLoadingCandidates(false)
+      if (!signal.aborted) setLoadingCandidates(false)
     }
   }, [platform, candidateFilter, profile.minScore])
 
@@ -180,6 +180,7 @@ export default function ResumeMatchPanel({
 
   useEffect(() => {
     void loadCandidates()
+    return () => request.current?.abort()
   }, [loadCandidates])
 
   useEffect(() => {
@@ -265,10 +266,14 @@ export default function ResumeMatchPanel({
   }
 
   const handleClearCandidates = async () => {
+    if (!window.confirm(`清空 ${PLATFORM_LABELS[platform]} 的全部候选及操作快照？此操作不限于预览列表，不能撤销。`)) return
     try {
       const res = await fetch(`${API_BASE}/api/match/candidates?platform=${platform}`, { method: 'DELETE' })
       if (res.ok) {
+        request.current?.abort()
+        setLoadingCandidates(false)
         setCandidates([])
+        setTotal(0)
         setSelectedIds([])
         setNotice({ text: `已清空 ${PLATFORM_LABELS[platform]} 候选预览记录。` })
       }
@@ -277,16 +282,7 @@ export default function ResumeMatchPanel({
     }
   }
 
-  const isValidJobUrl = (url?: string) => {
-    if (!url || !url.startsWith('https://')) return false
-    if (platform === 'boss') return url.includes('zhipin.com')
-    if (platform === 'liepin') return url.includes('liepin.com')
-    if (platform === '51job') return url.includes('51job.com')
-    if (platform === 'zhilian') return url.includes('zhaopin.com')
-    return false
-  }
-
-  const selectableCandidates = candidates.filter((c) => c.delivered === 0 && isValidJobUrl(c.jobUrl))
+  const selectableCandidates = candidates.filter(canSelectCandidate)
 
   const toggleSelect = (id: number) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
@@ -370,7 +366,7 @@ export default function ResumeMatchPanel({
               className="inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium text-primary hover:bg-primary/5"
             >
               <Layers className="h-3.5 w-3.5" />
-              在候选总池查看本平台 ({candidates.length}) ↗
+              在候选总池查看本平台 ↗
             </Link>
           </div>
 
@@ -384,7 +380,7 @@ export default function ResumeMatchPanel({
               if (next) void loadCandidates()
             }}
           >
-            {showPreview ? '收起本平台候选预览' : `快速预览本平台候选 (${candidates.length})`}
+            {showPreview ? '收起本平台候选预览' : `快速预览本平台候选 (${candidates.length}/${total})`}
             {showPreview ? <ChevronUp className="ml-1 h-3.5 w-3.5" /> : <ChevronDown className="ml-1 h-3.5 w-3.5" />}
           </Button>
         </div>
@@ -410,7 +406,7 @@ export default function ResumeMatchPanel({
                   <button
                     key={f}
                     type="button"
-                    onClick={() => setCandidateFilter(f)}
+                    onClick={() => { if (f !== candidateFilter) { setSelectedIds([]); setCandidates([]); setCandidateFilter(f) } }}
                     className={`rounded-md border px-2.5 py-1 transition ${
                       candidateFilter === f
                         ? 'border-primary bg-primary/10 font-medium text-primary'
@@ -453,8 +449,8 @@ export default function ResumeMatchPanel({
             ) : (
               <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
                 {candidates.map((item) => {
-                  const badge = DECISION_LABELS[item.decision] || { text: item.decision, cls: 'bg-muted text-muted-foreground' }
-                  const canSelect = item.delivered === 0 && isValidJobUrl(item.jobUrl)
+                  const badge = DECISION_LABELS[item.decision] || { text: unscoredLabels[item.decision] || item.decision, cls: 'bg-muted text-muted-foreground' }
+                  const canSelect = canSelectCandidate(item)
                   const checked = selectedIds.includes(item.id)
                   return (
                     <div
@@ -476,17 +472,18 @@ export default function ResumeMatchPanel({
                           <div>
                             <div className="flex flex-wrap items-center gap-2">
                               <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${scoreBadgeClass(item.score)}`}>
-                                {item.score} 分
+                                {scoreLabel(item)}
                               </span>
                               <span className={`rounded px-1.5 py-0.5 text-[11px] ${badge.cls}`}>{badge.text}</span>
+                              <span className="text-muted-foreground">{jdLabel(item)}</span>
                               {item.resumeLabel && (
                                 <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[11px] text-primary">
                                   简历：{item.resumeLabel}
                                 </span>
                               )}
                               {item.delivered === 1 && (
-                                <span className="inline-flex items-center gap-1 rounded bg-emerald-600/15 px-1.5 py-0.5 text-[11px] text-emerald-700 dark:text-emerald-300">
-                                  <CheckCircle2 className="h-3 w-3" /> 已投递
+                                <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium">
+                                  {actionLabel(item)}
                                 </span>
                               )}
                               <span className="text-sm font-semibold text-foreground">{item.jobName}</span>
@@ -516,9 +513,9 @@ export default function ResumeMatchPanel({
                               <Ban className="h-3 w-3" /> 拉黑公司
                             </button>
                           )}
-                          {item.jobUrl && item.jobUrl.startsWith('https://') && (
+                          {candidateLink(item) && (
                             <a
-                              href={item.jobUrl}
+                              href={candidateLink(item)}
                               target="_blank"
                               rel="noreferrer"
                               className="inline-flex items-center gap-1 text-xs text-primary hover:underline"

@@ -1,16 +1,69 @@
 package com.getjobs.application.mapper;
 
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
+import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
 import com.getjobs.application.entity.JobMatchCandidateEntity;
 import org.apache.ibatis.annotations.Mapper;
+import org.apache.ibatis.annotations.Param;
 import org.apache.ibatis.annotations.Select;
 import org.apache.ibatis.annotations.Update;
 
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 
 @Mapper
 public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEntity> {
+
+    // 旧版曾在评分出错时用门槛分放行。只识别旧版的固定文案，不凭分数猜测，不改写原始记录。
+    String LEGACY_FAILURE = """
+            (posting_key IS NULL AND (
+              (decision = 'MATCH' AND matched_evidence IN ('AI空响应','AI调用异常降级放行',
+                 '未注入 AI 服务，按基础规则放行','未配置个人简历/简介，按基础规则放行'))
+              OR (decision = 'SKIP_AI' AND risk_reason LIKE 'AI调用异常已保守跳过：%')
+            ))
+            """;
+    String READ_DECISION = "(CASE WHEN " + LEGACY_FAILURE + " THEN 'SCORE_FAILED' ELSE decision END)";
+    String READ_SCORE = "(CASE WHEN " + LEGACY_FAILURE + " THEN 0 ELSE score END)";
+
+    static void selectPoolFields(QueryWrapper<JobMatchCandidateEntity> view) {
+        var info = TableInfoHelper.getTableInfo(JobMatchCandidateEntity.class);
+        String original = info.chooseSelect(field -> !List.of("decision", "score", "matched_evidence", "risk_reason")
+                .contains(field.getColumn()));
+        view.select(original, READ_DECISION + " AS decision", READ_SCORE + " AS score",
+                "CASE WHEN " + LEGACY_FAILURE + " THEN '' ELSE matched_evidence END AS matched_evidence",
+                "CASE WHEN " + LEGACY_FAILURE + " THEN '旧版评分异常，请重新评分' ELSE risk_reason END AS risk_reason");
+    }
+
+    static LambdaQueryWrapper<JobMatchCandidateEntity> analyticsFields() {
+        return new QueryWrapper<JobMatchCandidateEntity>().select("platform", "keyword", "delivered",
+                READ_DECISION + " AS decision", READ_SCORE + " AS score").lambda();
+    }
+
+    static void filterDecision(LambdaQueryWrapper<JobMatchCandidateEntity> q, String decision) {
+        q.apply(READ_DECISION + " = {0}", decision);
+    }
+
+    static void filterScored(LambdaQueryWrapper<JobMatchCandidateEntity> q, int minimum) {
+        q.apply(READ_DECISION + " IN ('MATCH', 'SKIP_AI') AND score >= {0}", minimum);
+    }
+
+    static void filterUnscored(LambdaQueryWrapper<JobMatchCandidateEntity> q, boolean unscored) {
+        String choices = "('SCORE_FAILED','NEEDS_REVIEW','MISSING_INFO','NO_AI')";
+        if (unscored) q.apply(READ_DECISION + " IN " + choices);
+        else q.ne(JobMatchCandidateEntity::getDecision, "MATCH").apply(READ_DECISION + " NOT IN " + choices);
+    }
+
+    static void filterTags(LambdaQueryWrapper<JobMatchCandidateEntity> query, boolean onlyDoubleRest, boolean hideRedFlags) {
+        if (onlyDoubleRest) {
+            query.apply("instr(',' || replace(replace(benefit_tags, '，', ','), ' ', '') || ',', {0}) > 0", ",双休,");
+        }
+        if (hideRedFlags) {
+            query.apply("trim(coalesce(red_flag_tags, ''), ' ,，') = ''");
+        }
+    }
 
     @Update("""
             CREATE TABLE IF NOT EXISTS gj_job_match_candidate (
@@ -23,6 +76,9 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
                 location          VARCHAR(200),
                 job_url           VARCHAR(500),
                 encrypt_id        VARCHAR(128),
+                posting_key       TEXT,
+                jd_source         TEXT,
+                delivery_trace    TEXT,
                 jd_summary        TEXT,
                 score             INTEGER NOT NULL DEFAULT 0,
                 decision          VARCHAR(40) NOT NULL,
@@ -62,6 +118,52 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
 
     @Update("ALTER TABLE gj_job_match_candidate ADD COLUMN red_flag_tags TEXT")
     void addRedFlagTagsColumn();
+
+    @Update("ALTER TABLE gj_job_match_candidate ADD COLUMN posting_key TEXT")
+    void addPostingKeyColumn();
+
+    @Update("ALTER TABLE gj_job_match_candidate ADD COLUMN jd_source TEXT")
+    void addJdSourceColumn();
+
+    @Update("ALTER TABLE gj_job_match_candidate ADD COLUMN delivery_trace TEXT")
+    void addDeliveryTraceColumn();
+
+    @Update("""
+            CREATE UNIQUE INDEX IF NOT EXISTS gj_candidate_posting
+            ON gj_job_match_candidate(platform, posting_key) WHERE posting_key IS NOT NULL
+            """)
+    void createPostingIndex();
+
+    @Update("""
+            UPDATE gj_job_match_candidate SET delivered = 1, updated_at = #{now},
+            delivery_trace = #{trace,typeHandler=com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler}
+            WHERE id = #{id} AND delivered = 0
+            """)
+    int recordFirstAction(@Param("id") long id, @Param("now") LocalDateTime now,
+                          @Param("trace") JobMatchCandidateEntity.DeliveryTrace trace);
+
+    @Update("""
+            UPDATE gj_job_match_candidate
+            SET delivery_trace = #{reported,typeHandler=com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler}
+            WHERE id = #{id} AND platform = '51job' AND posting_key = #{postingKey} AND delivered = 1
+            AND delivery_trace = #{clicked,typeHandler=com.baomidou.mybatisplus.extension.handlers.JacksonTypeHandler}
+            """)
+    int confirmBatchReceipt(@Param("id") long id, @Param("postingKey") String postingKey,
+                            @Param("clicked") JobMatchCandidateEntity.DeliveryTrace clicked,
+                            @Param("reported") JobMatchCandidateEntity.DeliveryTrace reported);
+
+    // 生成诊断期间可能发生重扫、换简历或用户手改草稿，不能用旧对象整行回写。
+    @Update("""
+            UPDATE gj_job_match_candidate
+            SET greeting_draft = #{edit.greetingDraft}, missing_skills = #{edit.missingSkills},
+                interview_tips = #{edit.interviewTips}, resume_version_id = #{edit.resumeVersionId},
+                resume_label = #{edit.resumeLabel}, updated_at = #{edit.updatedAt}
+            WHERE id = #{before.id} AND job_name IS #{before.jobName} AND company_name IS #{before.companyName}
+              AND jd_summary IS #{before.jdSummary} AND resume_version_id IS #{before.resumeVersionId}
+              AND greeting_draft IS #{before.greetingDraft} AND delivered = #{before.delivered}
+            """)
+    int saveInsightsIfCurrent(@Param("before") JobMatchCandidateEntity before,
+                              @Param("edit") JobMatchCandidateEntity edit);
 
     @Select("SELECT platform, company_name AS companyName, job_name AS jobName FROM gj_job_match_candidate WHERE delivered = 1")
     List<Map<String, Object>> listDeliveredFromCandidates();

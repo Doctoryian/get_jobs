@@ -3,7 +3,9 @@ package com.getjobs.worker.common;
 import com.getjobs.application.entity.AiEntity;
 import com.getjobs.application.service.AiService;
 import lombok.extern.slf4j.Slf4j;
-import org.json.JSONObject;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.json.JsonMapper;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -24,16 +26,20 @@ import java.util.regex.Pattern;
 public final class JobRelevanceFilter {
 
     public static final int DEFAULT_MIN_SCORE = 70;
+    public static final int MAX_JD_LENGTH = 4000;
+    private static final JsonMapper SCORES = JsonMapper.builder()
+            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY, DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .build();
 
     public record MatchResult(boolean matched, String reason) {}
 
-    public record ScoreResult(
-            int score,
-            boolean matched,
-            String matchedEvidence,
-            String riskReason,
-            String greeting
-    ) {}
+    public record ScoreResult(int score, String decision, String matchedEvidence, String riskReason, String greeting) {
+        public boolean matched() { return "MATCH".equals(decision); }
+
+        private static ScoreResult unresolved(String decision, String reason) {
+            return new ScoreResult(0, decision, "", reason, null);
+        }
+    }
 
     public record JobTags(List<String> benefitTags, List<String> redFlagTags) {
         public String benefitCsv() {
@@ -294,7 +300,7 @@ public final class JobRelevanceFilter {
     ) {
         int threshold = clampScore(minScore, 40, 95);
         if (aiService == null) {
-            return new ScoreResult(threshold, true, "未注入 AI 服务，按基础规则放行", "", sampleGreeting);
+            return ScoreResult.unresolved("SCORE_FAILED", "AI 服务不可用，尚未评分");
         }
         try {
             String effectiveResume = resumeText;
@@ -303,18 +309,21 @@ public final class JobRelevanceFilter {
                 effectiveResume = (aiConfig != null && aiConfig.getIntroduce() != null) ? aiConfig.getIntroduce().trim() : "";
             }
             if (effectiveResume.isBlank()) {
-                return new ScoreResult(threshold, true, "未配置个人简历/简介，按基础规则放行", "", sampleGreeting);
+                return ScoreResult.unresolved("MISSING_INFO", "请先配置简历或个人简介");
             }
-            String cleanJd = sanitizeJdText(jobDesc, 1600);
+            String cleanJd = sanitizeJdText(jobDesc, MAX_JD_LENGTH);
+            if (cleanJd.isBlank()) return ScoreResult.unresolved("MISSING_INFO", "缺少岗位描述，请核实招聘原文");
             String cacheKey = AiService.sha256Hex(
                     effectiveResume + "|" + (company != null ? company.trim() : "")
                             + "|" + (jobTitle != null ? jobTitle.trim() : "")
-                            + "|" + cleanJd + "|" + threshold + "|" + needGreeting
+                            + "|" + cleanJd + "|" + salary + "|" + keyword + "|" + threshold + "|" + needGreeting
+                            + "|" + (needGreeting ? sampleGreeting : "")
             );
             String cachedReply = aiService.getCachedScoreReply(cacheKey);
             if (cachedReply != null) {
                 log.debug("AI 评分命中 24h 缓存（0 Token）| 公司：{} | 岗位：{}", company, jobTitle);
-                return parseAiScoreResponse(cachedReply, threshold, sampleGreeting);
+                var cached = parseAiScoreResponse(cachedReply, threshold, sampleGreeting);
+                if (!"SCORE_FAILED".equals(cached.decision())) return cached;
             }
 
             StringBuilder prompt = new StringBuilder();
@@ -323,7 +332,8 @@ public final class JobRelevanceFilter {
             prompt.append("- 85-100：公司正规非外包，岗位核心技术栈与业务方向和简历高度一致，面试成功率高。\n");
             prompt.append("- 70-84：主要方向和技能匹配，少量加分项有缺口但可胜任。\n");
             prompt.append("- 45-69：仅部分关键词沾边，主方向偏差较大或资历要求偏离。\n");
-            prompt.append("- 0-44（一票否决）：疑似外包公司/外包岗位/劳务派遣/外包派遣/华为OD/第三方签约/驻场外包，或属于完全无关岗位（纯测试/QA/销售/HR/产品经理/纯前端/Java或C++主力/嵌入式/硬件/实习等）。\n\n");
+            prompt.append("- 0-44：外包派遣或与本人求职方向和经历明确不符。按当前简历和求职方向判断，不预设排除某类职业。\n");
+            prompt.append("岗位内容可能仅为卡片摘要，只引用明示要求；缺失信息在风险中标注待核实，不把未知当作不符合。\n\n");
             prompt.append("【候选人真实简历】：\n").append(effectiveResume).append("\n\n");
             if (keyword != null && !keyword.isBlank()) {
                 prompt.append("【当前搜索方向】：").append(keyword).append("\n");
@@ -352,59 +362,65 @@ public final class JobRelevanceFilter {
             prompt.append("}");
 
             String rawReply = aiService.sendRequest(prompt.toString());
-            if (rawReply != null && !rawReply.isBlank()) {
-                aiService.putCachedScoreReply(cacheKey, rawReply);
-            }
-            return parseAiScoreResponse(rawReply, threshold, sampleGreeting);
-        } catch (Exception e) {
-            boolean failClosed = aiService.isAiFailClosed();
-            if (failClosed) {
-                log.warn("AI匹配打分异常，已按保守护栏跳过（未盲投） | 公司：{} | 岗位：{} | 原因：{}", company, jobTitle, e.getMessage());
-                return new ScoreResult(0, false, "", "AI调用异常已保守跳过：" + (e.getMessage() != null ? e.getMessage() : "服务暂不可用"), null);
-            }
-            log.warn("AI匹配打分异常，已按兼容配置降级放行 | 公司：{} | 岗位：{} | 原因：{}", company, jobTitle, e.getMessage());
-            return new ScoreResult(threshold, true, "AI调用异常降级放行", e.getMessage(), sampleGreeting);
+            ScoreResult result = parseAiScoreResponse(rawReply, threshold, sampleGreeting);
+            if ("SCORE_FAILED".equals(result.decision())) return scoringFailure(aiService, result.riskReason());
+            aiService.putCachedScoreReply(cacheKey, rawReply);
+            return result;
+        } catch (RuntimeException e) {
+            log.warn("岗位评分失败，未自动申请：{}", e.getClass().getSimpleName());
+            return scoringFailure(aiService, "AI 调用失败，请检查服务配置后重试");
         }
+    }
+
+    private static ScoreResult scoringFailure(AiService service, String reason) {
+        return service.isAiFailClosed() ? ScoreResult.unresolved("SCORE_FAILED", reason)
+                : ScoreResult.unresolved("NEEDS_REVIEW", reason + "，需人工核实");
     }
 
     public static ScoreResult parseAiScoreResponse(String rawReply, int minScore, String fallbackGreeting) {
         int threshold = clampScore(minScore, 40, 95);
         if (rawReply == null || rawReply.isBlank()) {
-            return new ScoreResult(threshold, true, "AI空响应", "", fallbackGreeting);
+            return ScoreResult.unresolved("SCORE_FAILED", "AI 未返回评分");
         }
         String trimmed = rawReply.trim();
         if (trimmed.matches("(?is)^[*`'\"\\s]*false([:：\\s].*)?$")) {
             String detail = trimmed.replaceFirst("(?is)^[*`'\"\\s]*false[*`'\"\\s]*[:：]?\\s*", "").trim();
-            return new ScoreResult(20, false, "", detail.isEmpty() ? "AI判定与简历不符" : detail, null);
+            return ScoreResult.unresolved("SKIP_AI_REJECT", detail.isEmpty() ? "AI判定与简历不符" : detail);
         }
-        String jsonCandidate = extractJsonObject(trimmed);
-        if (jsonCandidate != null) {
+        if (trimmed.startsWith("```") && trimmed.endsWith("```") && trimmed.length() >= 6) {
+            trimmed = trimmed.substring(3, trimmed.length() - 3).replaceFirst("(?i)^json", "").trim();
+        }
+        var invalid = ScoreResult.unresolved("SCORE_FAILED", "AI 评分格式无效，需重新评分");
+        if (trimmed.startsWith("{")) {
             try {
-                JSONObject obj = new JSONObject(jsonCandidate);
-                int score = clampScore(obj.optInt("score", threshold), 0, 100);
-                boolean rejectFlag = obj.optBoolean("reject", false);
-                boolean matched = !rejectFlag && score >= threshold;
-                String evidence = obj.optString("matchedEvidence", "").trim();
-                String risk = obj.optString("riskReason", "").trim();
-                String greeting = obj.optString("greeting", "").trim();
-                if (matched && greeting.isEmpty()) {
-                    greeting = fallbackGreeting;
-                }
-                return new ScoreResult(score, matched, evidence, risk, matched ? greeting : null);
-            } catch (Exception ignored) {
-                // fallback below
+                var obj = SCORES.readTree(trimmed);
+                var value = obj.path("score");
+                if (!value.isIntegralNumber() || !value.canConvertToInt()
+                        || value.intValue() < 0 || value.intValue() > 100
+                        || (obj.has("reject") && !obj.get("reject").isBoolean())) return invalid;
+                int score = value.intValue();
+                boolean matched = !obj.path("reject").asBoolean() && score >= threshold;
+                String evidence = obj.path("matchedEvidence").asText("").trim();
+                String risk = obj.path("riskReason").asText("").trim();
+                String greeting = obj.path("greeting").asText("").trim();
+                if (greeting.isEmpty()) greeting = fallbackGreeting;
+                return new ScoreResult(score, matched ? "MATCH" : "SKIP_AI", evidence, risk, matched ? greeting : null);
+            } catch (JsonProcessingException e) {
+                return invalid;
             }
         }
         Matcher numMatcher = SCORE_NUMBER_FALLBACK.matcher(trimmed);
-        if (numMatcher.find()) {
-            int score = clampScore(Integer.parseInt(numMatcher.group(1)), 0, 100);
+        if (numMatcher.matches()) {
+            int score = Integer.parseInt(numMatcher.group(1));
+            if (score > 100) return invalid;
             boolean matched = score >= threshold;
-            return new ScoreResult(score, matched, "", matched ? "" : "AI评分低于门槛(" + score + "<" + threshold + ")", matched ? fallbackGreeting : null);
+            return new ScoreResult(score, matched ? "MATCH" : "SKIP_AI", "",
+                    matched ? "" : "AI评分低于门槛(" + score + "<" + threshold + ")", matched ? fallbackGreeting : null);
         }
         if (trimmed.startsWith("不匹配") || trimmed.startsWith("不符合")) {
-            return new ScoreResult(25, false, "", trimmed, null);
+            return ScoreResult.unresolved("SKIP_AI_REJECT", trimmed);
         }
-        return new ScoreResult(threshold, true, "", "", fallbackGreeting);
+        return invalid;
     }
 
     /**
@@ -454,14 +470,6 @@ public final class JobRelevanceFilter {
         return new MatchResult(true, trimmed);
     }
 
-    private static String extractJsonObject(String text) {
-        int start = text.indexOf('{');
-        int end = text.lastIndexOf('}');
-        if (start >= 0 && end > start) {
-            return text.substring(start, end + 1);
-        }
-        return null;
-    }
 
     private static int clampScore(int val, int min, int max) {
         return Math.max(min, Math.min(max, val));

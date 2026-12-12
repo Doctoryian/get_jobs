@@ -100,7 +100,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
 /**
- * Get Job 全功能 Windows 桌面控制中心（v2.5.1）：
+ * Get Job 全功能 Windows 桌面控制中心：
  * - 单窗口秒开（<0.5s 立即显示），重复双击静默唤起已有窗口（零干扰弹窗）；
  * - 零原生 JOptionPane：关闭/退出/报错/风控人工接管全部使用与深墨绿主界面统一的自绘圆角 FlatDialog + 柔和遮罩；
  * - 自定义现代扁平托盘右键菜单 + 三态色点动态托盘图标（青绿空闲 / 橙色运行 / 红色人工接管告警）；
@@ -202,7 +202,7 @@ public final class FullDesktopLauncher {
             int port = resolvePort();
             String accessCode = resolveAccessCode(dataDir);
             URI homeUrl = URI.create("http://127.0.0.1:" + port + "/");
-            String version = System.getProperty("getjobs.desktop.version", "2.5.1");
+            String version = System.getProperty("getjobs.desktop.version", "2.5.2");
 
             AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
             AtomicReference<ControlWindow> windowRef = new AtomicReference<>();
@@ -258,6 +258,9 @@ public final class FullDesktopLauncher {
             springArgs.add("--server.address=127.0.0.1");
             springArgs.add("--server.port=" + port);
             springArgs.add("--getjobs.static.port=-1");
+            // 安装版不信任启动目录里的前端文件，也不继承源码开发代理的跨端口例外。
+            springArgs.add("--getjobs.static.packaged-only=true");
+            springArgs.add("--getjobs.local-access.dev-proxy-enabled=false");
             springArgs.add("--spring.datasource.url=" + dbUrl);
             springArgs.add("--getjobs.local-access.code=" + accessCode);
             springArgs.add("--logging.file.name=" + dataDir.resolve("logs").resolve("get-jobs.log"));
@@ -672,6 +675,8 @@ public final class FullDesktopLauncher {
     }
 
     private static final class FlatButton extends JButton {
+        @java.io.Serial
+        private static final long serialVersionUID = -1810201987759643686L;
         private ButtonStyle style;
         private boolean hovered = false;
         private boolean pressed = false;
@@ -832,6 +837,8 @@ public final class FullDesktopLauncher {
     }
 
     private static class RoundedCard extends JPanel {
+        @java.io.Serial
+        private static final long serialVersionUID = 5192295343059572719L;
         private Color fill;
         private Color stroke;
         private final int radius;
@@ -866,6 +873,8 @@ public final class FullDesktopLauncher {
     }
 
     private static final class FlatProgressBar extends JComponent {
+        @java.io.Serial
+        private static final long serialVersionUID = -1538639892433537466L;
         private boolean indeterminate = true;
         private int value = 0;
         private float slidePhase = 0f;
@@ -933,6 +942,8 @@ public final class FullDesktopLauncher {
     }
 
     private static final class StatusPill extends JLabel {
+        @java.io.Serial
+        private static final long serialVersionUID = -1457710644842686371L;
         private Color bgColor = STATUS_GRAY_BG;
         private Color fgColor = STATUS_GRAY_FG;
 
@@ -1184,6 +1195,8 @@ public final class FullDesktopLauncher {
     // ==================== 自定义现代扁平托盘右键菜单 ====================
 
     private static final class FlatTrayMenu extends JDialog {
+        @java.io.Serial
+        private static final long serialVersionUID = 7423212550895028097L;
         private final JPanel listPanel;
 
         FlatTrayMenu() {
@@ -1966,6 +1979,8 @@ public final class FullDesktopLauncher {
         }
 
         private final class PlatformCard extends RoundedCard {
+            @java.io.Serial
+            private static final long serialVersionUID = -7819639629578206813L;
             private final String key;
             private final String title;
             private final String route;

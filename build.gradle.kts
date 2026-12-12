@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "com.getjobs"
-version = "2.0.1"
+version = "2.5.2"
 
 java {
     toolchain { languageVersion.set(JavaLanguageVersion.of(21)) }

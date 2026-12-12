@@ -242,7 +242,8 @@ public class ScheduledDeliveryService {
         }
         List<JobMatchCandidateEntity> all = resumeMatchService.findCandidatesByIds(candidateIds);
         Map<String, List<JobMatchCandidateEntity>> grouped = new LinkedHashMap<>();
-        int skippedInvalid = 0;
+        // 查询时已经排除了过期选择、未评分、已操作和拦截项；仍需向用户说明跳过数量。
+        int skippedInvalid = new LinkedHashSet<>(candidateIds).size() - all.size();
         for (JobMatchCandidateEntity c : all) {
             if (c == null || (c.getDelivered() != null && c.getDelivered() == 1)) {
                 skippedInvalid++;
@@ -257,7 +258,7 @@ public class ScheduledDeliveryService {
         }
         int totalValid = grouped.values().stream().mapToInt(List::size).sum();
         if (totalValid == 0) {
-            throw new IllegalArgumentException("所选岗位均已投递或缺少合法岗位详情链接");
+            throw new IllegalArgumentException("所选岗位已操作、未达标、缺少有效链接或不再存在，请刷新候选池");
         }
 
         CompletableFuture.runAsync(() -> executeSelectedBatch(grouped, statusListener));
@@ -306,9 +307,10 @@ public class ScheduledDeliveryService {
                     default -> 0;
                 };
                 totalSent += sent;
-                notes.add(pName + ":投递" + sent + "/" + batch.size());
+                notes.add(pName + ":操作" + sent + "/" + batch.size());
             }
-            String summary = String.format("跨平台勾选定向投递完成：成功 %d 个（%s）", totalSent, String.join("；", notes));
+            String summary = String.format("跨平台定向任务结束：已操作 %d 个岗位（%s）。请在原平台核实投递结果。",
+                    totalSent, String.join("；", notes));
             saveLastRun(startedAt, summary);
             if (statusListener != null) statusListener.accept(summary);
             sendNotificationSafe("[GetJob 定向投递完成] " + summary);
@@ -493,7 +495,7 @@ public class ScheduledDeliveryService {
                     } else {
                         totalRunDelivered += sent;
                         // 注意：各 JobService 已在投递完成后单点累加 todayDeliveredCount，此处不再重复加算
-                        notes.add(pName + ":投递" + sent + "个");
+                        notes.add(pName + ":操作" + sent + "个");
                     }
                 }
             }
@@ -502,7 +504,7 @@ public class ScheduledDeliveryService {
             String summary = "scan".equals(mode)
                     ? String.format("%s 完成：发现达标候选 %d 个（%s）",
                     triggerLabel, totalRunScannedMatches, String.join("；", notes))
-                    : String.format("%s 完成：本轮投递 %d 个，今日累计 %d/%d（%s）",
+                    : String.format("%s 完成：本轮操作 %d 个岗位，今日已用额度 %d/%d（%s）。请在原平台核实投递结果。",
                     triggerLabel, totalRunDelivered, afterToday, dailyLimit, String.join("；", notes));
             saveLastRun(startedAt, summary);
             if (statusListener != null) statusListener.accept(summary);
@@ -531,11 +533,13 @@ public class ScheduledDeliveryService {
             Map<String, Object> analytics = resumeMatchService.getAnalytics("all");
             if (analytics.get("totals") instanceof Map<?, ?> totals) {
                 sb.append(String.format(
-                        "\n拦截漏斗：外包 %s｜黑名单 %s｜跨平台去重 %s｜AI低分 %s｜达标待投 %s",
+                        "\n候选池累计：外包 %s｜黑名单 %s｜跨平台去重 %s｜AI 未达标 %s｜未评分待核实 %s（其中评分失败 %s）｜达标待投 %s",
                         totals.get("skipOutsourcing"),
                         totals.get("skipBlacklist"),
                         totals.get("skipDuplicate"),
                         totals.get("skipAi"),
+                        totals.get("unscored"),
+                        totals.get("scoreFailed"),
                         totals.get("matchPending")
                 ));
             }
@@ -562,7 +566,7 @@ public class ScheduledDeliveryService {
                 }
                 sb.append("\n\n打开 http://127.0.0.1:9527/candidates 一键勾选投递或查看 AI 定制开场白。");
             } else if ("scan".equals(mode)) {
-                sb.append("\n暂未发现达到当前 AI 门槛分的待投岗位，可在候选总池查看拦截原因或微调门槛分。");
+                sb.append("\n暂无达标待投岗位。先在候选总池核实未评分岗位，再查看拦截原因。");
             }
         } catch (Exception e) {
             log.debug("拼装微信日报明细跳过: {}", e.getMessage());

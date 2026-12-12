@@ -10,12 +10,16 @@ import com.getjobs.application.controller.ConfigController;
 import com.getjobs.application.controller.CookieController;
 import com.getjobs.application.controller.HealthController;
 import com.getjobs.application.controller.NotificationController;
+import com.getjobs.application.controller.ResumeMatchController;
+import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.mapper.ConfigMapper;
+import com.getjobs.application.mapper.JobMatchCandidateMapper;
 import com.getjobs.application.service.AiService;
 import com.getjobs.application.service.BossResumeImageService;
 import com.getjobs.application.service.ConfigService;
 import com.getjobs.application.service.CookieService;
 import com.getjobs.application.service.NotificationService;
+import com.getjobs.application.service.ResumeMatchService;
 import org.apache.catalina.connector.Connector;
 import org.apache.coyote.AbstractProtocol;
 import org.mybatis.spring.annotation.MapperScan;
@@ -116,7 +120,7 @@ public class LocalAccessIntegration {
             check(health.statusCode() == 200 && health.headers().firstValue("Content-Security-Policy").orElse("").contains("script-src 'self'"),
                     "public local health with packaged browser policy");
             for (String endpoint : new String[]{CONFIG, PROVIDERS, NOTIFY, COOKIE, RESUME, STREAM, "/actuator/health",
-                    "/api/notify/clawbot/qrcode-status?qrcode=demo"}) {
+                    "/api/notify/clawbot/qrcode-status?qrcode=demo", "/api/match/candidates?size=25"}) {
                 check(send(anonymous, base, endpoint, "GET", null, null).statusCode() == 401,
                         "anonymous request denied at " + endpoint);
             }
@@ -142,6 +146,7 @@ public class LocalAccessIntegration {
                     && cookie.contains("SameSite=Strict") && cookie.contains("Path=/api"), "successful grant with private session cookie");
             check(send(anonymous, base, CONFIG, "GET", null, null).statusCode() == 401, "grant is limited to the authorizing client");
             check(send(browser, secondary, CONFIG, "GET", null, null).statusCode() == 200, "same local application on the second port");
+            verifyCandidatePool(context.getBean(ResumeMatchService.class), browser, base);
 
             var blockedRead = send(browser, base, CONFIG, "GET", "https://outside.invalid", null);
             check(blockedRead.statusCode() == 403 && blockedRead.headers().firstValue("Access-Control-Allow-Origin").isEmpty(),
@@ -203,6 +208,33 @@ public class LocalAccessIntegration {
             check(sse.statusCode() == 200 && sse.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream")
                     && sse.body().contains("event:connected"), "authorized stream delivers its initial event and closes on timeout");
         }
+    }
+
+    private static void verifyCandidatePool(ResumeMatchService service, HttpClient browser, String base) throws Exception {
+        var row = new JobMatchCandidateEntity();
+        row.setPlatform("zhilian");
+        row.setCompanyName("示例公司");
+        row.setJobName("数据分析师");
+        row.setLocation("上海");
+        row.setJobUrl("https://www.zhaopin.com/jobdetail/fixture.htm");
+        row.setJdSummary("工作时间：双休");
+        row.setScore(80);
+        row.setDecision("MATCH");
+        var stored = service.recordCandidate(row);
+        service.markCandidateAction(stored);
+        String endpoint = "/api/match/candidates?onlyDoubleRest=true&hideRedFlags=true&size=25";
+        var response = send(browser, base, endpoint, "GET", null, null);
+        JsonNode result = JSON.readTree(response.body());
+        JsonNode item = result.path("items").path(0);
+        check(response.statusCode() == 200 && result.path("total").asInt() == 1
+                && result.path("size").asInt() == 25 && item.path("id").asLong() == stored.getId()
+                && item.path("jdSource").asText().equals("SUMMARY")
+                && item.path("deliveryTrace").path("kind").asText().equals("APPLICATION_CLICK")
+                && !item.has("postingKey"), "authorized candidate page with local action snapshot");
+        check(send(browser, base, endpoint, "GET", "https://outside.invalid", null).statusCode() == 403,
+                "candidate data denied to unrelated origins");
+        check(send(browser, base, "/api/match/candidates?size=301", "GET", null, null).statusCode() == 400,
+                "unbounded candidate page rejected");
     }
 
     private static void verifyUnifiedChannels(HttpClient browser, String base, ConfigService config) throws Exception {
@@ -418,8 +450,18 @@ public class LocalAccessIntegration {
         }
 
         @Bean
-        BossController bossController(CookieService cookie) {
-            return new BossController(null, null, cookie);
+        ResumeMatchService resumeMatchService(JobMatchCandidateMapper mapper, ConfigService config, AiService ai) {
+            return new ResumeMatchService(mapper, config, ai, null, null, null, null, JSON);
+        }
+
+        @Bean
+        ResumeMatchController resumeMatchController(ResumeMatchService service) {
+            return new ResumeMatchController(service, null);
+        }
+
+        @Bean
+        BossController bossController(CookieService cookie, ResumeMatchService service) {
+            return new BossController(null, null, cookie, service);
         }
 
         @Bean

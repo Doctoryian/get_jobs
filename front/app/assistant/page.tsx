@@ -20,20 +20,10 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { API_BASE } from '@/lib/api'
+import { jdLabel, scoreLabel, type CandidateItem as CandidateOption } from '@/lib/candidate-pool'
 
 type AssistantTab = 'tailor' | 'reply' | 'interview'
 
-interface CandidateOption {
-  id: number
-  platform: string
-  companyName: string
-  jobName: string
-  salary?: string
-  jdSummary?: string
-  score: number
-  benefitTags?: string
-  redFlagTags?: string
-}
 
 interface TailorResult {
   targetCompany?: string
@@ -80,6 +70,7 @@ export default function CareerAssistantPage() {
   const [tab, setTab] = useState<AssistantTab>('tailor')
   const [candidates, setCandidates] = useState<CandidateOption[]>([])
   const [selectedCandidateId, setSelectedCandidateId] = useState<string>('')
+  const [loadingCandidates, setLoadingCandidates] = useState(true)
   const [company, setCompany] = useState('')
   const [jobTitle, setJobTitle] = useState('')
   const [jdText, setJdText] = useState('')
@@ -113,37 +104,58 @@ export default function CareerAssistantPage() {
     setCompany(item.companyName || '')
     setJobTitle(item.jobName || '')
     setJdText(item.jdSummary || '')
+    setTailorData(null)
+    setReplyData(null)
+    setQuestions([])
+    setEvalResult(null)
+    setNotice(null)
   }, [])
 
-  const loadCandidates = useCallback(async () => {
+  const loadCandidates = useCallback(async (refreshId?: string, signal?: AbortSignal) => {
+    setLoadingCandidates(true)
     try {
-      const res = await fetch(`${API_BASE}/api/match/candidates?platform=all`)
-      if (!res.ok) return
-      const json = await res.json()
-      const items: CandidateOption[] = (json?.items || []).slice(0, 60)
+      const params = new URLSearchParams(window.location.search)
+      const cid = refreshId ?? params.get('candidateId')
+      const urlTab = params.get('tab')
+      if (refreshId === undefined && (urlTab === 'tailor' || urlTab === 'reply' || urlTab === 'interview')) {
+        setTab(urlTab)
+      }
+      const read = async (query: string): Promise<CandidateOption[]> => {
+        const res = await fetch(`${API_BASE}/api/match/candidates?${query}`, { signal, cache: 'no-store' })
+        if (!res.ok) throw new Error('无法读取候选岗位')
+        const json = await res.json()
+        if (!json?.success || !Array.isArray(json.items)) throw new Error('候选数据格式错误')
+        return json.items
+      }
+      const items = await read('size=60')
+      if (cid && /^\d+$/.test(cid) && !items.some(item => String(item.id) === cid)) {
+        const exact = await read(`candidateId=${cid}&size=1`)
+        if (String(exact[0]?.id) === cid) items.unshift(exact[0])
+      }
+      if (signal?.aborted) return
       setCandidates(items)
-
-      // 兼容静态导出：从 URL 查询参数自动载入目标岗位与页签
-      if (typeof window !== 'undefined') {
-        const params = new URLSearchParams(window.location.search)
-        const cid = params.get('candidateId')
-        const urlTab = params.get('tab')
-        if (urlTab === 'tailor' || urlTab === 'reply' || urlTab === 'interview') {
-          setTab(urlTab)
-        }
-        if (cid) {
-          const found = items.find((x) => String(x.id) === cid)
-          if (found) applyCandidate(found)
-        }
+      if (cid) {
+        const found = items.find(item => String(item.id) === cid)
+        if (!found) {
+          setSelectedCandidateId('')
+          showNotice('目标岗位已不存在，请重新选择或粘贴招聘原文。', true)
+        } else if (refreshId === undefined) applyCandidate(found)
       }
     } catch {
-      // 允许离线或无候选池时手动粘贴 JD 使用
+      if (!signal?.aborted) showNotice('未能载入候选岗位，可刷新或手动粘贴 JD。', true)
+    } finally {
+      if (!signal?.aborted) setLoadingCandidates(false)
     }
-  }, [applyCandidate])
+  }, [applyCandidate, showNotice])
 
   useEffect(() => {
-    void loadCandidates()
+    const controller = new AbortController()
+    void loadCandidates(undefined, controller.signal)
+    return () => controller.abort()
   }, [loadCandidates])
+
+  const selected = candidates.find(item => String(item.id) === selectedCandidateId)
+  const locked = loadingCandidates || tailorBusy || replyBusy || questionBusy || evalBusy
 
   const copyText = async (text: string) => {
     try {
@@ -304,7 +316,7 @@ export default function CareerAssistantPage() {
             <ArrowLeft className="h-3.5 w-3.5" />
             返回候选总池
           </Link>
-          <Button type="button" variant="ghost" size="icon" onClick={() => void loadCandidates()} title="刷新候选列表">
+          <Button type="button" variant="ghost" size="icon" disabled={locked} onClick={() => void loadCandidates(selectedCandidateId)} title="刷新候选列表">
             <RefreshCw className="h-4 w-4" />
           </Button>
         </div>
@@ -326,6 +338,7 @@ export default function CareerAssistantPage() {
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-sm">目标岗位上下文（从候选总池秒选，或直接粘贴任意 JD）</CardTitle>
+          {selected && <p className="text-xs text-muted-foreground">来源：{jdLabel(selected)}。请核实并补充原文，再生成建议。</p>}
           <CardDescription className="text-xs">
             所有 AI 能力均自动读取你在「简历导入与核对」中绑定的真实简历，并遵循零编造护栏。
           </CardDescription>
@@ -333,8 +346,10 @@ export default function CareerAssistantPage() {
         <CardContent className="space-y-3">
           <div className="grid gap-3 md:grid-cols-3">
             <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">快速带入候选总池岗位</label>
+              <label htmlFor="assistant-candidate" className="text-xs font-medium text-muted-foreground">快速带入候选总池岗位</label>
               <select
+                id="assistant-candidate"
+                disabled={locked}
                 value={selectedCandidateId}
                 onChange={(e) => {
                   const val = e.target.value
@@ -347,24 +362,26 @@ export default function CareerAssistantPage() {
                 <option value="">— 手动输入目标岗位 / JD —</option>
                 {candidates.map((c) => (
                   <option key={c.id} value={String(c.id)}>
-                    [{c.score}分] {c.companyName} · {c.jobName} {c.salary ? `(${c.salary})` : ''}
+                    [{scoreLabel(c)}] {c.companyName} · {c.jobName} {c.salary ? `(${c.salary})` : ''}
                   </option>
                 ))}
               </select>
             </div>
             <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">目标公司</label>
-              <Input value={company} onChange={(e) => setCompany(e.target.value)} placeholder="如：某互联网科技公司" className="h-9 text-xs" />
+              <label htmlFor="assistant-company" className="text-xs font-medium text-muted-foreground">目标公司</label>
+              <Input id="assistant-company" disabled={locked} value={company} onChange={(e) => setCompany(e.target.value)} placeholder="如：某互联网科技公司" className="h-9 text-xs" />
             </div>
             <div className="space-y-1">
-              <label className="text-xs font-medium text-muted-foreground">目标岗位</label>
-              <Input value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} placeholder="如：后端 / AI 应用开发工程师" className="h-9 text-xs" />
+              <label htmlFor="assistant-title" className="text-xs font-medium text-muted-foreground">目标岗位</label>
+              <Input id="assistant-title" disabled={locked} value={jobTitle} onChange={(e) => setJobTitle(e.target.value)} placeholder="如：后端 / AI 应用开发工程师" className="h-9 text-xs" />
             </div>
           </div>
           <div className="space-y-1">
-            <label className="text-xs font-medium text-muted-foreground">目标岗位 JD 描述（粘贴越完整，改简历与面试出题越精准）</label>
+            <label htmlFor="assistant-jd" className="text-xs font-medium text-muted-foreground">目标岗位 JD 描述（粘贴越完整，改简历与面试出题越精准）</label>
             <Textarea
               rows={3}
+              id="assistant-jd"
+              disabled={locked}
               value={jdText}
               onChange={(e) => setJdText(e.target.value)}
               placeholder="粘贴职位职责、任职要求、加分项等…"
@@ -453,16 +470,16 @@ export default function CareerAssistantPage() {
                   <div className="rounded-lg border p-3.5">
                     <div className="font-semibold text-emerald-700 dark:text-emerald-400">核心契合亮点（真实经历背书）</div>
                     <ul className="mt-2 list-disc space-y-1.5 pl-4 text-muted-foreground">
-                      {tailorData.matchedHighlights.map((h, i) => (
-                        <li key={i}>{h}</li>
+                      {Array.from(new Set(tailorData.matchedHighlights)).map((h) => (
+                        <li key={h}>{h}</li>
                       ))}
                     </ul>
                   </div>
                   <div className="rounded-lg border p-3.5">
                     <div className="font-semibold text-amber-700 dark:text-amber-400">诚实能力差距与应对</div>
                     <ul className="mt-2 list-disc space-y-1.5 pl-4 text-muted-foreground">
-                      {tailorData.honestGaps.map((g, i) => (
-                        <li key={i}>{g}</li>
+                      {Array.from(new Set(tailorData.honestGaps)).map((g) => (
+                        <li key={g}>{g}</li>
                       ))}
                     </ul>
                   </div>
@@ -470,8 +487,8 @@ export default function CareerAssistantPage() {
 
                 <div className="space-y-2.5">
                   <div className="font-semibold text-foreground">建议重写后的简历要点（可直接复制微调）</div>
-                  {tailorData.tailoredBullets.map((b, i) => (
-                    <div key={i} className="rounded-lg border bg-muted/30 p-3.5">
+                  {tailorData.tailoredBullets.map((b) => (
+                    <div key={JSON.stringify(b)} className="rounded-lg border bg-muted/30 p-3.5">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-primary">{b.section}</span>
                         <Button type="button" size="sm" variant="ghost" onClick={() => void copyText(b.rewritten)}>
@@ -526,9 +543,10 @@ export default function CareerAssistantPage() {
               ))}
             </div>
             <div className="space-y-2">
-              <label className="text-xs font-medium">HR / 面试官发来的原话</label>
+              <label htmlFor="assistant-hr" className="text-xs font-medium">HR / 面试官发来的原话</label>
               <Textarea
                 rows={3}
+                id="assistant-hr"
                 value={hrMessage}
                 onChange={(e) => setHrMessage(e.target.value)}
                 placeholder="例如：您好，看了您的简历很感兴趣，方便聊聊目前薪资和期望薪资吗？"
@@ -550,8 +568,8 @@ export default function CareerAssistantPage() {
 
             {replyData && replyData.replies.length > 0 && (
               <div className="grid gap-3 pt-2 md:grid-cols-3">
-                {replyData.replies.map((r, i) => (
-                  <div key={i} className="flex flex-col justify-between rounded-xl border bg-muted/25 p-4 text-xs">
+                {replyData.replies.map((r) => (
+                  <div key={JSON.stringify(r)} className="flex flex-col justify-between rounded-xl border bg-muted/25 p-4 text-xs">
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-semibold text-foreground">{r.style}</span>
@@ -625,8 +643,8 @@ export default function CareerAssistantPage() {
                       <p className="mt-1 text-muted-foreground">考察意图：{activeQuestion.intent}</p>
                       {activeQuestion.keyPoints.length > 0 && (
                         <div className="mt-2 flex flex-wrap gap-1.5">
-                          {activeQuestion.keyPoints.map((kp, i) => (
-                            <span key={i} className="rounded bg-background px-2 py-0.5 text-[11px] text-muted-foreground border">
+                          {Array.from(new Set(activeQuestion.keyPoints)).map((kp) => (
+                            <span key={kp} className="rounded bg-background px-2 py-0.5 text-[11px] text-muted-foreground border">
                               要点：{kp}
                             </span>
                           ))}
@@ -684,13 +702,13 @@ export default function CareerAssistantPage() {
                         <div className="rounded-md border bg-emerald-50/50 p-2.5 dark:bg-emerald-950/20">
                           <div className="font-semibold text-emerald-700 dark:text-emerald-400">回答亮点</div>
                           <ul className="mt-1 list-disc space-y-1 pl-4 text-muted-foreground">
-                            {evalResult.strengths.map((s, i) => <li key={i}>{s}</li>)}
+                            {Array.from(new Set(evalResult.strengths)).map((s) => <li key={s}>{s}</li>)}
                           </ul>
                         </div>
                         <div className="rounded-md border bg-amber-50/50 p-2.5 dark:bg-amber-950/20">
                           <div className="font-semibold text-amber-700 dark:text-amber-400">扣分风险与改进建议</div>
                           <ul className="mt-1 list-disc space-y-1 pl-4 text-muted-foreground">
-                            {evalResult.weaknesses.map((w, i) => <li key={i}>{w}</li>)}
+                            {Array.from(new Set(evalResult.weaknesses)).map((w) => <li key={w}>{w}</li>)}
                           </ul>
                         </div>
                       </div>

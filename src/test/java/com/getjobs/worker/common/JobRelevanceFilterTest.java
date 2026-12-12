@@ -84,6 +84,8 @@ class JobRelevanceFilterTest {
 
         var falseRes = JobRelevanceFilter.parseAiScoreResponse("FALSE: 属于外包测试岗位", 70, "默认招呼语");
         assertFalse(falseRes.matched());
+        assertEquals("SKIP_AI_REJECT", falseRes.decision());
+        assertEquals("SKIP_AI_REJECT", JobRelevanceFilter.parseAiScoreResponse("不匹配", 70, null).decision());
         assertEquals("属于外包测试岗位", falseRes.riskReason());
     }
 
@@ -155,6 +157,9 @@ class JobRelevanceFilterTest {
         assertEquals(86, r1.score());
         assertEquals(86, r2.score());
         assertEquals(1, calls.get(), "第二次完全相同的岗位打分必须命中 24h 缓存，0 额外请求");
+        JobRelevanceFilter.evaluateAiScore(cachingAi, "4年Python与FastAPI开发", "联影医疗", "Python开发", "30K", "熟悉FastAPI与SQL", "python", 70);
+        JobRelevanceFilter.evaluateAiScore(cachingAi, "4年Python与FastAPI开发", "联影医疗", "Python开发", "30K", "熟悉FastAPI与SQL", "数据分析", 70);
+        assertEquals(3, calls.get(), "薪资或目标关键词改变后不能沿用旧评分");
 
         AiService failingAi = new AiService(store, null) {
             @Override
@@ -165,11 +170,43 @@ class JobRelevanceFilterTest {
         // 默认 failClosed = true -> 必须跳过（matched = false）
         var closedRes = JobRelevanceFilter.scoreJobWithAi(failingAi, "简历正文", "测试公司", "Python", "20K", "JD", "python", null, 70, false);
         assertFalse(closedRes.matched());
+        assertEquals("SCORE_FAILED", closedRes.decision());
         assertEquals(0, closedRes.score());
 
-        // 关闭 failClosed = false -> 兼容降级放行
+        // 关闭保守跳过时改为待人工核实，绝不能伪造达标分数。
         cfg.put(AccountRiskService.KEY_AI_FAIL_CLOSED, "false");
         var openRes = JobRelevanceFilter.scoreJobWithAi(failingAi, "简历正文", "测试公司", "Python", "20K", "JD", "python", null, 70, false);
-        assertTrue(openRes.matched());
+        assertFalse(openRes.matched());
+        assertEquals("NEEDS_REVIEW", openRes.decision());
+        assertEquals(0, openRes.score());
+        assertFalse(openRes.riskReason().contains("429"));
+    }
+
+    @Test
+    void refusesMissingMalformedOrImpossibleScores() {
+        for (String input : List.of("", "暂时不可用", "{}", "{\"score\":null}", "{\"score\":110}",
+                "{\"score\":70.7}", "评分: 1000", "score: 82.5", "{\"score\":false}", "{\"score\":78")) {
+            var result = JobRelevanceFilter.parseAiScoreResponse(input, 70, "默认招呼语");
+            assertFalse(result.matched(), input);
+            assertEquals("SCORE_FAILED", result.decision(), input);
+            assertNull(result.greeting());
+            assertFalse(result.riskReason().isBlank());
+        }
+        assertFalse(JobRelevanceFilter.evaluateAiScore(null, "简历", "公司", "岗位", "", "JD", "", 70).matched());
+    }
+
+    @Test
+    void invalidReplyIsNotCachedAndMissingDataDoesNotConsumeTokens() {
+        AtomicInteger calls = new AtomicInteger();
+        var ai = new AiService(null, null) {
+            @Override public String sendRequest(String content) {
+                return calls.incrementAndGet() == 1 ? "{}" : "{\"score\":88}";
+            }
+        };
+        assertFalse(JobRelevanceFilter.evaluateAiScore(ai, "简历", "公司", "分析师", "", "", "", 70).matched());
+        assertEquals(0, calls.get());
+        assertFalse(JobRelevanceFilter.evaluateAiScore(ai, "简历", "公司", "分析师", "", "SQL", "", 70).matched());
+        assertTrue(JobRelevanceFilter.evaluateAiScore(ai, "简历", "公司", "分析师", "", "SQL", "", 70).matched());
+        assertEquals(2, calls.get());
     }
 }

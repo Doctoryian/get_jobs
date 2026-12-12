@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { applicationWorklist, nextApplicationWorklistGroup } from '../lib/application-worklist.ts'
+import { candidateLink, canSelectCandidate, jdLabel, scoreLabel, transferCandidate } from '../lib/candidate-pool.ts'
 import { archiveSameCompanyRoleSiblings, indexCrossSourceApplications, indexRejectedCompanyRoles, roleFamily } from '../lib/cross-source.ts'
 import {
   addInterviewFromReply, addJobs, attributeManualResumeVersion, buildPitch, createJob, emptyWorkspace, filterJobs,
@@ -21,6 +22,30 @@ import { exampleWorkspace } from '../lib/workspace-demo.ts'
 import { captureWorkspaceCheckpoint, clearWorkspace, replaceWorkspace, WorkspaceChangedError } from '../lib/workspace-store.ts'
 
 const NOW = '2026-11-28T12:00:00.000Z'
+const trace = {
+  day: '2026-11-27', kind: 'APPLICATION_CLICK', resumeLabel: '数据版', resumeVersionId: 'v1',
+  greetingDraft: '当时的草稿', jdSummary: '原始岗位说明', jdSource: 'CARD',
+}
+
+test('点击申请不是本人确认；更新岗位和恢复备份不丢失当时的材料', () => {
+  const row = { ...job('example'), source: '51job', stage: 'saved', deliveryTrace: trace }
+  assert.equal(jobApplicationSignal(row), 'review')
+  assert.equal(jobApplicationSignal(row, 'confirmed'), 'confirmed')
+  assert.equal(simulationLocalHolds({ jobs: [row] }).get(row.id), 'review')
+  const jobs = updateJobDetails([row], row.id, { ...row, description: '新说明' })
+  const restored = parseWorkspace(JSON.stringify({ ...emptyWorkspace(), jobs }))
+  assert.deepEqual(restored.jobs[0].deliveryTrace, trace)
+  assert.equal(restored.jobs[0].description, '新说明')
+  assert.equal(restored.manualActions, undefined)
+})
+
+test('拒绝损坏的投递快照，不以更新时间补造日期', () => {
+  const row = { ...job('example'), source: '51job' }
+  for (const patch of [{ day: '2026-02-31' }, { day: '' }, { kind: 'invalid' }, { jdSummary: '长'.repeat(4001) }]) {
+    const jobs = [{ ...row, deliveryTrace: { ...trace, ...patch } }]
+    assert.throws(() => parseWorkspace(JSON.stringify({ ...emptyWorkspace(), jobs })), /格式不符/)
+  }
+})
 const job = (id, details = {}) => createJob({ title: '后端工程师', company: '示例公司', ...details }, id, NOW)
 const round = (id, extras = {}) => ({
   id, label: '技术一面', date: '2026-11-28', time: '14:30', state: 'scheduled',
@@ -508,6 +533,80 @@ test('快捷登记不会替换已确认的操作或抹掉使用过的版本，�
 const versionA = 'rv_abcdef01-0000-4000-8000-000000000001_abcdef01-0000-4000-8000-000000000002'
 const versionB = 'rv_abcdef01-0000-4000-8000-000000000001_abcdef01-0000-4000-8000-000000000003'
 const versionSnapshot = (id, name) => ({ id, name, target: '', summary: '', skills: '', evidence: '' })
+
+const candidate = {
+  id: 402, platform: '51job', jobName: '数据分析', companyName: '演示公司', score: 85, decision: 'MATCH',
+  jobUrl: 'https://jobs.51job.com/shanghai/402.html', jdSummary: '重扫后的内容', jdSource: 'CARD',
+  benefitTags: '双休,五险一金', delivered: 1, resumeVersionId: reviewedSource(versionB).versionId,
+  deliveryTrace: { ...trace, resumeVersionId: reviewedSource(versionA).versionId },
+}
+
+test('候选岗位只从完整明确的技能行取值，不从福利、标签或半截要求推测', () => {
+  const item = { ...candidate, jdSource: 'DETAIL', jdSummary: '技能：SQL、Python\n福利：双休' }
+  assert.equal(transferCandidate(emptyWorkspace(), item, NOW).jobs[0].skills, 'SQL、Python')
+  const cut = { ...item, jdSource: 'TRUNCATED', jdSummary: '五险一金\n技能：Pyth' }
+  assert.equal(transferCandidate(emptyWorkspace(), cut, NOW).jobs[0].skills, '')
+  const card = { ...item, jdSource: 'CARD', jdSummary: '技能：五险一金 双休' }
+  assert.equal(transferCandidate(emptyWorkspace(), card, NOW).jobs[0].skills, '')
+})
+
+test('候选转入只关联当时的唯一核对版本，福利不变成技能，旧数据不猜时间或材料', () => {
+  const data = { ...emptyWorkspace(), resumes: [versionSnapshot(versionA, '同名'), versionSnapshot(versionB, '同名')] }
+  const [row] = transferCandidate(data, candidate, NOW).jobs
+  assert.equal(row.resumeId, versionA)
+  assert.equal(row.skills, '')
+  assert.match(row.note, /福利：双休,五险一金/)
+  assert.equal(row.stage, 'saved')
+  assert.equal(row.appliedOn, '')
+  assert.equal(jobApplicationSignal(row), 'review')
+  const absent = { ...data, resumes: [data.resumes[1]] }
+  assert.equal(transferCandidate(absent, candidate, NOW).jobs[0].resumeId, '')
+  const duplicate = versionSnapshot(versionA.replace('000000000001_', '000000000009_'), '同名')
+  const ambiguous = { ...data, resumes: [...data.resumes, duplicate] }
+  assert.equal(transferCandidate(ambiguous, candidate, NOW).jobs[0].resumeId, '')
+  const legacy = { ...candidate, updatedAt: '2026-11-29', deliveryTrace: null }
+  const [old] = transferCandidate(data, legacy, NOW).jobs
+  assert.equal(old.appliedOn, '')
+  assert.equal(old.resumeId, '')
+  assert.equal(old.sourceApplied, true)
+  const [fresh] = transferCandidate(data, { ...legacy, delivered: 0 }, NOW).jobs
+  assert.equal(fresh.resumeId, versionB)
+})
+
+test('完整批次回执可以补充同一操作，不能覆盖用户编辑或通过相同链接串岗', () => {
+  const data = emptyWorkspace()
+  const [row] = transferCandidate(data, candidate, NOW).jobs
+  const reported = { ...candidate, deliveryTrace: { ...candidate.deliveryTrace, kind: 'BATCH_REPORTED' } }
+  const [applied] = transferCandidate({ ...data, jobs: [row] }, reported, NOW).jobs
+  assert.equal(applied.stage, 'applied')
+  assert.equal(applied.appliedOn, trace.day)
+  assert.equal(applied.sourceApplied, true)
+  const prior = { ...row, stage: 'interview', appliedOn: '2026-11-26', note: '手动备注', interviews: [round('i')] }
+  const saved = transferCandidate({ ...data, jobs: [prior] }, reported, NOW)
+  assert.deepEqual(saved.jobs, [{ ...prior, sourceApplied: true, deliveryTrace: reported.deliveryTrace }])
+  assert.deepEqual(transferCandidate({ ...data, jobs: saved.jobs }, reported, NOW).jobs, saved.jobs)
+  const conflict = { ...reported, deliveryTrace: { ...reported.deliveryTrace, day: '2026-11-25' } }
+  assert.deepEqual(transferCandidate({ ...data, jobs: [prior] }, conflict, NOW).jobs, [prior])
+  const other = job('independent', { url: reported.jobUrl })
+  assert.deepEqual(transferCandidate({ ...data, jobs: [other] }, reported, NOW).jobs, [other])
+})
+
+test('评分异常或非本平台链接不可选，不把未知资料或失败记为真实零分', () => {
+  const pending = { ...candidate, delivered: 0, deliveryTrace: null }
+  assert.equal(canSelectCandidate(pending), true)
+  for (const decision of ['SCORE_FAILED', 'NEEDS_REVIEW', 'MISSING_INFO', 'NO_AI', 'SKIP_AI_REJECT']) {
+    const row = { ...pending, score: 0, decision }
+    assert.equal(canSelectCandidate(row), false)
+    assert.equal(scoreLabel(row), '未评分')
+  }
+  assert.equal(scoreLabel({ ...pending, decision: 'SKIP_AI', score: 0 }), '0 分')
+  assert.equal(jdLabel({ ...pending, jdSource: undefined }), '历史资料，完整度未知')
+  assert.equal(jdLabel({ ...pending, jdSummary: ' ' }), '缺少岗位说明')
+  for (const jobUrl of ['http://jobs.51job.com/1.html', 'https://jobs.51job.com.invalid/1', 'https://user@jobs.51job.com/1']) {
+    assert.equal(candidateLink({ ...pending, jobUrl }), '')
+    assert.equal(canSelectCandidate({ ...pending, jobUrl }), false)
+  }
+})
 
 test('实际投递显式关联核对版：不按名称猜、不复制正文、不覆盖已有选择', () => {
   const today = '2026-11-28'

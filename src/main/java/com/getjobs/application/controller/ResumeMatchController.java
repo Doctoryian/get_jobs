@@ -97,11 +97,21 @@ public class ResumeMatchController {
             @RequestParam(value = "minScore", required = false) Integer minScore,
             @RequestParam(value = "onlyUndelivered", required = false, defaultValue = "false") Boolean onlyUndelivered,
             @RequestParam(value = "decision", required = false) String decision,
-            @RequestParam(value = "q", required = false) String query
+            @RequestParam(value = "q", required = false) String query,
+            @RequestParam(value = "onlyDoubleRest", defaultValue = "false") boolean onlyDoubleRest,
+            @RequestParam(value = "hideRedFlags", defaultValue = "false") boolean hideRedFlags,
+            @RequestParam(value = "page", defaultValue = "1") int page,
+            @RequestParam(value = "size", defaultValue = "300") int size,
+            @RequestParam(value = "candidateId", required = false) Long candidateId
     ) {
-        List<JobMatchCandidateEntity> items = resumeMatchService.listCandidates(
-                platform, minScore, onlyUndelivered, decision, query);
-        return ResponseEntity.ok(Map.of("success", true, "items", items, "count", items.size()));
+        if (page < 1 || size < 1 || size > 300 || (candidateId != null && candidateId <= 0)
+                || (minScore != null && (minScore < 0 || minScore > 100))) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "候选岗位查询参数无效"));
+        }
+        var result = resumeMatchService.listCandidates(platform, minScore, onlyUndelivered, decision, query,
+                onlyDoubleRest, hideRedFlags, page, size, candidateId);
+        return ResponseEntity.ok(Map.of("success", true, "items", result.items(), "count", result.items().size(),
+                "total", result.total(), "page", result.page(), "size", result.size()));
     }
 
     @DeleteMapping("/candidates")
@@ -179,7 +189,7 @@ public class ResumeMatchController {
             return ResponseEntity.ok(Map.of(
                     "success", true,
                     "data", res,
-                    "message", "已启动跨平台定向投递（共 " + res.get("accepted") + " 个岗位）"
+                    "message", "定向任务已受理 " + res.get("accepted") + " 个岗位，跳过 " + res.get("skipped") + " 个。请在原平台核实结果。"
             ));
         } catch (Exception e) {
             return ResponseEntity.badRequest().body(Map.of(

@@ -33,6 +33,6 @@ module.exports = {
   // 其他自定义配置
   app: {
     name: 'Get Jobs',
-    version: '1.0.0',
+    version: '2.5.2',
   }
 }
