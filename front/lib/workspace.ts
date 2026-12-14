@@ -1,5 +1,4 @@
 import { reviewedSource } from './resume-identity.ts'
-import { canSkipRejectedRole, indexRejectedCompanyRoles } from './role-family.ts'
 import { parseSalary } from './salary.ts'
 
 export const SOURCES = { manual: '手动录入', boss: 'BOSS 直聘', liepin: '猎聘', '51job': '前程无忧', zhilian: '智联招聘' } as const
@@ -90,6 +89,9 @@ export type Workspace = {
 }
 
 export const LIMITS = { jobs: 500, resumes: 16, openings: 100, candidates: 500, searches: 16, manualActions: 2_000, bytes: 2_500_000 }
+export const RESUME_SECTION_LIMITS = { evidence: 3600, experience: 3600, education: 1000 } as const
+const REVIEWED_EVIDENCE_MAX = RESUME_SECTION_LIMITS.evidence + RESUME_SECTION_LIMITS.experience +
+  RESUME_SECTION_LIMITS.education + '项目：\n\n工作：\n\n教育：'.length
 export const DEFAULT_FILTERS: Filters = {
   query: '', exclude: '', location: '', source: 'any', stage: 'any', workplace: 'any', minimumK: '',
   includeUnknownSalary: false, order: 'newest',
@@ -305,6 +307,12 @@ export function jobApplicationSignal(job: Job, manual: ManualApplicationSignal |
   if (job.sourceApplied) return 'imported'
   if (job.appliedOn || job.stage === 'applied') return 'progress'
   if (job.deliveryTrace) return 'review'
+}
+
+// A greeting can need follow-up without being evidence of an application.
+export function hasJobActivity(job: Job, actions: Workspace['manualActions']) {
+  return Boolean(job.followUp || job.interviews?.length || jobApplicationSignal(job, undefined) ||
+    actions?.some(row => row.jobId === job.id && row.result !== 'failed'))
 }
 
 export function isUnreviewedOpportunity(job: Job, signal: ApplicationSignal | undefined) {
@@ -607,6 +615,7 @@ export type TodayFollowUpUrgency = 0 | 1 | 2
 export type TodayFollowUpAction = 'schedule' | 'interview' | 'follow-up'
 export type TodayFollowUpReason = {
   kind: 'overdue_follow_up' | 'today_follow_up' | 'overdue_interview' | 'overdue_reply' | 'today_reply' | 'awaiting_reply' | 'unscheduled_application'
+  roundId?: string
   urgency: TodayFollowUpUrgency
   label: string
   detail?: string
@@ -622,7 +631,6 @@ export type TodayFollowUpItem = {
 /** Merge overdue/due follow-ups, actionable interview rounds, and unscheduled confirmed applications by exact job.id. */
 export function todayFollowUps(data: Pick<Workspace, 'jobs' | 'manualActions'>, today: string): TodayFollowUpItem[] {
   if (!today || !date(today)) return []
-  const rejectedRoles = indexRejectedCompanyRoles(data.jobs)
 
   const byId = new Map<string, {
     job: Job; urgency: TodayFollowUpUrgency; sortDate: string; reasons: TodayFollowUpReason[]
@@ -630,7 +638,6 @@ export function todayFollowUps(data: Pick<Workspace, 'jobs' | 'manualActions'>, 
   }>()
 
   const record = (job: Job, reason: TodayFollowUpReason, sortDate: string, flags: { interview?: boolean; unscheduled?: boolean; due?: boolean }) => {
-    if (canSkipRejectedRole(job) && rejectedRoles(job).length > 0) return
     const existing = byId.get(job.id)
     if (!existing) {
       byId.set(job.id, {
@@ -661,7 +668,7 @@ export function todayFollowUps(data: Pick<Workspace, 'jobs' | 'manualActions'>, 
   const agenda = interviewAgenda(data.jobs, today)
   for (const { job, round } of agenda.overdue) {
     record(job, {
-      kind: 'overdue_interview',
+      kind: 'overdue_interview', roundId: round.id,
       urgency: 0,
       label: `${round.label} · 面试已过期（${round.date}）`,
       detail: round.nextStep || undefined,
@@ -671,21 +678,21 @@ export function todayFollowUps(data: Pick<Workspace, 'jobs' | 'manualActions'>, 
     if (round.followUp && round.followUp > today) continue
     if (round.followUp && round.followUp < today) {
       record(job, {
-        kind: 'overdue_reply',
+        kind: 'overdue_reply', roundId: round.id,
         urgency: 0,
         label: `${round.label} · 待回复已逾期（${round.followUp}）`,
         detail: round.nextStep || undefined,
       }, round.followUp, { interview: true })
     } else if (round.followUp === today) {
       record(job, {
-        kind: 'today_reply',
+        kind: 'today_reply', roundId: round.id,
         urgency: 1,
         label: `${round.label} · 今日待回复`,
         detail: round.nextStep || undefined,
       }, today, { interview: true })
     } else {
       record(job, {
-        kind: 'awaiting_reply',
+        kind: 'awaiting_reply', roundId: round.id,
         urgency: 2,
         label: `${round.label} · 待回复（未设回访日）`,
         detail: round.nextStep || undefined,
@@ -744,6 +751,17 @@ export function resumeIndependentPrep(prep: readonly PrepStep[]) { return prep.f
 
 export function resetJobResumePrep(job: Job, resumeId = job.resumeId): Job {
   return { ...job, resumeId, prep: resumeIndependentPrep(job.prep) }
+}
+
+export function removeWorkspaceResume(data: Workspace, row: Resume): Workspace {
+  if (!sameResumeMaterial(data.resumes.find(r => r.id === row.id), row)) {
+    throw new Error('这份简历已在别处修改或移除，请重新核对。')
+  }
+  return {
+    ...data,
+    resumes: data.resumes.filter(r => r.id !== row.id),
+    jobs: data.jobs.map(job => job.resumeId === row.id ? resetJobResumePrep(job, '') : job),
+  }
 }
 
 export function safeCopyText(text: string) { return text.trim() }
@@ -872,7 +890,8 @@ export function parseWorkspace(raw: string): Workspace {
       !floor(value.preferences.minimumK) || !orAny(value.preferences.workplace, WORKPLACES)) throw new Error('工作台筛选或偏好格式不符。')
   checkCollection(value.jobs, LIMITS.jobs, validJob)
   const resumes = checkCollection(value.resumes, LIMITS.resumes, v =>
-    required(v.name) && fields(v, { name: 64, target: 120, summary: 1200, skills: 400, evidence: 3600 }))
+    required(v.name) && fields(v, { name: 64, target: 120, summary: 1200, skills: 400,
+      evidence: reviewedSource(v.id) ? REVIEWED_EVIDENCE_MAX : RESUME_SECTION_LIMITS.evidence }))
   const openings = checkCollection(value.openings, LIMITS.openings, v =>
     required(v.title) && fields(v, { title: 120, team: 100, location: 100, salary: 100, description: 4000, criteria: 2400 }) &&
     typeof v.seats === 'number' && Number.isInteger(v.seats) && v.seats >= 1 && v.seats <= 1000 &&

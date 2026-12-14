@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<job id="KeepUnownedFiles">
+  <script language="JScript"><![CDATA[
+    // jpackage 21 adds a recursive cleaner even to a custom main.wxs.
+    // Remove only that component in the temporary fragment, not normal MSI file/empty-folder removal.
+    var fs = new ActiveXObject("Scripting.FileSystemObject");
+    var file = fs.BuildPath(fs.GetParentFolderName(WScript.ScriptFullName), "bundle.wxf");
+    var doc = new ActiveXObject("Msxml2.DOMDocument.6.0");
+    doc.async = false;
+    doc.resolveExternals = false;
+    doc.preserveWhiteSpace = true;
+    doc.setProperty("ProhibitDTD", true);
+    doc.setProperty("SelectionNamespaces",
+        "xmlns:w='http://schemas.microsoft.com/wix/2006/wi' xmlns:u='http://schemas.microsoft.com/wix/UtilExtension'");
+    if (!doc.load(file)) throw new Error("Cannot load generated WiX fragment");
+    function one(path) {
+        var nodes = doc.selectNodes(path);
+        if (nodes.length !== 1) throw new Error("Unexpected jpackage cleaner layout: " + path);
+        return nodes.item(0);
+    }
+    var cleanup = one("//u:RemoveFolderEx");
+    var property = cleanup.getAttribute("Property");
+    if (!/^RM_RF[0-9A-F]{32}$/.test(property) || cleanup.getAttribute("On") !== "uninstall")
+        throw new Error("Unexpected recursive cleaner");
+    var component = one("//w:DirectoryRef[@Id='INSTALLDIR']/w:Component[u:RemoveFolderEx]");
+    var id = component.getAttribute("Id");
+    if (id !== "c" + property.toLowerCase() || component.selectNodes("*").length !== 2 ||
+        component.selectNodes("w:RegistryKey[@Root='HKCU']/w:RegistryValue[@Name='" + property +
+            "' and @Value='[INSTALLDIR]']").length !== 1) throw new Error("Unexpected cleaner component");
+    var search = one("//w:Property[@Id='" + property + "'][w:RegistrySearch[@Name='" + property + "' and @Root='HKCU']]");
+    var ref = one("//w:ComponentRef[@Id='" + id + "']");
+    ref.parentNode.removeChild(ref);
+    search.parentNode.removeChild(search);
+    component.parentNode.removeChild(component);
+    doc.save(file);
+  ]]></script>
+</job>

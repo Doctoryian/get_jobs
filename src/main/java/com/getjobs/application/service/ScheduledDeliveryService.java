@@ -6,6 +6,8 @@ import com.getjobs.worker.dto.JobProgressMessage;
 import com.getjobs.worker.manager.PlaywrightManager;
 import com.getjobs.worker.service.BossJobService;
 import com.getjobs.worker.service.Job51JobService;
+import com.getjobs.worker.service.JobPlatformService;
+import com.getjobs.worker.service.JobStartGate;
 import com.getjobs.worker.service.LiepinJobService;
 import com.getjobs.worker.service.ZhilianJobService;
 import lombok.RequiredArgsConstructor;
@@ -26,7 +28,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 
 /**
@@ -76,10 +77,19 @@ public class ScheduledDeliveryService {
     private final LiepinJobService liepinJobService;
     private final Job51JobService job51JobService;
     private final ZhilianJobService zhilianJobService;
+    private final JobStartGate jobStartGate;
 
-    private final AtomicBoolean running = new AtomicBoolean(false);
-    private volatile boolean stopRequested = false;
-    private volatile String activeQueueLabel = "";
+    private volatile QueueRun activeQueue;
+
+    // 停止信号随本批传到平台线程；下一批启动不能重置上一批的信号。
+    private static final class QueueRun {
+        volatile String label;
+        volatile boolean stopped;
+
+        QueueRun(String label) {
+            this.label = label;
+        }
+    }
 
     public ScheduleConfig loadConfig() {
         boolean enabled = "true".equalsIgnoreCase(defaultStr(configService.getConfigValue(KEY_ENABLED), "false"));
@@ -109,27 +119,59 @@ public class ScheduledDeliveryService {
         map.put("todayDate", today);
         map.put("todayDeliveredCount", todayCount);
         map.put("remainingToday", Math.max(0, cfg.dailyLimit() - todayCount));
-        map.put("running", running.get());
-        map.put("activeQueueLabel", running.get() ? activeQueueLabel : "");
+        String label = getActiveQueueLabel();
+        map.put("running", !label.isEmpty());
+        map.put("activeQueueLabel", label);
         map.put("lastRunAt", defaultStr(configService.getConfigValue(KEY_LAST_RUN_AT), ""));
         map.put("lastSummary", defaultStr(configService.getConfigValue(KEY_LAST_SUMMARY), ""));
         return map;
     }
 
     public boolean isQueueRunning() {
-        return running.get();
+        return activeQueue != null;
     }
 
     public String getActiveQueueLabel() {
-        return running.get() ? activeQueueLabel : "";
+        QueueRun run = activeQueue;
+        return run == null ? "" : run.label;
     }
 
-    public void stopQueueAndWorkers() {
-        stopRequested = true;
+    public synchronized void stopQueueAndWorkers() {
+        QueueRun run = activeQueue;
+        if (run != null) run.stopped = true;
         if (bossJobService.isRunning()) bossJobService.stopDelivery();
         if (liepinJobService.isRunning()) liepinJobService.stopDelivery();
         if (job51JobService.isRunning()) job51JobService.stopDelivery();
         if (zhilianJobService.isRunning()) zhilianJobService.stopDelivery();
+    }
+
+    public synchronized boolean prepareForUninstall() {
+        return jobStartGate.closeIfIdle(() -> isQueueRunning() || anyWorkerRunning());
+    }
+
+    private synchronized QueueRun reserveQueue(String label) {
+        if (jobStartGate.isClosed() || isQueueRunning() || anyWorkerRunning()) return null;
+        activeQueue = new QueueRun(label);
+        return activeQueue;
+    }
+
+    private void dispatchReserved(QueueRun run, Runnable task) {
+        try {
+            CompletableFuture.runAsync(() -> {
+                try {
+                    if (run.stopped) {
+                        saveLastRun(LocalDateTime.now().format(TS_FMT), run.label + "：已在启动前停止");
+                        return;
+                    }
+                    task.run();
+                } finally {
+                    activeQueue = null;
+                }
+            });
+        } catch (RuntimeException | Error failure) {
+            activeQueue = null;
+            throw failure;
+        }
     }
 
     public Map<String, Object> updateSchedule(
@@ -192,7 +234,9 @@ public class ScheduledDeliveryService {
         }
         log.info("[定时任务] 命中去规律随机偏移时间点 {} (当前 {}, mode={}, limit={}, platforms={})",
                 matchedSlotKey, now.format(SLOT_FMT), cfg.mode(), cfg.dailyLimit(), cfg.platforms());
-        CompletableFuture.runAsync(() -> executeQueueRun(cfg.mode(), cfg.platforms(), cfg.dailyLimit(), 20, "定时触发(" + now.format(SLOT_FMT) + ")", null));
+        if (!startQueueRun(cfg.mode(), cfg.platforms(), cfg.dailyLimit(), 20, "定时触发(" + now.format(SLOT_FMT) + ")", null)) {
+            log.info("[定时任务] 已有任务在运行，跳过本次计划 {}", matchedSlotKey);
+        }
     }
 
     /** 手动立即按当前定时定量规则执行一次。 */
@@ -210,9 +254,6 @@ public class ScheduledDeliveryService {
             String triggerLabel,
             Consumer<String> statusListener
     ) {
-        if (running.get() || anyWorkerRunning()) {
-            return false;
-        }
         String safeMode = "deliver".equalsIgnoreCase(mode) ? "deliver" : "scan";
         List<String> targets = (requestedPlatforms == null || requestedPlatforms.isEmpty())
                 ? ORDERED_PLATFORMS
@@ -228,51 +269,65 @@ public class ScheduledDeliveryService {
                 ? ("scan".equals(safeMode) ? "全平台抓岗打分" : "全平台定量投递")
                 : triggerLabel;
         final List<String> finalTargets = targets;
-        CompletableFuture.runAsync(() -> executeQueueRun(safeMode, finalTargets, limit, scanCap, label, statusListener));
+        QueueRun run = reserveQueue(label);
+        if (run == null) return false;
+        dispatchReserved(run, () -> executeQueueRun(run, safeMode, finalTargets, limit, scanCap, label, statusListener));
         return true;
     }
 
     /** 跨平台批量勾选定向投递：自动按平台分组串行投递，杜绝单线程浏览器冲突。 */
-    public Map<String, Object> startSelectedBatchDelivery(List<Long> candidateIds, Consumer<String> statusListener) {
-        if (candidateIds == null || candidateIds.isEmpty()) {
+    public Map<String, Object> startSelectedBatchDelivery(Map<Long, String> expectedGreetings, Consumer<String> statusListener) {
+        if (expectedGreetings == null || expectedGreetings.isEmpty()) {
             throw new IllegalArgumentException("请至少勾选一个待投递岗位");
         }
-        if (running.get() || anyWorkerRunning()) {
+        QueueRun run = reserveQueue("定向投递：核对所选岗位");
+        if (run == null) {
             throw new IllegalStateException("当前已有投递或抓岗任务在运行，请先停止或等待完成");
         }
-        List<JobMatchCandidateEntity> all = resumeMatchService.findCandidatesByIds(candidateIds);
+        Map<String, List<JobMatchCandidateEntity>> grouped;
+        try {
+            grouped = prepareSelection(expectedGreetings);
+        } catch (RuntimeException | Error failure) {
+            activeQueue = null;
+            throw failure;
+        }
+        int accepted = grouped.values().stream().mapToInt(List::size).sum();
+        dispatchReserved(run, () -> executeSelectedBatch(run, grouped, statusListener));
+        return Map.of("accepted", accepted, "skipped", expectedGreetings.size() - accepted,
+                "platforms", List.copyOf(grouped.keySet()));
+    }
+
+    private Map<String, List<JobMatchCandidateEntity>> prepareSelection(Map<Long, String> expectedGreetings) {
+        List<JobMatchCandidateEntity> all = resumeMatchService.findCandidatesByIds(List.copyOf(expectedGreetings.keySet()));
         Map<String, List<JobMatchCandidateEntity>> grouped = new LinkedHashMap<>();
-        // 查询时已经排除了过期选择、未评分、已操作和拦截项；仍需向用户说明跳过数量。
-        int skippedInvalid = new LinkedHashSet<>(candidateIds).size() - all.size();
         for (JobMatchCandidateEntity c : all) {
             if (c == null || (c.getDelivered() != null && c.getDelivered() == 1)) {
-                skippedInvalid++;
                 continue;
             }
             String p = c.getPlatform() != null ? c.getPlatform().trim().toLowerCase(Locale.ROOT) : "";
             if (!VALID_PLATFORMS.contains(p) || !ResumeMatchService.isAllowedPlatformJobUrl(p, c.getJobUrl())) {
-                skippedInvalid++;
                 continue;
             }
+            ResumeMatchService.checkGreeting(c, expectedGreetings.get(c.getId()));
             grouped.computeIfAbsent(p, k -> new ArrayList<>()).add(c);
         }
-        int totalValid = grouped.values().stream().mapToInt(List::size).sum();
-        if (totalValid == 0) {
+        if (grouped.isEmpty()) {
             throw new IllegalArgumentException("所选岗位已操作、未达标、缺少有效链接或不再存在，请刷新候选池");
         }
-
-        CompletableFuture.runAsync(() -> executeSelectedBatch(grouped, statusListener));
-
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("accepted", totalValid);
-        res.put("skipped", skippedInvalid);
-        res.put("platforms", new ArrayList<>(grouped.keySet()));
-        return res;
+        return grouped;
     }
 
-    private void executeSelectedBatch(Map<String, List<JobMatchCandidateEntity>> grouped, Consumer<String> statusListener) {
-        if (!running.compareAndSet(false, true)) return;
-        stopRequested = false;
+    private JobPlatformService worker(String platform) {
+        return switch (platform) {
+            case "boss" -> bossJobService;
+            case "liepin" -> liepinJobService;
+            case "51job" -> job51JobService;
+            case "zhilian" -> zhilianJobService;
+            default -> throw new IllegalArgumentException("未知招聘平台");
+        };
+    }
+
+    private void executeSelectedBatch(QueueRun run, Map<String, List<JobMatchCandidateEntity>> grouped, Consumer<String> statusListener) {
         String startedAt = LocalDateTime.now().format(TS_FMT);
         List<String> notes = new ArrayList<>();
         int totalSent = 0;
@@ -286,7 +341,7 @@ public class ScheduledDeliveryService {
             int idx = 0;
             int totalPlatforms = grouped.size();
             for (Map.Entry<String, List<JobMatchCandidateEntity>> entry : grouped.entrySet()) {
-                if (stopRequested) {
+                if (run.stopped) {
                     notes.add("用户已手动中止后续平台");
                     break;
                 }
@@ -294,34 +349,28 @@ public class ScheduledDeliveryService {
                 String p = entry.getKey();
                 List<JobMatchCandidateEntity> batch = entry.getValue();
                 String pName = ResumeMatchService.platformLabel(p);
-                activeQueueLabel = String.format("定向投递 %d/%d：%s（%d个）", idx, totalPlatforms, pName, batch.size());
+                run.label = String.format("定向投递 %d/%d：%s（%d个）", idx, totalPlatforms, pName, batch.size());
                 if (!playwrightManager.isLoggedIn(p)) {
                     notes.add(pName + ":未登录跳过");
                     continue;
                 }
-                int sent = switch (p) {
-                    case "boss" -> bossJobService.executeSelectedDelivery(batch, logCb);
-                    case "liepin" -> liepinJobService.executeSelectedDelivery(batch, logCb);
-                    case "51job" -> job51JobService.executeSelectedDelivery(batch, logCb);
-                    case "zhilian" -> zhilianJobService.executeSelectedDelivery(batch, logCb);
-                    default -> 0;
-                };
+                if (run.stopped) {
+                    notes.add("用户已手动中止后续平台");
+                    break;
+                }
+                int sent = worker(p).executeSelectedDelivery(batch, logCb, () -> run.stopped);
                 totalSent += sent;
                 notes.add(pName + ":操作" + sent + "/" + batch.size());
             }
-            String summary = String.format("跨平台定向任务结束：已操作 %d 个岗位（%s）。请在原平台核实投递结果。",
-                    totalSent, String.join("；", notes));
+            String summary = String.format("跨平台定向任务%s：已操作 %d 个岗位（%s）。请在原平台核实投递结果。",
+                    run.stopped ? "已停止" : "结束", totalSent, String.join("；", notes));
             saveLastRun(startedAt, summary);
             if (statusListener != null) statusListener.accept(summary);
-            sendNotificationSafe("[GetJob 定向投递完成] " + summary);
+            sendNotificationSafe("[GetJob 定向投递] " + summary);
         } catch (Exception e) {
             String err = "跨平台定向投递异常：" + e.getMessage();
             saveLastRun(startedAt, err);
             log.error("[跨平台定向投递] 异常", e);
-        } finally {
-            activeQueueLabel = "";
-            stopRequested = false;
-            running.set(false);
         }
     }
 
@@ -395,6 +444,7 @@ public class ScheduledDeliveryService {
     }
 
     private void executeQueueRun(
+            QueueRun run,
             String mode,
             List<String> platforms,
             int dailyLimit,
@@ -402,11 +452,6 @@ public class ScheduledDeliveryService {
             String triggerLabel,
             Consumer<String> statusListener
     ) {
-        if (!running.compareAndSet(false, true)) {
-            log.info("[调度队列] 上一轮队列任务仍在运行，跳过本次 {}", triggerLabel);
-            return;
-        }
-        stopRequested = false;
         String today = LocalDate.now().toString();
         String startedAt = LocalDateTime.now().format(TS_FMT);
         int totalRunDelivered = 0;
@@ -447,13 +492,13 @@ public class ScheduledDeliveryService {
 
             int idx = 0;
             for (String platform : orderedRunPlatforms) {
-                if (stopRequested) {
+                if (run.stopped) {
                     notes.add("已收到停止指令，中止后续平台");
                     break;
                 }
                 idx++;
                 String pName = ResumeMatchService.platformLabel(platform);
-                activeQueueLabel = String.format("%s %d/%d：%s",
+                run.label = String.format("%s %d/%d：%s",
                         "scan".equals(mode) ? "全平台抓岗" : "全平台投递", idx, orderedRunPlatforms.size(), pName);
 
                 if ("deliver".equals(mode)) {
@@ -468,44 +513,34 @@ public class ScheduledDeliveryService {
                     continue;
                 }
 
+                if (run.stopped) {
+                    notes.add("已收到停止指令，中止后续平台");
+                    break;
+                }
+                JobPlatformService service = worker(platform);
+                if (service.isRunning()) {
+                    notes.add(pName + ":任务占用跳过");
+                    continue;
+                }
                 if ("scan".equals(mode)) {
-                    int matched = switch (platform) {
-                        case "boss" -> bossJobService.isRunning() ? -1 : bossJobService.executeDeliveryWithOptions(true, null, scanMaxPerKeyword, logCb);
-                        case "liepin" -> liepinJobService.isRunning() ? -1 : liepinJobService.executeScan(scanMaxPerKeyword, logCb);
-                        case "51job" -> job51JobService.isRunning() ? -1 : job51JobService.executeScan(scanMaxPerKeyword, logCb);
-                        case "zhilian" -> zhilianJobService.isRunning() ? -1 : zhilianJobService.executeScan(scanMaxPerKeyword, logCb);
-                        default -> -1;
-                    };
-                    if (matched < 0) {
-                        notes.add(pName + ":任务占用跳过");
-                    } else {
-                        totalRunScannedMatches += matched;
-                        notes.add(pName + ":达标" + matched + "个");
-                    }
+                    int matched = service.executeDeliveryWithOptions(true, null, scanMaxPerKeyword, logCb, () -> run.stopped);
+                    totalRunScannedMatches += matched;
+                    notes.add(pName + ":达标" + matched + "个");
                 } else {
-                    int sent = switch (platform) {
-                        case "boss" -> bossJobService.isRunning() ? -1 : bossJobService.executeDeliveryWithOptions(false, remaining, null, logCb);
-                        case "liepin" -> liepinJobService.isRunning() ? -1 : liepinJobService.executeDeliveryWithLimit(remaining, logCb);
-                        case "51job" -> job51JobService.isRunning() ? -1 : job51JobService.executeDeliveryWithLimit(remaining, logCb);
-                        case "zhilian" -> zhilianJobService.isRunning() ? -1 : zhilianJobService.executeDeliveryWithLimit(remaining, logCb);
-                        default -> -1;
-                    };
-                    if (sent < 0) {
-                        notes.add(pName + ":任务占用跳过");
-                    } else {
-                        totalRunDelivered += sent;
-                        // 注意：各 JobService 已在投递完成后单点累加 todayDeliveredCount，此处不再重复加算
-                        notes.add(pName + ":操作" + sent + "个");
-                    }
+                    int sent = service.executeDeliveryWithOptions(false, remaining, null, logCb, () -> run.stopped);
+                    // 各平台已计入今日额度，此处只做汇总。
+                    totalRunDelivered += sent;
+                    notes.add(pName + ":操作" + sent + "个");
                 }
             }
 
             int afterToday = resumeMatchService.getTodayDeliveredCount(today);
+            String outcome = triggerLabel + (run.stopped ? " 已停止" : " 完成");
             String summary = "scan".equals(mode)
-                    ? String.format("%s 完成：发现达标候选 %d 个（%s）",
-                    triggerLabel, totalRunScannedMatches, String.join("；", notes))
-                    : String.format("%s 完成：本轮操作 %d 个岗位，今日已用额度 %d/%d（%s）。请在原平台核实投递结果。",
-                    triggerLabel, totalRunDelivered, afterToday, dailyLimit, String.join("；", notes));
+                    ? String.format("%s：发现达标候选 %d 个（%s）",
+                    outcome, totalRunScannedMatches, String.join("；", notes))
+                    : String.format("%s：本轮操作 %d 个岗位，今日已用额度 %d/%d（%s）。请在原平台核实投递结果。",
+                    outcome, totalRunDelivered, afterToday, dailyLimit, String.join("；", notes));
             saveLastRun(startedAt, summary);
             if (statusListener != null) statusListener.accept(summary);
             log.info("[调度队列] {}", summary);
@@ -517,10 +552,6 @@ public class ScheduledDeliveryService {
             saveLastRun(startedAt, err);
             if (statusListener != null) statusListener.accept(err);
             log.error("[调度队列] 执行异常", e);
-        } finally {
-            activeQueueLabel = "";
-            stopRequested = false;
-            running.set(false);
         }
     }
 
@@ -578,7 +609,9 @@ public class ScheduledDeliveryService {
         if (notificationService == null || message == null || message.isBlank()) return;
         try {
             notificationService.broadcast(message);
-        } catch (Exception ignored) {}
+        } catch (Exception failure) {
+            log.warn("[调度队列] 通知发送失败：{}", failure.getClass().getSimpleName());
+        }
     }
 
     private void saveLastRun(String ts, String summary) {

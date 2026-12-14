@@ -2,6 +2,9 @@ package com.getjobs.application.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.application.entity.AiEntity;
 import com.getjobs.application.entity.BossConfigEntity;
@@ -20,6 +23,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDate;
@@ -61,6 +65,11 @@ public class ResumeMatchService {
     public static final String KEY_TODAY_COUNT = "SCHEDULE_TODAY_COUNT";
 
     private static final long DEDUP_CACHE_TTL_MS = 10_000L;
+    private static final int GREETING_LIMIT = 600;
+    private static final int INSIGHT_RESUME_LIMIT = 2200;
+    private static final Pattern VISIBLE_INSIGHT = Pattern.compile("[^\\p{Z}\\p{Cc}\\p{Cf}]");
+    private static final String INVALID_INSIGHTS = "AI 诊断内容不完整或格式不正确，已保留原稿。请重试或手动编辑。";
+    private static final Pattern INSIGHTS_FENCE = Pattern.compile("(?is)```(?:json)?\\s*(.*?)```");
     private static final Pattern ASCII_TOKEN_PATTERN = Pattern.compile("[a-zA-Z][a-zA-Z0-9+#._-]{1,24}");
     private static final Pattern CJK_SEQ_PATTERN = Pattern.compile("[\\u4e00-\\u9fa5]{2,}");
     private static final Set<String> STOP_TOKENS = Set.of(
@@ -76,6 +85,7 @@ public class ResumeMatchService {
     );
 
     public record SelectedResume(String versionId, String label, String text) {}
+    enum ResumeUse { MATCH, DIAGNOSIS, GENERAL }
 
     private final JobMatchCandidateMapper candidateMapper;
     private final ConfigService configService;
@@ -286,16 +296,12 @@ public class ResumeMatchService {
 
     /** 获取当前默认用于 AI 匹配的简历正文（优先读取绑定已核对版本并脱敏，回退到 ai.introduce）。 */
     public String getEffectiveResumeText() {
-        String versionId = getBoundVersionId();
-        if (resumeImportStore != null && !versionId.isBlank()) {
-            Optional<ResumeImportData.Version> versionOpt = resumeImportStore.findConfirmedVersionById(versionId);
-            if (versionOpt.isPresent()) {
-                String built = buildResumeTextFromVersion(versionOpt.get());
-                if (!built.isBlank()) {
-                    return built;
-                }
-            }
-        }
+        return getEffectiveResumeText(ResumeUse.MATCH);
+    }
+
+    private String getEffectiveResumeText(ResumeUse use) {
+        String built = confirmedVersion(getBoundVersionId()).map(v -> buildResumeTextFromVersion(v, use)).orElse("");
+        if (!built.isBlank()) return built;
         AiEntity ai = aiService.getAiConfig();
         return ai != null && ai.getIntroduce() != null ? ai.getIntroduce().trim() : "";
     }
@@ -306,6 +312,10 @@ public class ResumeMatchService {
      * - 存在 2+ 份已确认简历且开启自动路由时，基于技能与关键词重叠度毫秒级选出最契合当前 JD 的版本（0 额外 AI Token）。
      */
     public SelectedResume selectBestResumeForJob(String jobTitle, String jdText, String keyword) {
+        return selectBestResumeForJob(jobTitle, jdText, keyword, ResumeUse.MATCH);
+    }
+
+    SelectedResume selectBestResumeForJob(String jobTitle, String jdText, String keyword, ResumeUse use) {
         String boundId = getBoundVersionId();
         if (resumeImportStore != null) {
             List<ResumeImportStore.VersionReference> refs = resumeImportStore.recentConfirmedVersions();
@@ -319,7 +329,7 @@ public class ResumeMatchService {
                     }
                     if (found.isPresent()) {
                         ResumeImportData.Version v = found.get();
-                        String text = buildResumeTextFromVersion(v);
+                        String text = buildResumeTextFromVersion(v, use);
                         if (!text.isBlank()) {
                             return new SelectedResume(targetId, safeLabel(v.label()), text);
                         }
@@ -335,7 +345,7 @@ public class ResumeMatchService {
                         Optional<ResumeImportData.Version> opt = resumeImportStore.findConfirmedVersionById(ref.versionId());
                         if (opt.isEmpty()) continue;
                         ResumeImportData.Version v = opt.get();
-                        String text = buildResumeTextFromVersion(v);
+                        String text = buildResumeTextFromVersion(v, use);
                         if (text.isBlank()) continue;
                         int score = computeOverlapScore(text, v.label(), targetText);
                         // 平分时略微倾向用户默认绑定版本
@@ -351,7 +361,7 @@ public class ResumeMatchService {
                 }
             }
         }
-        return new SelectedResume("", "AI 简历简介", getEffectiveResumeText());
+        return new SelectedResume("", "AI 简历简介", getEffectiveResumeText(use));
     }
 
     /** 轻量本地关键词/技能重叠度打分（ASCII 技术词权重高 + 中文 2-3 字词项 + 简历版本名命中加权）。 */
@@ -477,7 +487,7 @@ public class ResumeMatchService {
             if (!trimmed.isEmpty() && resumeImportStore != null) {
                 Optional<ResumeImportData.Version> versionOpt = resumeImportStore.findConfirmedVersionById(trimmed);
                 if (versionOpt.isPresent()) {
-                    String resumeText = buildResumeTextFromVersion(versionOpt.get());
+                    String resumeText = buildResumeTextFromVersion(versionOpt.get(), ResumeUse.GENERAL);
                     if (!resumeText.isBlank()) {
                         AiEntity existing = aiService.getAiConfig();
                         String existingPrompt = existing != null ? existing.getPrompt() : null;
@@ -692,7 +702,16 @@ public class ResumeMatchService {
 
     // ==================== 单岗 AI 深度诊断与定制开场白 ====================
 
-    public JobMatchCandidateEntity generateCandidateInsights(Long candidateId) {
+    static void checkGreeting(JobMatchCandidateEntity row, String expected) {
+        if (expected == null || expected.length() > GREETING_LIMIT) {
+            throw new IllegalArgumentException("请刷新候选池并核对开场白，超长内容请先精简并保存。");
+        }
+        if (!expected.equals(row.getGreetingDraft() == null ? "" : row.getGreetingDraft())) {
+            throw new OptimisticLockingFailureException("岗位 #" + row.getId() + " 的开场白已变化，请刷新候选池后核对。");
+        }
+    }
+
+    public JobMatchCandidateEntity generateCandidateInsights(Long candidateId, String expectedGreetingDraft) {
         if (candidateId == null) {
             throw new IllegalArgumentException("候选岗位 ID 不能为空");
         }
@@ -700,21 +719,21 @@ public class ResumeMatchService {
         if (entity == null) {
             throw new IllegalArgumentException("未找到该候选岗位记录");
         }
+        checkGreeting(entity, expectedGreetingDraft);
         String resumeText = "";
         String versionId = entity.getResumeVersionId();
         String resumeLabel = entity.getResumeLabel();
-        if (resumeImportStore != null && entity.getResumeVersionId() != null && !entity.getResumeVersionId().isBlank()) {
-            Optional<ResumeImportData.Version> opt = resumeImportStore.findConfirmedVersionById(entity.getResumeVersionId());
-            if (opt.isPresent()) {
-                resumeText = buildResumeTextFromVersion(opt.get());
-                resumeLabel = safeLabel(opt.get().label());
-            }
-        }
-        if (resumeText.isBlank()) {
+        Optional<ResumeImportData.Version> version = confirmedVersion(versionId);
+        if (version.isEmpty()) {
             SelectedResume selected = selectBestResumeForJob(entity.getJobName(), entity.getJdSummary(), entity.getKeyword());
             resumeText = selected.text();
             resumeLabel = selected.label();
             versionId = selected.versionId();
+            if (resumeText.length() > INSIGHT_RESUME_LIMIT) version = confirmedVersion(versionId);
+        }
+        if (version.isPresent()) {
+            resumeText = buildResumeTextFromVersion(version.get(), ResumeUse.DIAGNOSIS);
+            resumeLabel = safeLabel(version.get().label());
         }
         if (resumeText.isBlank()) {
             throw new IllegalStateException("请先导入并核对简历，或在 AI 配置中填写个人简介。");
@@ -742,7 +761,7 @@ public class ResumeMatchService {
                 }
                 """.formatted(
                 safeLabel(resumeLabel),
-                truncate(resumeText, 2200),
+                truncate(resumeText, INSIGHT_RESUME_LIMIT),
                 PLATFORM_LABELS.getOrDefault(entity.getPlatform(), safeStr(entity.getPlatform())),
                 safeStr(entity.getCompanyName()),
                 safeStr(entity.getJobName()),
@@ -752,91 +771,94 @@ public class ResumeMatchService {
                 safeStr(entity.getMatchedEvidence())
         );
 
-        String raw = aiService.sendRequest(prompt);
-        Map<String, String> parsed = parseInsightsJson(raw, entity);
+        String raw;
+        try {
+            raw = aiService.sendRequest(prompt);
+        } catch (RuntimeException e) {
+            throw new IllegalStateException("AI 诊断请求失败，已保留原稿。请检查模型配置后重试。", e);
+        }
+        Map<String, String> parsed = parseInsightsJson(raw, objectMapper);
         var edit = new JobMatchCandidateEntity();
         edit.setResumeVersionId(versionId);
         edit.setResumeLabel(truncate(resumeLabel, 120));
-        edit.setGreetingDraft(truncate(parsed.get("greetingDraft"), 600));
-        edit.setMissingSkills(truncate(parsed.get("missingSkills"), 600));
-        edit.setInterviewTips(truncate(parsed.get("interviewTips"), 800));
+        edit.setGreetingDraft(parsed.get("greetingDraft"));
+        edit.setMissingSkills(parsed.get("missingSkills"));
+        edit.setInterviewTips(parsed.get("interviewTips"));
         edit.setUpdatedAt(LocalDateTime.now());
         if (candidateMapper.saveInsightsIfCurrent(entity, edit) != 1) {
-            throw new IllegalStateException("岗位、简历或草稿已变化，已保留最新记录，请刷新后再生成。");
+            throw new OptimisticLockingFailureException("岗位、简历或草稿已变化，已保留最新记录，请刷新后再生成。");
         }
-        return readSavedCandidate(candidateId);
+        return readSavedCandidate(candidateId, edit.getGreetingDraft());
     }
 
-    public JobMatchCandidateEntity updateCandidateGreeting(Long candidateId, String greetingDraft) {
+    public JobMatchCandidateEntity updateCandidateGreeting(Long candidateId, String greetingDraft, String expectedGreetingDraft) {
         if (candidateId == null) {
             throw new IllegalArgumentException("候选岗位 ID 不能为空");
         }
-        var edit = new JobMatchCandidateEntity();
-        edit.setId(candidateId);
-        edit.setGreetingDraft(truncate(greetingDraft, 600));
-        edit.setUpdatedAt(LocalDateTime.now());
-        if (candidateMapper.updateById(edit) != 1) throw new IllegalArgumentException("未找到该候选岗位记录");
-        return readSavedCandidate(candidateId);
+        if (greetingDraft == null || greetingDraft.length() > GREETING_LIMIT) {
+            throw new IllegalArgumentException("开场白须为不超过 " + GREETING_LIMIT + " 个字符的文本，已保留原稿。");
+        }
+        if (expectedGreetingDraft == null) {
+            throw new IllegalArgumentException("缺少编辑前的开场白，请刷新候选池后核对。");
+        }
+        if (candidateMapper.saveGreeting(candidateId, greetingDraft, expectedGreetingDraft, LocalDateTime.now()) != 1) {
+            throw new OptimisticLockingFailureException("该岗位已移除或开场白已在别处更新，未覆盖原稿。请刷新候选池后核对。");
+        }
+        return readSavedCandidate(candidateId, greetingDraft);
     }
 
-    private JobMatchCandidateEntity readSavedCandidate(Long candidateId) {
+    private JobMatchCandidateEntity readSavedCandidate(Long candidateId, String expectedGreeting) {
         // 始终返回候选池使用的评分视图，不能因为编辑草稿而把旧版异常分数恢复成达标。
         var saved = findCandidateById(candidateId);
-        if (saved == null) throw new IllegalArgumentException("该岗位已移除，请刷新候选池");
+        if (saved == null) throw new OptimisticLockingFailureException("该岗位已移除，请刷新候选池");
+        checkGreeting(saved, expectedGreeting);
         return saved;
     }
 
-    public static Map<String, String> parseInsightsJson(String rawReply, JobMatchCandidateEntity entity) {
-        Map<String, String> out = new LinkedHashMap<>();
-        if (rawReply != null) {
-            int s = rawReply.indexOf('{');
-            int e = rawReply.lastIndexOf('}');
-            if (s >= 0 && e > s) {
-                try {
-                    JSONObject obj = new JSONObject(rawReply.substring(s, e + 1));
-                    out.put("greetingDraft", readFlexibleText(obj, "greetingDraft"));
-                    out.put("missingSkills", readFlexibleText(obj, "missingSkills"));
-                    out.put("interviewTips", readFlexibleText(obj, "interviewTips"));
-                    if (!out.get("greetingDraft").isBlank()) {
-                        return out;
-                    }
-                } catch (Exception ignored) {
-                }
-            }
+    static Map<String, String> parseInsightsJson(String rawReply, ObjectMapper mapper) {
+        String text = safeStr(rawReply);
+        Matcher fence = INSIGHTS_FENCE.matcher(text);
+        if (fence.matches()) text = fence.group(1);
+        try {
+            // 三项一起保存，任何一项无效都不能覆盖用户原来的话术和诊断。
+            JsonNode root = mapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(text);
+            if (root == null || !root.isObject()) throw new IllegalStateException(INVALID_INSIGHTS);
+            return Map.of("greetingDraft", insightText(root.path("greetingDraft"), GREETING_LIMIT),
+                    "missingSkills", insightText(root.path("missingSkills"), 600),
+                    "interviewTips", insightText(root.path("interviewTips"), 800));
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException(INVALID_INSIGHTS, e);
         }
-        String job = entity != null ? safeStr(entity.getJobName()) : "该岗位";
-        out.put("greetingDraft", "您好！看到贵司在招「" + job + "」，与我的项目履历与技术栈高度契合，可快速上手业务交付，期待进一步沟通并发送详细简历。");
-        out.put("missingSkills", "建议对照完整 JD 核对行业细则与特定中间件经验，沟通时突出已有同类系统的落地成果。");
-        out.put("interviewTips", "1. 重点准备最贴近该岗位的 1 个端到端项目复盘；\n2. 说明你在稳定性、效率提升或交付周期上的量化结果；\n3. 准备对贵司业务场景的理解与上手计划。");
-        return out;
     }
 
-    private static String readFlexibleText(JSONObject obj, String key) {
-        Object val = obj.opt(key);
-        if (val == null) return "";
-        if (val instanceof JSONArray arr) {
+    private static String insightText(JsonNode value, int max) {
+        String text;
+        if (value.isArray()) {
             List<String> lines = new ArrayList<>();
-            for (int i = 0; i < arr.length(); i++) {
-                String item = arr.optString(i, "").trim();
-                if (!item.isEmpty()) lines.add(item);
-            }
-            return String.join("\n", lines);
+            for (JsonNode item : value) lines.add(insightLine(item));
+            text = String.join("\n", lines);
+        } else {
+            text = insightLine(value);
         }
-        return String.valueOf(val).trim();
+        if (text.isEmpty() || text.length() > max) throw new IllegalStateException(INVALID_INSIGHTS);
+        return text;
+    }
+
+    private static String insightLine(JsonNode value) {
+        if (!value.isTextual() || !VISIBLE_INSIGHT.matcher(value.textValue()).find()) {
+            throw new IllegalStateException(INVALID_INSIGHTS);
+        }
+        return value.textValue().strip();
     }
 
     // ==================== AI 推荐筛选与回填 ====================
 
     public Map<String, Object> recommendFilters(String versionId) {
-        String resumeText;
-        if (versionId != null && !versionId.isBlank() && resumeImportStore != null) {
-            resumeText = resumeImportStore.findConfirmedVersionById(versionId.trim())
-                    .map(ResumeMatchService::buildResumeTextFromVersion)
-                    .filter(s -> !s.isBlank())
-                    .orElseGet(this::getEffectiveResumeText);
-        } else {
-            resumeText = getEffectiveResumeText();
-        }
+        String resumeText = confirmedVersion(safeStr(versionId))
+                .map(v -> buildResumeTextFromVersion(v, ResumeUse.GENERAL))
+                .filter(s -> !s.isBlank())
+                .orElseGet(() -> getEffectiveResumeText(ResumeUse.GENERAL));
         if (resumeText.isBlank()) {
             throw new IllegalStateException("请先导入并核对一份简历，或在 AI 配置中填写个人简介后再生成推荐。");
         }
@@ -1005,18 +1027,17 @@ public class ResumeMatchService {
         row.setDecision(incoming.getDecision());
         row.setMatchedEvidence(truncate(incoming.getMatchedEvidence(), 300));
         row.setRiskReason(truncate(incoming.getRiskReason(), 300));
-        if (existing == null || !safeStr(incoming.getGreetingDraft()).isBlank()) {
-            row.setGreetingDraft(truncate(incoming.getGreetingDraft(), 600));
-        }
+        // 返回值供本次操作留痕，不能把候选池里另存的手写稿当成本次使用的话术。
+        row.setGreetingDraft(truncate(incoming.getGreetingDraft(), GREETING_LIMIT));
         if (incoming.getResumeVersionId() != null) row.setResumeVersionId(incoming.getResumeVersionId());
         if (existing == null || incoming.getResumeLabel() != null) row.setResumeLabel(truncate(incoming.getResumeLabel(), 120));
-        if (existing == null || incoming.getMissingSkills() != null) row.setMissingSkills(truncate(incoming.getMissingSkills(), 600));
-        if (existing == null || incoming.getInterviewTips() != null) row.setInterviewTips(truncate(incoming.getInterviewTips(), 800));
         var tags = JobRelevanceFilter.extractJobTags(row.getCompanyName(), row.getJobName(), row.getJdSummary());
         row.setBenefitTags(truncate(safeStr(incoming.getBenefitTags()).isBlank() ? tags.benefitCsv() : incoming.getBenefitTags(), 300));
         row.setRedFlagTags(truncate(safeStr(incoming.getRedFlagTags()).isBlank() ? tags.redFlagCsv() : incoming.getRedFlagTags(), 300));
         row.setUpdatedAt(now);
         if (existing == null) {
+            row.setMissingSkills(truncate(incoming.getMissingSkills(), 600));
+            row.setInterviewTips(truncate(incoming.getInterviewTips(), 800));
             row.setCreatedAt(now);
             if (row.getDelivered() == null) row.setDelivered(0);
             candidateMapper.insert(row);
@@ -1040,7 +1061,7 @@ public class ResumeMatchService {
                 ? "CONTACT_CLICK" : "APPLICATION_CLICK";
         var trace = new JobMatchCandidateEntity.DeliveryTrace(now.toLocalDate().toString(), kind,
                 truncate(row.getResumeVersionId(), 128), truncate(row.getResumeLabel(), 120),
-                truncate(row.getGreetingDraft(), 600), truncate(row.getJdSummary(), JobRelevanceFilter.MAX_JD_LENGTH),
+                truncate(row.getGreetingDraft(), GREETING_LIMIT), truncate(row.getJdSummary(), JobRelevanceFilter.MAX_JD_LENGTH),
                 row.getJdSource() == null ? "LEGACY" : row.getJdSource());
         if (candidateMapper.recordFirstAction(row.getId(), now, trace) == 1) {
             row.setDelivered(1);
@@ -1127,22 +1148,52 @@ public class ResumeMatchService {
         return deleted;
     }
 
-    /** 将已核对简历版本拼装为脱敏结构化文本（刻意排除 fullName/phone/email）。 */
+    private Optional<ResumeImportData.Version> confirmedVersion(String id) {
+        return resumeImportStore == null || id == null || id.isBlank()
+                ? Optional.empty() : resumeImportStore.findConfirmedVersionById(id);
+    }
+
+    /** 只拼入匹配所需字段；不读取 fullName、phone、email。 */
     public static String buildResumeTextFromVersion(ResumeImportData.Version version) {
+        return buildResumeTextFromVersion(version, ResumeUse.MATCH);
+    }
+
+    private static String buildResumeTextFromVersion(ResumeImportData.Version version, ResumeUse use) {
         if (version == null || version.fields() == null) {
             return "";
         }
         Map<String, String> f = version.fields();
-        StringBuilder sb = new StringBuilder();
-        if (version.label() != null && !version.label().isBlank()) {
-            sb.append("目标岗位版本：").append(version.label().trim()).append("\n");
+        List<String> sections = new ArrayList<>();
+        appendField(sections, "目标岗位版本", version.label());
+        appendField(sections, "求职方向", f.get("target"));
+        appendField(sections, "个人简介", f.get("summary"));
+        appendField(sections, "核心技能", f.get("skills"));
+        appendField(sections, "项目经历", f.get("evidence"));
+        if (use == ResumeUse.MATCH || use == ResumeUse.DIAGNOSIS) {
+            appendField(sections, "工作经历", f.get("experience"));
         }
-        appendField(sb, "求职方向", f.get("target"));
-        appendField(sb, "个人简介", f.get("summary"));
-        appendField(sb, "核心技能", f.get("skills"));
-        appendField(sb, "项目与工作经历", f.get("evidence"));
-        appendField(sb, "教育背景", f.get("education"));
-        return sb.toString().trim();
+        appendField(sections, "教育背景", f.get("education"));
+        String full = String.join("\n", sections);
+        if (use != ResumeUse.DIAGNOSIS || full.length() <= INSIGHT_RESUME_LIMIT) return full;
+
+        // 短段先按实长扣除预算，其余长段均分，按原顺序呈现，保留每段的内容。
+        int remaining = INSIGHT_RESUME_LIMIT - (sections.size() - 1);
+        int count = sections.size();
+        for (int length : sections.stream().mapToInt(String::length).sorted().toArray()) {
+            if (length > remaining / count) break;
+            remaining -= length;
+            count--;
+        }
+        int cap = remaining / count;
+        for (int i = 0; i < sections.size(); i++) {
+            String section = sections.get(i);
+            if (section.length() > cap) {
+                int end = cap - 1;
+                if (Character.isHighSurrogate(section.charAt(end - 1))) end--;
+                sections.set(i, section.substring(0, end) + "…");
+            }
+        }
+        return String.join("\n", sections);
     }
 
     public static Map<String, Object> parseRecommendationJson(String rawReply) {
@@ -1240,9 +1291,9 @@ public class ResumeMatchService {
         return new ArrayList<>(set);
     }
 
-    private static void appendField(StringBuilder sb, String title, String val) {
+    private static void appendField(List<String> sections, String title, String val) {
         if (val != null && !val.isBlank()) {
-            sb.append(title).append("：").append(val.trim()).append("\n");
+            sections.add(title + "：" + val.trim());
         }
     }
 

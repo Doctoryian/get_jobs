@@ -250,7 +250,7 @@ export default function Sidebar() {
           </div>
         ))}
         {!DESKTOP_WORKSPACE && (
-          <div>
+          <div className="[.app-shell:has(.ws-home[data-demo=true])_&]:hidden">
             {compact ? (
               <div className="mx-auto my-2 h-px w-7 bg-border" aria-hidden="true" />
             ) : (

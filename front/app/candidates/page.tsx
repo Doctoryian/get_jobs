@@ -43,6 +43,15 @@ type DecisionFilter = 'all' | 'PENDING' | 'DELIVERED' | 'INTERCEPTED' | 'UNSCORE
 type PacePreset = 'recovery' | 'conservative' | 'balanced' | 'fast'
 
 const PAGE_SIZE = 25
+const GREETING_LIMIT = 600
+
+function validInsight(value: unknown, limit: number) {
+  return typeof value === 'string' && value.length <= limit && /[^\p{Z}\p{Cc}\p{Cf}]/u.test(value)
+}
+
+function draftError(reply: { success?: unknown; message?: unknown } | null, fallback: string) {
+  return reply?.success === false && typeof reply.message === 'string' && reply.message.trim() ? reply.message : fallback
+}
 
 interface RiskStatus {
   healthLevel: 'healthy' | 'caution' | 'alert'
@@ -227,38 +236,41 @@ export default function CandidatesPoolPage() {
   })
 
   const [loading, setLoading] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  // 勾选的是当时核对过的稿件，列表刷新不能替用户接受其他窗口的新稿。
+  const [selectedDrafts, setSelectedDrafts] = useState(new Map<number, string>())
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const [insightBusyId, setInsightBusyId] = useState<number | null>(null)
-  const [greetingDrafts, setGreetingDrafts] = useState<Record<number, string>>({})
+  const [greetingDrafts, setGreetingDrafts] = useState<Record<number, { text: string; original: string }>>({})
   const [savingGreetingId, setSavingGreetingId] = useState<number | null>(null)
   const [queueBusy, setQueueBusy] = useState(false)
   const [delivering, setDelivering] = useState(false)
   const [handoff, setHandoff] = useState<{ candidateId: number; jobId: string } | null>(null)
-  const [notice, setNotice] = useState<{ text: string; isError?: boolean } | null>(null)
+  const [notice, setNotice] = useState<{ text: string; isError: boolean; candidateId?: number } | null>(null)
 
-  const showNotice = useCallback((text: string, isError = false) => {
-    setNotice({ text, isError })
+  const showNotice = useCallback((text: string, isError = false, candidateId?: number) => {
+    setNotice({ text, isError, candidateId })
   }, [])
 
   const [page, setPage] = useState(1)
   const [total, setTotal] = useState(0)
   const [loadFailed, setLoadFailed] = useState(false)
   const currentRequest = useRef<AbortController | null>(null)
+  const draftRevision = useRef(0)
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE))
 
   const changePage = (next = 1) => {
     currentRequest.current?.abort()
-    setSelectedIds([])
+    setSelectedDrafts(new Map())
     setExpandedId(null)
     setCandidates([])
     setPage(next)
   }
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async function refresh() {
     currentRequest.current?.abort()
     const controller = new AbortController()
     currentRequest.current = controller
+    const revision = draftRevision.current
     const { signal } = controller
     setLoading(true)
     try {
@@ -278,6 +290,8 @@ export default function CandidatesPoolPage() {
         read('match/profile'), read('match/schedule'), read('risk/status'),
       ])
       if (signal.aborted) return
+      // 保存期间发出的旧列表不能覆盖刚写入的草稿。
+      if (revision !== draftRevision.current) return void refresh()
       if (!pool?.success || !Array.isArray(pool.items) || !Number.isSafeInteger(pool.total)) {
         throw new Error('候选池响应不完整')
       }
@@ -287,7 +301,7 @@ export default function CandidatesPoolPage() {
       setTotal(pool.total)
       setPage(pool.page)
       const eligible = new Set(items.filter(canSelectCandidate).map(item => item.id))
-      setSelectedIds(prev => prev.filter(id => eligible.has(id)))
+      setSelectedDrafts(prev => new Map([...prev].filter(([id]) => eligible.has(id))))
       setAnalytics(stats?.data ?? null)
       if (preferences?.data) {
         const data = preferences.data
@@ -304,7 +318,7 @@ export default function CandidatesPoolPage() {
       if (risk?.data) setRiskStatus(risk.data)
     } catch {
       if (signal.aborted) return
-      setSelectedIds([])
+      setSelectedDrafts(new Map())
       setCandidates([])
       setTotal(0)
       setLoadFailed(true)
@@ -389,6 +403,19 @@ export default function CandidatesPoolPage() {
 
   const visibleCandidates = candidates
   const deliverableItems = useMemo(() => candidates.filter(canSelectCandidate), [candidates])
+  const selection = deliverableItems.filter(item => selectedDrafts.has(item.id))
+  const draftIssue = (item: CandidateItem) => {
+    if (savingGreetingId === item.id) return '开场白正在保存'
+    if (insightBusyId === item.id) return '正在生成开场白'
+    const edit = greetingDrafts[item.id]
+    if ((edit?.text ?? item.greetingDraft ?? '').length > GREETING_LIMIT) return '开场白超出字数上限'
+    if (edit && edit.original !== (item.greetingDraft ?? '')) return '开场白已在别处更新'
+    if (edit) return '开场白尚未保存'
+    return selectedDrafts.get(item.id) !== (item.greetingDraft ?? '') ? '开场白已变化，请核对后重新勾选' : ''
+  }
+  const blockedDraft = selection.find(draftIssue)
+  const canDeliver = selectedDrafts.size > 0 && selection.length === selectedDrafts.size && !blockedDraft &&
+    !loading && !delivering && !queueBusy && !schedStatus.running
 
   const handleAckAlert = async () => {
     setAckBusy(true)
@@ -479,27 +506,31 @@ export default function CandidatesPoolPage() {
   }
 
   const selectAllPendingMatched = () => {
-    setSelectedIds(
-      deliverableItems.filter((c) => c.decision === 'MATCH' && c.score >= profile.minScore).map((c) => c.id)
-    )
+    const eligible = deliverableItems.filter(c => c.decision === 'MATCH' && c.score >= profile.minScore)
+    setSelectedDrafts(prev => new Map(eligible.map(c => [c.id, prev.get(c.id) ?? c.greetingDraft ?? ''])))
   }
 
   const handleBatchDeliver = async () => {
-    if (selectedIds.length === 0) return
+    if (!canDeliver) return
+    const expectedGreetings = Object.fromEntries(selectedDrafts)
     setDelivering(true)
     try {
       const res = await fetch(`${API_BASE}/api/match/deliver-selected`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ candidateIds: selectedIds }),
+        body: JSON.stringify({ candidateIds: [...selectedDrafts.keys()], expectedGreetings }),
       })
       const json = await res.json()
       if (res.ok && json?.success) {
-        showNotice(json.message || `已启动跨平台定向投递（${selectedIds.length} 个岗位）。`)
-        setSelectedIds([])
+        showNotice(json.message || `已启动跨平台定向投递（${selectedDrafts.size} 个岗位）。`)
+        setSelectedDrafts(new Map())
         void loadAll()
       } else {
-        showNotice(json?.message || '启动定向投递失败', true)
+        if (res.status === 409) {
+          setSelectedDrafts(new Map())
+          void loadAll()
+        }
+        showNotice(draftError(json, '启动定向投递失败'), true)
       }
     } catch {
       showNotice('定向投递请求失败。', true)
@@ -518,7 +549,7 @@ export default function CandidatesPoolPage() {
       const json = await res.json()
       if (res.ok && json?.success) {
         showNotice(`已将「${companyName}」加入四平台共享黑名单（同步拦截 ${json.data?.updatedCandidates ?? 0} 条待投记录）。`)
-        setSelectedIds((prev) => prev.filter((id) => candidates.find((c) => c.id === id)?.companyName !== companyName))
+        setSelectedDrafts(prev => new Map([...prev].filter(([id]) => candidates.find(c => c.id === id)?.companyName !== companyName)))
         void loadAll()
       } else {
         showNotice(json?.message || '拉黑失败', true)
@@ -528,64 +559,91 @@ export default function CandidatesPoolPage() {
     }
   }
 
-  // 仅缓存用户尚未保存的内容。自动刷新时不让旧草稿遮住后端的最新结果。
-  const forgetDraft = (id: number) => setGreetingDrafts(prev => {
-    const next = { ...prev }
-    delete next[id]
-    return next
-  })
+  const clearEdit = (id: number) => {
+    setGreetingDrafts(prev => {
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+  }
+
+  const acceptSavedDraft = (updated: CandidateItem) => {
+    draftRevision.current++
+    setCandidates(prev => prev.map(item => item.id === updated.id ? { ...item, ...updated } : item))
+    setSelectedDrafts(prev => prev.has(updated.id) ? new Map(prev).set(updated.id, updated.greetingDraft ?? '') : prev)
+    clearEdit(updated.id)
+  }
+
+  // 编辑时锁定首次看到的原稿，后台刷新列表不能把未保存的编辑变成基于新稿的覆盖操作。
+  const keepEdit = (item: CandidateItem, text: string) => {
+    setGreetingDrafts(prev => ({ ...prev, [item.id]: { text, original: prev[item.id]?.original ?? item.greetingDraft ?? '' } }))
+  }
 
   const handleGenerateInsights = async (item: CandidateItem) => {
-    setExpandedId(item.id)
-    if (greetingDrafts[item.id] !== undefined && !window.confirm('重新生成会替换这条岗位尚未保存的开场白，是否继续？')) return
+    if ((item.greetingDraft || greetingDrafts[item.id] !== undefined) &&
+      !window.confirm('生成成功后会替换本岗位的开场白，包括尚未保存的编辑。是否继续？')) return
+    setNotice(null)
     setInsightBusyId(item.id)
+    const edit = greetingDrafts[item.id]
+    keepEdit(item, edit?.text ?? item.greetingDraft ?? '')
     try {
-      const res = await fetch(`${API_BASE}/api/match/candidates/${item.id}/insights`, { method: 'POST' })
+      const res = await fetch(`${API_BASE}/api/match/candidates/${item.id}/insights`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expectedGreetingDraft: edit?.original ?? item.greetingDraft ?? '' }),
+      })
       const json = await res.json()
-      if (res.ok && json?.success && json.data) {
-        const updated: CandidateItem = json.data
-        setCandidates((prev) => prev.map((c) => (c.id === updated.id ? updated : c)))
-        forgetDraft(updated.id)
-        showNotice(`已为「${item.jobName}」生成定制开场白、差距诊断与面试追问。`)
+      const updated: CandidateItem | undefined = json?.data
+      if (res.ok && json?.success === true && updated?.id === item.id &&
+        validInsight(updated.greetingDraft, GREETING_LIMIT) && validInsight(updated.missingSkills, 600) &&
+        validInsight(updated.interviewTips, 800)) {
+        acceptSavedDraft(updated)
+        showNotice('已生成并保存开场白、差距诊断与面试追问。', false, item.id)
       } else {
-        showNotice(json?.message || '生成 AI 深度诊断失败', true)
+        if (res.status === 409) void loadAll()
+        showNotice(draftError(json, '未收到完整诊断，已保留本次编辑。'), true, item.id)
       }
     } catch {
-      showNotice('调用 AI 诊断失败，请检查当前 AI 服务配置和连接。', true)
+      showNotice('调用 AI 诊断失败，已保留本次编辑。请检查模型配置和连接。', true, item.id)
     } finally {
       setInsightBusyId(null)
     }
   }
 
-  const handleSaveGreeting = async (id: number, text: string) => {
+  const handleSaveGreeting = async (item: CandidateItem, text: string) => {
+    if (text.length > GREETING_LIMIT) return
+    const id = item.id
+    const expectedGreetingDraft = greetingDrafts[id]?.original ?? item.greetingDraft ?? ''
+    keepEdit(item, text)
+    setNotice(null)
     setSavingGreetingId(id)
     try {
       const res = await fetch(`${API_BASE}/api/match/candidates/${id}/greeting`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ greetingDraft: text }),
+        body: JSON.stringify({ greetingDraft: text, expectedGreetingDraft }),
       })
       const json = await res.json()
-      if (res.ok && json?.success && json.data) {
-        setCandidates((prev) => prev.map((c) => (c.id === id ? json.data : c)))
-        forgetDraft(id)
-        showNotice('开场白已保存。已有操作记录中的草稿不会被改写。')
+      if (res.ok && json?.success === true && json.data?.id === id && json.data.greetingDraft === text) {
+        acceptSavedDraft(json.data)
+        showNotice('开场白已保存。已有操作记录中的草稿不会被改写。', false, id)
       } else {
-        showNotice(json?.message || '保存开场白失败，已保留本次编辑。', true)
+        if (res.status === 409) void loadAll()
+        showNotice(draftError(json, '未能确认保存结果，已保留本次编辑。'), true, id)
       }
     } catch {
-      showNotice('保存开场白失败。', true)
+      showNotice('保存开场白失败，已保留本次编辑。请检查本地服务连接。', true, id)
     } finally {
       setSavingGreetingId(null)
     }
   }
 
-  const handleCopyText = async (text: string) => {
+  const handleCopyText = async (id: number, text: string) => {
     try {
       await navigator.clipboard.writeText(text)
-      showNotice('已复制到剪贴板。')
+      showNotice('已复制到剪贴板。', false, id)
     } catch {
-      showNotice('复制失败，请手动选中复制。', true)
+      showNotice('复制失败，请手动选中复制。', true, id)
     }
   }
 
@@ -595,7 +653,7 @@ export default function CandidatesPoolPage() {
     try {
       const res = await fetch(`${API_BASE}/api/match/candidates?platform=${platform}`, { method: 'DELETE' })
       if (res.ok) {
-        setSelectedIds([])
+        setSelectedDrafts(new Map())
         showNotice(`已清空${platform === 'all' ? '全部平台' : PLATFORM_META[platform]?.label}候选记录。`)
         void loadAll()
       }
@@ -623,7 +681,7 @@ export default function CandidatesPoolPage() {
           <Button
             type="button"
             variant="outline"
-            disabled={queueBusy || schedStatus.running}
+            disabled={queueBusy || delivering || schedStatus.running}
             onClick={() => void handleRunAll('scan')}
           >
             <Sparkles className="mr-1.5 h-4 w-4 text-orange-500" />
@@ -631,7 +689,7 @@ export default function CandidatesPoolPage() {
           </Button>
           <Button
             type="button"
-            disabled={queueBusy || schedStatus.running}
+            disabled={queueBusy || delivering || schedStatus.running}
             onClick={() => void handleRunAll('deliver')}
           >
             <Play className="mr-1.5 h-4 w-4" />
@@ -713,8 +771,8 @@ export default function CandidatesPoolPage() {
         </div>
       )}
 
-      {notice && (
-        <div
+      {notice && notice.candidateId === undefined && (
+        <div role={notice.isError ? 'alert' : 'status'}
           className={`rounded-lg border px-4 py-2.5 text-xs font-medium ${
             notice.isError
               ? 'border-rose-300 bg-rose-50 text-rose-800 dark:border-rose-900 dark:bg-rose-950/40 dark:text-rose-200'
@@ -1005,7 +1063,7 @@ export default function CandidatesPoolPage() {
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
             <div className="text-xs text-muted-foreground">
-              共 <strong>{total}</strong> 条 · 本页 {visibleCandidates.length} 条 · 可选 {deliverableItems.length} 条 · 已选 {selectedIds.length} 条
+              共 <strong>{total}</strong> 条 · 本页 {visibleCandidates.length} 条 · 可选 {deliverableItems.length} 条 · 已选 {selectedDrafts.size} 条
             </div>
             <div className="flex items-center gap-2 text-xs">
               <Button type="button" size="sm" variant="outline" disabled={page <= 1 || loading} onClick={() => changePage(page - 1)}>上一页</Button>
@@ -1013,22 +1071,23 @@ export default function CandidatesPoolPage() {
               <Button type="button" size="sm" variant="outline" disabled={page >= pageCount || loading} onClick={() => changePage(page + 1)}>下一页</Button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" size="sm" variant="outline" onClick={selectAllPendingMatched}>
+              <Button type="button" size="sm" variant="outline" disabled={delivering} onClick={selectAllPendingMatched}>
                 全选本页达标待投 (≥{profile.minScore}分)
               </Button>
-              {selectedIds.length > 0 && (
-                <Button type="button" size="sm" variant="ghost" onClick={() => setSelectedIds([])}>
+              {selectedDrafts.size > 0 && (
+                <Button type="button" size="sm" variant="ghost" disabled={delivering} onClick={() => setSelectedDrafts(new Map())}>
                   取消勾选
                 </Button>
               )}
               <Button
                 type="button"
                 size="sm"
-                disabled={selectedIds.length === 0 || delivering || schedStatus.running}
+                disabled={!canDeliver}
+                aria-describedby={blockedDraft ? 'selected-draft-warning' : undefined}
                 onClick={() => void handleBatchDeliver()}
               >
                 <Send className="mr-1.5 h-3.5 w-3.5" />
-                跨平台批量定向投递 ({selectedIds.length})
+                跨平台批量定向投递 ({selectedDrafts.size})
               </Button>
               <Button type="button" size="sm" variant="outline" onClick={handleExportCsv}>
                 <Download className="mr-1 h-3.5 w-3.5" />
@@ -1044,6 +1103,14 @@ export default function CandidatesPoolPage() {
               </Button>
             </div>
           </div>
+          {blockedDraft && <div id="selected-draft-warning" role="status"
+            className="mt-3 flex flex-wrap items-center gap-2 text-xs text-amber-800 dark:text-amber-300">
+            <span className="min-w-0 [overflow-wrap:anywhere]">「{blockedDraft.companyName} · {blockedDraft.jobName}」{draftIssue(blockedDraft)}。请先处理或取消勾选，本批尚未投递。</span>
+            <Button type="button" size="sm" variant="outline" onClick={() => {
+              setExpandedId(blockedDraft.id)
+              requestAnimationFrame(() => document.getElementById(`greeting-${blockedDraft.id}`)?.focus())
+            }}>查看开场白</Button>
+          </div>}
         </CardContent>
       </Card>
 
@@ -1067,9 +1134,14 @@ export default function CandidatesPoolPage() {
             const pMeta = PLATFORM_META[item.platform] || { label: item.platform, cls: 'bg-muted text-foreground' }
             const dMeta = DECISION_META[item.decision] || { label: unscoredLabels[item.decision] || item.decision, cls: 'bg-muted text-muted-foreground' }
             const canSelect = canSelectCandidate(item)
-            const checked = selectedIds.includes(item.id)
+            const checked = selectedDrafts.has(item.id)
             const expanded = expandedId === item.id
-            const draftVal = greetingDrafts[item.id] ?? item.greetingDraft ?? ''
+            const edit = greetingDrafts[item.id]
+            const saved = item.greetingDraft ?? ''
+            const draftVal = edit?.text ?? saved
+            const conflict = edit && edit.original !== saved
+            const draftBusy = insightBusyId === item.id || savingGreetingId === item.id || (delivering && checked)
+            const excess = draftVal.length - GREETING_LIMIT
             const bTags = splitTags(item.benefitTags)
             const rTags = splitTags(item.redFlagTags)
 
@@ -1081,12 +1153,15 @@ export default function CandidatesPoolPage() {
                       {canSelect && (
                         <input
                           type="checkbox"
+                          aria-label={`选择 ${item.companyName} · ${item.jobName}`}
+                          disabled={delivering}
                           checked={checked}
-                          onChange={() =>
-                            setSelectedIds((prev) =>
-                              prev.includes(item.id) ? prev.filter((x) => x !== item.id) : [...prev, item.id]
-                            )
-                          }
+                          onChange={() => setSelectedDrafts(prev => {
+                            const next = new Map(prev)
+                            if (next.has(item.id)) next.delete(item.id)
+                            else next.set(item.id, saved)
+                            return next
+                          })}
                           className="mt-1 h-4 w-4 cursor-pointer accent-primary"
                         />
                       )}
@@ -1183,20 +1258,15 @@ export default function CandidatesPoolPage() {
                         size="sm"
                         variant="outline"
                         disabled={insightBusyId !== null || savingGreetingId !== null}
-                        onClick={() => {
-                          if (item.missingSkills || item.interviewTips) {
-                            setExpandedId(expanded ? null : item.id)
-                          } else {
-                            void handleGenerateInsights(item)
-                          }
-                        }}
+                        aria-expanded={expanded}
+                        onClick={() => setExpandedId(expanded ? null : item.id)}
                       >
                         {insightBusyId === item.id ? (
                           <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
                         ) : (
                           <Sparkles className="mr-1 h-3.5 w-3.5 text-primary" />
                         )}
-                        {item.missingSkills || item.interviewTips ? (expanded ? '收起诊断' : 'AI 诊断与话术') : '生成 AI 诊断'}
+                        {expanded ? '收起诊断' : 'AI 诊断与话术'}
                       </Button>
 
                       {item.delivered === 0 && item.decision !== 'SKIP_BLACKLIST' && (
@@ -1227,44 +1297,71 @@ export default function CandidatesPoolPage() {
 
                   {/* 展开的 AI 深度诊断与可编辑定制开场白 */}
                   {expanded && (
-                    <div className="mt-3 space-y-3 rounded-lg border bg-muted/30 p-3.5">
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-foreground">AI 定制开场白{item.platform === 'boss' && '（BOSS 定向投递将优先使用）'}</span>
+                    <div className="mt-3 space-y-3 rounded-lg border bg-muted/30 p-3.5 [overflow-wrap:anywhere]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-foreground">开场白草稿{item.platform === 'boss' && '（BOSS 定向投递将优先使用）'}</span>
                         <Button
                           type="button"
                           size="sm"
                           variant="ghost"
-                          disabled={insightBusyId !== null || savingGreetingId !== null}
+                          disabled={insightBusyId !== null || savingGreetingId !== null || delivering || conflict}
                           onClick={() => void handleGenerateInsights(item)}
                         >
                           <RefreshCw className={`mr-1 h-3 w-3 ${insightBusyId === item.id ? 'animate-spin' : ''}`} />
-                          重新生成
+                          {insightBusyId === item.id ? '生成中…' : item.missingSkills || item.interviewTips ? '重新生成 AI 诊断' : '生成 AI 诊断'}
                         </Button>
                       </div>
+                      <p className="text-muted-foreground">生成诊断会将岗位信息和简历摘要交给所选模型。核对版包含工作、项目和教育经历，不读取姓名、电话、邮箱字段。请自行检查正文中的联系方式。</p>
+                      {conflict && <div className="space-y-1 rounded-md border border-amber-500/60 bg-background p-3">
+                        <p className="font-medium">已保存稿在别处发生变化。下方保留了你的编辑，请先核对或复制。</p>
+                        <p className="whitespace-pre-wrap">{saved || '（已保存稿为空）'}</p>
+                      </div>}
                       <textarea
+                        id={`greeting-${item.id}`}
                         rows={3}
                         aria-label="编辑开场白"
-                        disabled={insightBusyId === item.id || savingGreetingId === item.id}
+                        aria-describedby={`draft-limit-${item.id}`}
+                        aria-invalid={excess > 0}
+                        disabled={draftBusy}
                         value={draftVal}
-                        onChange={(e) => setGreetingDrafts((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                        placeholder="点击「生成 AI 诊断」自动生成，或直接手动编写…"
+                        onChange={(e) => {
+                          const text = e.target.value
+                          if (notice?.candidateId === item.id) setNotice(null)
+                          if (text === saved && !conflict) clearEdit(item.id)
+                          else keepEdit(item, text)
+                        }}
+                        placeholder="直接编写开场白，或点击上方按钮生成 AI 诊断…"
                         className="w-full rounded-md border bg-background p-2.5 text-xs leading-relaxed focus:outline-none focus:ring-2 focus:ring-primary/40"
                       />
-                      <div className="flex flex-wrap gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <Button
                           type="button"
                           size="sm"
-                          disabled={savingGreetingId !== null || insightBusyId !== null}
-                          onClick={() => void handleSaveGreeting(item.id, draftVal)}
+                          disabled={excess > 0 || savingGreetingId !== null || insightBusyId !== null || delivering || conflict}
+                          onClick={() => void handleSaveGreeting(item, draftVal)}
                         >
                           <Save className="mr-1 h-3.5 w-3.5" />
                           {savingGreetingId === item.id ? '保存中…' : '保存话术'}
                         </Button>
-                        <Button type="button" size="sm" variant="outline" onClick={() => void handleCopyText(draftVal)}>
+                        <Button type="button" size="sm" variant="outline" onClick={() => void handleCopyText(item.id, draftVal)}>
                           <Copy className="mr-1 h-3.5 w-3.5" />
                           复制话术
                         </Button>
+                        {edit && <Button type="button" size="sm" variant="ghost" disabled={draftBusy || loading} onClick={() => {
+                          if (!window.confirm('放弃当前编辑，改用候选池中已保存的开场白？')) return
+                          acceptSavedDraft(item)
+                          setNotice(null)
+                        }}>改用已保存稿</Button>}
+                        {conflict && <Button type="button" size="sm" variant="outline" disabled={draftBusy || loading} onClick={() => {
+                          setGreetingDrafts(prev => ({ ...prev, [item.id]: { text: draftVal, original: saved } }))
+                          showNotice('已保留你的编辑。核对后点「保存话术」才会替换已保存稿。', false, item.id)
+                        }}>已核对，保留我的编辑</Button>}
+                        <span id={`draft-limit-${item.id}`} className={excess > 0 ? 'text-destructive' : 'ml-auto text-muted-foreground'}>
+                          {excess > 0 ? `已超出 ${excess} 个字符，请精简后保存（上限 ${GREETING_LIMIT}）。` : `${draftVal.length} / ${GREETING_LIMIT}`}
+                        </span>
                       </div>
+                      {notice?.candidateId === item.id && <p role={notice.isError ? 'alert' : 'status'}
+                        className={notice.isError ? 'text-destructive' : 'text-teal-700 dark:text-teal-400'}>{notice.text}</p>}
 
                       <div className="grid gap-3 md:grid-cols-2">
                         <div className="rounded-md border bg-background p-2.5">

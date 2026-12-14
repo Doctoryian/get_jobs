@@ -34,6 +34,11 @@ public class ResumeImportController {
         return store.list();
     }
 
+    @GetMapping("/versions/recent")
+    public List<ResumeImportStore.VersionReference> recentVersions() {
+        return store.recentConfirmedVersions();
+    }
+
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @ResponseStatus(HttpStatus.CREATED)
     public Detail upload(@RequestPart("file") MultipartFile file) throws IOException {

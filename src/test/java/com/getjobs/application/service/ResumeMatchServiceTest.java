@@ -1,6 +1,6 @@
 package com.getjobs.application.service;
 
-import com.getjobs.application.entity.JobMatchCandidateEntity;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.worker.common.DeliverySafetyGuard;
 import org.junit.jupiter.api.Test;
 
@@ -63,10 +63,7 @@ class ResumeMatchServiceTest {
     }
 
     @Test
-    void parseInsightsJsonSupportsStructuredAndArrayFormatsAndFallback() {
-        JobMatchCandidateEntity sample = new JobMatchCandidateEntity();
-        sample.setJobName("Python后端开发");
-
+    void parseInsightsJsonSupportsFencedJsonAndTextArrays() {
         String raw = """
                 ```json
                 {
@@ -76,13 +73,27 @@ class ResumeMatchServiceTest {
                 }
                 ```
                 """;
-        Map<String, String> ok = ResumeMatchService.parseInsightsJson(raw, sample);
+        Map<String, String> ok = ResumeMatchService.parseInsightsJson(raw, new ObjectMapper());
         assertTrue(ok.get("greetingDraft").contains("FastAPI"));
         assertTrue(ok.get("missingSkills").contains("Kafka"));
         assertTrue(ok.get("interviewTips").contains("1. FastAPI"));
+        assertTrue(ok.get("interviewTips").contains("3. 线上稳定性复盘"));
+    }
 
-        Map<String, String> fallback = ResumeMatchService.parseInsightsJson("not-json", sample);
-        assertTrue(fallback.get("greetingDraft").contains("Python后端开发"));
-        assertFalse(fallback.get("interviewTips").isBlank());
+    @Test
+    void invalidInsightsCannotFabricateAGreetingOrErasePreviousAdvice() {
+        var mapper = new ObjectMapper();
+        String valid = "{\"greetingDraft\":\"问候\",\"missingSkills\":\"待核实\",\"interviewTips\":\"项目\"}";
+        for (String invalid : new String[] {null, "", "not-json", "{}", "{\"greetingDraft\":\"仅话术\"}",
+                valid + " trailing", valid + valid, valid.replace("问候", " "),
+                valid.replace("问候", "\u00a0"), valid.replace("待核实", "\ufeff"),
+                valid.replace("\"项目\"", "[\"项目\",\"\u200b\"]"),
+                valid.replace("{", "{\"greetingDraft\":\"冲突\","),
+                valid.replace("\"项目\"", "[]"), valid.replace("\"待核实\"", "[\"   \"]"),
+                valid.replace("\"问候\"", "null"), valid.replace("\"问候\"", "{}"),
+                valid.replace("\"项目\"", "[\"项目\",12]"), valid.replace("问候", "长".repeat(601)),
+                valid.replace("待核实", "长".repeat(601)), valid.replace("项目", "长".repeat(801))}) {
+            assertThrows(IllegalStateException.class, () -> ResumeMatchService.parseInsightsJson(invalid, mapper));
+        }
     }
 }

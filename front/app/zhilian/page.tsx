@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { BiLogOut, BiSave, BiBriefcase, BiPlay, BiStop } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
@@ -23,6 +23,20 @@ interface ZhilianConfig {
 
 interface Option { name: string; code: string }
 interface ZhilianOptions { city: Option[] }
+
+function parseKeywordsFromDb(raw?: string): string {
+  if (!raw) return ''
+  const t = raw.trim()
+  if (t.startsWith('[') && t.endsWith(']')) {
+    try {
+      const arr = JSON.parse(t)
+      if (Array.isArray(arr)) return arr.filter(Boolean).join(', ')
+    } catch (e) {
+      console.warn('[智联] 解析关键词JSON失败，使用原值:', e)
+    }
+  }
+  return t.replace(/，/g, ',')
+}
 
 export default function ZhilianPage() {
   const [isLoggedIn, setIsLoggedIn] = useState(false)
@@ -89,21 +103,6 @@ export default function ZhilianPage() {
     return () => client.close()
   }, [])
 
-  // 与猎聘一致的关键词解析/序列化
-  const parseKeywordsFromDb = (raw?: string): string => {
-    if (!raw) return ''
-    const t = raw.trim()
-    if (t.startsWith('[') && t.endsWith(']')) {
-      try {
-        const arr = JSON.parse(t)
-        if (Array.isArray(arr)) return arr.filter(Boolean).join(', ')
-      } catch (e) {
-        console.warn('[智联] 解析关键词JSON失败，使用原值:', e)
-      }
-    }
-    return t.replace(/，/g, ',')
-  }
-
   const serializeKeywordsForDb = (display?: string): string => {
     const raw = (display || '').trim()
     if (!raw) return '[]'
@@ -115,7 +114,7 @@ export default function ZhilianPage() {
     return JSON.stringify(tokens)
   }
 
-  const fetchAllData = async () => {
+  const fetchAllData = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/api/zhilian/config`)
       const data = await res.json()
@@ -130,20 +129,20 @@ export default function ZhilianPage() {
     } finally {
       setLoadingConfig(false)
     }
-  }
+  }, [])
 
-  const syncDeliveryStatus = async () => {
+  const syncDeliveryStatus = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE}/api/zhilian/status`, { cache: 'no-store' })
-      if (!response.ok) return
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json()
       if (typeof data?.isRunning === 'boolean') {
         setIsDelivering(data.isRunning)
       }
-    } catch {
-      // ignore transient polling errors
+    } catch (error) {
+      console.warn('[智联] 投递状态刷新失败，保留上次状态', error)
     }
-  }
+  }, [])
 
   useEffect(() => {
     void fetchAllData()
@@ -151,8 +150,7 @@ export default function ZhilianPage() {
     const onFocus = () => { void syncDeliveryStatus() }
     window.addEventListener('focus', onFocus)
     return () => window.removeEventListener('focus', onFocus)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [fetchAllData, syncDeliveryStatus])
 
   useEffect(() => {
     if (!isDelivering) return
@@ -160,8 +158,7 @@ export default function ZhilianPage() {
       void syncDeliveryStatus()
     }, 4000)
     return () => window.clearInterval(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDelivering])
+  }, [isDelivering, syncDeliveryStatus])
 
   const handleStartDelivery = async () => {
     try {

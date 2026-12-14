@@ -1,13 +1,7 @@
-export type RoleComparableJob = {
-  id: string
-  title: string
-  company: string
-  stage: string
-  createdAt: string
-  followUp: string
-  note: string
-  interviews?: readonly { state: string }[]
-}
+import { hasJobActivity, type Job, type Workspace } from './workspace.ts'
+
+export type RoleComparableJob = Pick<Job, 'id' | 'title' | 'company' | 'stage' | 'createdAt'>
+type SiblingContext = Pick<Workspace, 'jobs' | 'manualActions'>
 
 export type RejectedRoleClue<T extends RoleComparableJob = RoleComparableJob> = {
   job: T
@@ -129,34 +123,34 @@ export function indexRejectedCompanyRoles<T extends RoleComparableJob>(jobs: rea
   }
 }
 
-/** 同类拒绝不能覆盖已安排的后续动作。 */
-export function canSkipRejectedRole(job: RoleComparableJob): boolean {
-  return job.stage !== 'closed' && job.stage !== 'rejected' && job.stage !== 'interview' && job.stage !== 'offer' &&
-    !job.followUp && !job.interviews?.some(round => round.state === 'scheduled' || round.state === 'awaiting')
+export function canSkipRejectedRole(job: Job, actions: Workspace['manualActions']): boolean {
+  return (job.stage === 'inbox' || job.stage === 'saved') && !hasJobActivity(job, actions)
 }
 
-export function findActiveSameCompanyRoleSiblings<T extends RoleComparableJob>(jobs: readonly T[], sourceJob: T): T[] {
+export function findActiveSameCompanyRoleSiblings(data: SiblingContext, sourceJob: Job): Job[] {
   const company = normalizeCompanyName(sourceJob.company)
   const family = roleFamily(sourceJob.title)
   if (!company || !family) return []
-  return jobs.filter(other => {
-    if (other.id === sourceJob.id || !canSkipRejectedRole(other)) return false
+  return data.jobs.filter(other => {
+    if (other.id === sourceJob.id || !canSkipRejectedRole(other, data.manualActions)) return false
     return roleFamily(other.title) === family && sameCompany(normalizeCompanyName(other.company), company)
   })
 }
 
-export function archiveSameCompanyRoleSiblings<T extends RoleComparableJob>(jobs: readonly T[], sourceJobId: string,
-  onlyJobId?: string): { jobs: T[]; archivedCount: number } {
+export function archiveSameCompanyRoleSiblings(data: SiblingContext, sourceJobId: string,
+  onlyJobId?: string): { jobs: Job[]; archivedCount: number } {
+  const { jobs } = data
   const sourceJob = jobs.find(job => job.id === sourceJobId)
   if (sourceJob?.stage !== 'rejected') return { jobs: [...jobs], archivedCount: 0 }
-  const siblings = new Set(findActiveSameCompanyRoleSiblings(jobs, sourceJob)
+  const siblings = new Set(findActiveSameCompanyRoleSiblings(data, sourceJob)
     .filter(job => onlyJobId === undefined || job.id === onlyJobId).map(job => job.id))
   if (!siblings.size) return { jobs: [...jobs], archivedCount: 0 }
   const tag = `同公司同类岗位已被拒（原岗位：${sourceJob.title}），自动跳过。`
   const next = jobs.map(job => {
     if (!siblings.has(job.id)) return job
-    const note = job.note.includes(tag) ? job.note : [job.note.trim(), tag].filter(Boolean).join('\n').slice(0, 1600)
-    return { ...job, stage: 'closed' as T['stage'], note }
+    const tagged = job.note ? job.note + '\n' + tag : tag
+    const note = job.note.includes(tag) || tagged.length > 1600 ? job.note : tagged
+    return { ...job, stage: 'closed' as const, note }
   })
   return { jobs: next, archivedCount: siblings.size }
 }

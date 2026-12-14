@@ -9,7 +9,7 @@ import { reviewedSource } from '@/lib/resume-import'
 import { canSkipRejectedRole } from '@/lib/role-family'
 import {
   ACTION_CHANNELS, APPLICATION_SIGNALS, EMPTY_JOB, JD_SOURCES, JOB_STAGES, PREP_STEPS, SOURCES, TRACE_KINDS, WORKPLACES, addJobs, buildPitch, createJob,
-  extractJobFields, interviewAgenda, jobApplicationSignal, jobQueue, manualApplicationSignals, manualUnscheduledFollowUps, matchJob, mergeJobProgress, normalizeLink,
+  extractJobFields, hasJobActivity, interviewAgenda, jobApplicationSignal, jobQueue, manualApplicationSignals, manualUnscheduledFollowUps, matchJob, mergeJobProgress, normalizeLink,
   resumeEvidence, resumeIndependentPrep, sameResumeMaterial, updateJobDetails,
   type Job, type JobDraft, type JobStage, type Preferences, type PrepStep,
 } from '@/lib/workspace'
@@ -172,8 +172,8 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
     .sort((a, b) => b.day.localeCompare(a.day))[0], [desk.data.manualActions, job.id])
   const clues = findCrossSource(job)
   const rejectedRoleClues = findRejectedRole(job)
-  const maySkipRejectedRole = canSkipRejectedRole(job)
-  const activeSiblings = useMemo(() => job.stage === 'rejected' ? findActiveSameCompanyRoleSiblings(desk.data.jobs, job) : [], [desk.data.jobs, job])
+  const maySkipRejectedRole = canSkipRejectedRole(job, desk.data.manualActions)
+  const activeSiblings = useMemo(() => job.stage === 'rejected' ? findActiveSameCompanyRoleSiblings(desk.data, job) : [], [desk.data, job])
   const answer = { met: '符合', miss: '未符合', unknown: '待核实' } as const
   const jumpTo = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
   useEffect(() => {
@@ -186,6 +186,16 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
   function chooseResume(id: string) {
     setSelection({ id, originalResumeId: job.resumeId, material: desk.data.resumes.find(row => row.id === id) })
     setPrep(before => resumeIndependentPrep(associationChanged ? job.prep : before))
+  }
+
+  function requireSavedProgress() {
+    const form = new FormData(followUpRef.current?.form ?? undefined)
+    if (form.get('stage') !== openedProgress.stage || form.get('followUp') !== openedProgress.followUp ||
+      form.get('note') !== openedProgress.note.replace(/\r\n?/g, '\n') || selection.id !== selection.originalResumeId ||
+      prep.length !== job.prep.length || prep.some(step => !job.prep.includes(step))) {
+      followUpRef.current?.focus()
+      throw new Error('有尚未保存的修改，本次未归档。请先保存进度与准备，再核对是否需要跳过。')
+    }
   }
 
   function submit(e: FormEvent<HTMLFormElement>) {
@@ -225,7 +235,8 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
       {mode === 'external' && <div className="ws-stack">
       <h3 ref={promptRef} tabIndex={-1}>核对渠道，然后自行投递</h3>
       <p>将打开 <strong className="ws-break">{host}</strong>。Get Jobs 不会发送简历、填写表单或将此岗位标成已投递。</p>
-      {rejectedRoleClues.length > 0 && <Message error>同公司同类型岗位已被拒（原岗位：{rejectedRoleClues[0].job.title}），建议跳过不要再向该公司同类岗位的其他 HR 投递。</Message>}
+      {rejectedRoleClues.length > 0 && <Message error>同公司另一岗位「{rejectedRoleClues[0].job.title}」已被拒绝。
+        {maySkipRejectedRole ? '建议先跳过，避免重复投递。' : '本岗位另有进展，请先核实原渠道的记录。'}</Message>}
       {signal && <p className="ws-muted">本机提示：{APPLICATION_SIGNALS[signal]}。请先核对原渠道记录，避免重复投递。</p>}
       <CrossSourceNotes clues={clues} demo={desk.demo} />
       {resume ? <p className="ws-muted">本次在工作台选择「{resume.name}」。{canCheckMaterials
@@ -272,12 +283,13 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
           <div>
             <h3>同公司同类岗位已被拒{maySkipRejectedRole ? ' · 建议跳过' : ''}</h3>
             <p className="ws-muted">「{rejectedRoleClues[0].job.company}」的同类岗位「{rejectedRoleClues[0].job.title}」已标为已拒绝。
-              {maySkipRejectedRole ? '建议避免重复投递。' : '本岗位已有面试、跟进或录用记录，仍按原计划处理。'}</p>
+              {maySkipRejectedRole ? '建议避免重复投递。' : '本岗位已有操作或跟进安排，不会被一键跳过。'}</p>
           </div>
           {maySkipRejectedRole && <Button type="button" variant="outline" onClick={() => {
             try {
+              requireSavedProgress()
               desk.change(before => {
-                const result = archiveSameCompanyRoleSiblings(before.jobs, rejectedRoleClues[0].job.id, job.id)
+                const result = archiveSameCompanyRoleSiblings(before, rejectedRoleClues[0].job.id, job.id)
                 if (!result.archivedCount) throw new Error('岗位或拒绝记录已更新，本次未归档。请重新核对。')
                 return { ...before, jobs: result.jobs }
               })
@@ -291,13 +303,14 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
         <section className="ws-panel ws-heading" aria-label="同公司同类兄弟岗位清理">
           <div>
             <h3>同公司同类还有 {activeSiblings.length} 个岗位可跳过</h3>
-            <p className="ws-muted">已有面试、跟进日期或录用记录的岗位不会一起归档。</p>
+            <p className="ws-muted">只归档尚未联系的待筛选或收藏岗位。有沟通、投递、待核实记录或跟进安排的岗位会保留。</p>
           </div>
           <Button type="button" variant="outline" onClick={() => {
             try {
+              requireSavedProgress()
               let count = 0
               desk.change(before => {
-                const res = archiveSameCompanyRoleSiblings(before.jobs, job.id)
+                const res = archiveSameCompanyRoleSiblings(before, job.id)
                 count = res.archivedCount
                 return { ...before, jobs: res.jobs }
               })
@@ -426,7 +439,7 @@ export function Pipeline({ desk, open, openFollowUp, goRadar }: {
   const unscheduled = useMemo(() => manualUnscheduledFollowUps(data.manualActions ?? [], data.jobs, today),
     [data.manualActions, data.jobs, today])
   const options = { any: '所有跟进状态', saved: JOB_STAGES.saved, applied: JOB_STAGES.applied, interview: JOB_STAGES.interview, offer: JOB_STAGES.offer, rejected: JOB_STAGES.rejected, closed: JOB_STAGES.closed, inbox: JOB_STAGES.inbox }
-  const tracked = desk.data.jobs.filter(x => x.stage !== 'inbox' || x.followUp || x.interviews?.length)
+  const tracked = data.jobs.filter(job => job.stage !== 'inbox' || hasJobActivity(job, data.manualActions))
   const due = jobQueue(tracked, desk.today)
   const jobs = tracked.filter(job => (stage === 'any' || job.stage === stage) && (job.title + ' ' + job.company).toLowerCase().includes(query.trim().toLowerCase()))
     .sort((a, b) => (a.followUp || '9999').localeCompare(b.followUp || '9999'))
@@ -438,7 +451,7 @@ export function Pipeline({ desk, open, openFollowUp, goRadar }: {
         {Object.entries(options).slice(1).map(([key, name]) => <button type="button" aria-pressed={stage === key} key={key} onClick={() => setStage(stage === key ? 'any' : key as JobStage)}><strong>{tracked.filter(x => x.stage === key).length}</strong><span>{name}</span></button>)}
       </div>
       <PageHelpTip title="本页操作说明：如何高效推进跟进与面试" items={[
-        '点击上方 6 个阶段卡片可快速按状态筛选，再次点击同一卡片即可取消筛选。',
+        '点击上方阶段卡片按状态筛选，再次点击即可取消。「待筛选」只列出已有操作或跟进安排的岗位。',
         '「今天与逾期」和「已投未安排跟进」会同步汇总到首页「今日必跟进」，点「设置跟进日期」可直接定位到日期输入框。',
         '收到 HR 回复后，点开岗位详情在「人工操作留痕」登记回复日，即可一键「从回复新增面试」或关联已有轮次。',
       ]} />

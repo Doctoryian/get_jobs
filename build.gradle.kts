@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "com.getjobs"
-version = "2.5.2"
+version = "2.5.3"
 
 java {
     toolchain { languageVersion.set(JavaLanguageVersion.of(21)) }
@@ -73,6 +73,11 @@ tasks.register<JavaExec>("testLocalAccess") {
     javaLauncher.set(javaToolchains.launcherFor(java.toolchain))
     classpath = localAccessTest.runtimeClasspath
     mainClass.set("com.getjobs.application.config.LocalAccessIntegration")
+    // 只在本测试进程解析合成域名；让非白名单校验不依赖机器的 DNS 响应时间。
+    systemProperty("jdk.net.hosts.file", temporaryDir.resolve("fixture.hosts").absolutePath)
+    doFirst {
+        temporaryDir.resolve("fixture.hosts").writeText("127.0.0.1 localhost\n192.0.2.1 evil.invalid\n")
+    }
 }
 
 tasks.register<JavaExec>("testResumeImport") {

@@ -202,16 +202,17 @@ public final class FullDesktopLauncher {
             int port = resolvePort();
             String accessCode = resolveAccessCode(dataDir);
             URI homeUrl = URI.create("http://127.0.0.1:" + port + "/");
-            String version = System.getProperty("getjobs.desktop.version", "2.5.2");
+            String version = System.getProperty("getjobs.desktop.version", "2.5.3");
 
             AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
             AtomicReference<ControlWindow> windowRef = new AtomicReference<>();
             AtomicReference<DesktopWakeupServer> wakeupRef = new AtomicReference<>();
             AtomicBoolean shuttingDown = new AtomicBoolean(false);
 
-            Runnable shutdown = () -> {
+            Consumer<ProcessBuilder> shutdown = uninstall -> {
                 if (!shuttingDown.compareAndSet(false, true)) return;
                 Thread stopper = new Thread(() -> {
+                    int exitCode = 0;
                     try {
                         DesktopWakeupServer ws = wakeupRef.get();
                         if (ws != null) ws.close();
@@ -220,10 +221,16 @@ public final class FullDesktopLauncher {
                         if (ctx != null && ctx.isActive()) {
                             ctx.close();
                         }
-                    } catch (Exception ignored) {
+                        if (uninstall != null) uninstall.start();
+                    } catch (Exception failure) {
+                        exitCode = 1;
+                        System.err.println("Get Job shutdown failed: " + failure.getClass().getSimpleName());
+                        if (uninstall != null) {
+                            showError(false, "未能安全交给 Windows 卸载。请确认程序已退出后，从「设置 → 应用 → 已安装的应用」卸载 GetJob。");
+                        }
                     } finally {
                         lock.close();
-                        System.exit(0);
+                        System.exit(exitCode);
                     }
                 }, "getjob-shutdown");
                 stopper.setDaemon(false);
@@ -477,7 +484,7 @@ public final class FullDesktopLauncher {
             System.err.println(message);
         } else {
             Runnable r = () -> FlatDialog.show(
-                    null, "启动异常提醒", message, true, null,
+                    null, "Get Job 异常提醒", message, true, null,
                     new String[]{"我知道了"}, new ButtonStyle[]{ButtonStyle.DANGER}
             );
             if (SwingUtilities.isEventDispatchThread()) {
@@ -1328,7 +1335,7 @@ public final class FullDesktopLauncher {
         private final String accessCode;
         private final Path dataDir;
         private final Path installDir;
-        private final Runnable shutdown;
+        private final Consumer<ProcessBuilder> shutdown;
         private final int baseWindowWidth;
         private final int baseWindowHeight;
         private static final int LOG_DRAWER_HEIGHT = 178;
@@ -1390,6 +1397,7 @@ public final class FullDesktopLauncher {
         private final JCheckBox autoStartBox;
         private final FlatButton closePrefCycleBtn;
         private final FlatButton trayBtn;
+        private final FlatButton uninstallBtn;
         private final FlatButton quitBtn;
 
         private final PlatformCard bossCard;
@@ -1410,7 +1418,7 @@ public final class FullDesktopLauncher {
                 String accessCode,
                 Path dataDir,
                 Path installDir,
-                Runnable shutdown
+                Consumer<ProcessBuilder> shutdown
         ) {
             this.homeUrl = homeUrl;
             this.accessCode = accessCode;
@@ -1783,10 +1791,15 @@ public final class FullDesktopLauncher {
 
             JPanel footerBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
             footerBtns.setOpaque(false);
+            uninstallBtn = new FlatButton("安全卸载", ButtonStyle.SECONDARY, 9);
+            uninstallBtn.setEnabled(false);
+            uninstallBtn.setToolTipText("仅卸载本机安装版，保留个人资料。也可退出后从 Windows 设置卸载。");
+            uninstallBtn.addActionListener(e -> confirmUninstall(version));
             trayBtn = new FlatButton("最小化到托盘", ButtonStyle.SECONDARY, 9);
             trayBtn.addActionListener(e -> minimizeToTray());
             quitBtn = new FlatButton("安全退出 Get Job", ButtonStyle.DANGER_OUTLINE, 9);
             quitBtn.addActionListener(e -> confirmAndExit());
+            footerBtns.add(uninstallBtn);
             footerBtns.add(trayBtn);
             footerBtns.add(quitBtn);
 
@@ -1893,6 +1906,7 @@ public final class FullDesktopLauncher {
                 headerLiveLabel.setText("● 本地服务已就绪 · " + homeUrl.getHost() + ":" + homeUrl.getPort() + " · 类人自然节律与合规防风控护栏已开启");
                 openMainBtn.setText("打开工作台 ↗");
                 openMainBtn.setEnabled(true);
+                uninstallBtn.setEnabled(Files.isRegularFile(installDir.resolve("app/.package")));
                 scanAllHeaderBtn.setEnabled(true);
                 poolBtn.setEnabled(true);
                 assistantBtn.setEnabled(true);
@@ -2765,6 +2779,47 @@ public final class FullDesktopLauncher {
             }
         }
 
+        private void confirmUninstall(String version) {
+            if (shuttingDownUi || !backendReady || context == null || !context.isActive()) return;
+            ScheduledDeliveryService tasks = context.getBean(ScheduledDeliveryService.class);
+            if (pendingActionPlatform != null || tasks.isQueueRunning() || tasks.anyWorkerRunning() || !autoStartBox.isEnabled()) {
+                setFeedback("当前有任务或设置正在处理。请等待完成，或点「全部停止」并等任务退出后再卸载。");
+                return;
+            }
+            DialogResult choice = FlatDialog.show(frame, "安全卸载 Get Job？",
+                    "程序将先退出，再由 Windows 请你确认是否卸载。卸载会移除程序、快捷方式及本安装的开机自启项。\n\n"
+                    + "保留简历、投递记录、配置、API 密钥和登录资料。卸载不等于清除隐私数据。\n"
+                    + "建议先从工作台导出 JSON，并备份本机资料。若在 Windows 中取消，可重新打开 Get Job。",
+                    true, null, new String[]{"取消", "退出并继续卸载"},
+                    new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.DANGER});
+            if (choice.buttonIndex() != 1 || shuttingDownUi) return;
+            uninstallBtn.setEnabled(false);
+            setFeedback("正在核对 Windows 安装记录…");
+            actionExecutor.execute(() -> {
+                try {
+                    ProcessBuilder uninstall = WindowsUninstall.prepare(installDir, version);
+                    SwingUtilities.invokeLater(() -> {
+                        if (shuttingDownUi) return;
+                        if (!context.isActive() || pendingActionPlatform != null || !autoStartBox.isEnabled()
+                                || !tasks.prepareForUninstall()) {
+                            uninstallBtn.setEnabled(true);
+                            setFeedback("检测到新任务或状态变化，已取消卸载。请等任务结束后再试。");
+                            return;
+                        }
+                        shutdownNow(uninstall);
+                    });
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                } catch (IOException | RuntimeException failure) {
+                    SwingUtilities.invokeLater(() -> {
+                        if (shuttingDownUi) return;
+                        uninstallBtn.setEnabled(true);
+                        setFeedback("无法核实当前安装，未启动卸载。请退出后到 Windows「已安装的应用」核对 GetJob。");
+                    });
+                }
+            });
+        }
+
         private void confirmAndExit() {
             if (shuttingDownUi) return;
             String body = anyRunningNow
@@ -2785,11 +2840,17 @@ public final class FullDesktopLauncher {
         }
 
         private void shutdownNow() {
+            shutdownNow(null);
+        }
+
+        private void shutdownNow(ProcessBuilder uninstall) {
             if (shuttingDownUi) return;
             shuttingDownUi = true;
             setBannerState(DANGER_SOFT, DANGER_BORDER, DANGER_RED,
                     "正在安全停止投递任务并关闭本地服务与受控浏览器（约 2–3 秒），请稍候…", true, -1);
             quitBtn.setEnabled(false);
+            uninstallBtn.setEnabled(false);
+            autoStartBox.setEnabled(false);
             quitBtn.setText("退出中…");
             trayBtn.setEnabled(false);
             stopAllBtn.setEnabled(false);
@@ -2803,7 +2864,7 @@ public final class FullDesktopLauncher {
             if (flatTrayMenu != null) flatTrayMenu.dispose();
             CompletableFuture.delayedExecutor(200, TimeUnit.MILLISECONDS).execute(() -> {
                 SwingUtilities.invokeLater(frame::dispose);
-                shutdown.run();
+                shutdown.accept(uninstall);
             });
         }
 

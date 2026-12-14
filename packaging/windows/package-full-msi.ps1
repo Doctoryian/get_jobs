@@ -104,6 +104,48 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "MSI build failed: $LASTEXITCODE" }
 } finally { $env:PATH = $previousPath }
 
+# Inspect the compiled package: a missing jpackage hook must never ship a recursive remover.
+function Test-GetJobUninstall {
+    param([string]$PackagePath, [string]$AppVersion)
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installer.OpenDatabase($PackagePath, 0)
+    function Read-MsiColumn([string]$Query) {
+        $view = $database.OpenView($Query)
+        try {
+            [void]$view.Execute()
+            while ($null -ne ($record = $view.Fetch())) { $record.StringData(1) }
+        } finally {
+            [void]$view.Close()
+            [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+        }
+    }
+
+    # UUID v3 is jpackage's product identity algorithm, not an integrity check.
+    $identity = [Text.Encoding]::UTF8.GetBytes("ProductCode/Get Job (Noncommercial Trial)/GetJob/$AppVersion")
+    $uuid = [Security.Cryptography.MD5]::HashData($identity)
+    $uuid[6] = ($uuid[6] -band 15) -bor 48
+    $uuid[8] = ($uuid[8] -band 63) -bor 128
+    $expected = [Guid]::ParseExact([Convert]::ToHexString($uuid), 'N').ToString('B')
+    try {
+        $product = Read-MsiColumn 'SELECT `Value` FROM `Property` WHERE `Property` = ''ProductCode'''
+        $upgrade = Read-MsiColumn 'SELECT `Value` FROM `Property` WHERE `Property` = ''UpgradeCode'''
+        $condition = Read-MsiColumn 'SELECT `Condition` FROM `InstallExecuteSequence` WHERE `Action` = ''RemoveOwnedAutoStart'''
+        $action = Read-MsiColumn 'SELECT `Type` FROM `CustomAction` WHERE `Action` = ''RemoveOwnedAutoStart'''
+        $removals = @(Read-MsiColumn 'SELECT `FileName` FROM `RemoveFile`')
+        if ($product -ne $expected -or $upgrade -ne '{7BC7DD61-D082-42A1-86BA-6689602808FE}' -or
+            (Read-MsiColumn 'SELECT `Name` FROM `_Tables`') -contains 'WixRemoveFolderEx' -or
+            (Read-MsiColumn 'SELECT `Action` FROM `CustomAction`') -contains 'WixRemoveFoldersEx' -or
+            ($removals | Where-Object { $_ }) -or $action -ne '5669' -or
+            $condition -ne 'Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND GETJOB_RUN_VALUE ~= RemoveOwnedAutoStart') {
+            throw 'Unexpected MSI identity, file deletion rules or startup cleanup policy.'
+        }
+    } finally {
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($database)
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer)
+    }
+}
+
+Test-GetJobUninstall "$work/msi/GetJob-$version.msi" $version
 $msi = "$work/msi/GetJob-$version-full-windows-x64.msi"
 Rename-Item -LiteralPath "$work/msi/GetJob-$version.msi" -NewName (Split-Path -Leaf $msi)
 Get-FileHash -LiteralPath $msi

@@ -104,7 +104,7 @@ export default function WorkspaceHome() {
   const compared = compare.flatMap(id => data.jobs.filter(job => job.id === id))
   const goRadar = () => selectWorkspaceView('radar')
 
-  return <div className="workspace ws-home">
+  return <div className="workspace ws-home" data-demo={!!demo}>
     {desktopTab ? <PageHeader icon={<Settings2 />} title="应用设置" workspaceSection="本机 Get Job"
       subtitle="管理桌面启动器的关闭行为、版本和更新提醒。"
       actions={<Button type="button" variant="outline" onClick={() => selectWorkspaceView('today')}>

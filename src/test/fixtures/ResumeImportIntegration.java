@@ -34,6 +34,7 @@ import java.util.UUID;
 public class ResumeImportIntegration {
     private static final ObjectMapper JSON = new ObjectMapper();
     private static final String IMPORTS = "/api/resume-imports";
+    private static final String REFERENCES = IMPORTS + "/versions/recent";
     private static final String SESSION = "/api/local-access/session";
     // Tests parser shape only; the fixture never contacts a phone number.
     private static final String SYNTHETIC_RESUME_PHONE = "13800138000";
@@ -65,6 +66,7 @@ public class ResumeImportIntegration {
             String base = base(context);
             byte[] original = Files.readAllBytes(samples.resolve("text.pdf"));
             status(401, get(anonymous, base, IMPORTS), "anonymous cannot list imports");
+            status(401, get(anonymous, base, REFERENCES), "anonymous cannot list reviewed versions");
             status(401, upload(anonymous, base, base, "text.pdf", original), "anonymous cannot upload");
             status(403, upload(anonymous, base, "https://outside.invalid", "text.pdf", original), "untrusted origin cannot upload");
             signIn(user, base, code);
@@ -101,11 +103,25 @@ public class ResumeImportIntegration {
             check(field(draft, "target").equals("人工校对目标") && draft.path("versions").isEmpty()
                     && draft.path("recognition").path("suggestions").path("target").path("value").asText().equals("数据质量工程师"),
                     "editing draft does not overwrite recognition or create a version");
+            check(json(status(200, get(user, base, REFERENCES), "read reviewed catalog")).isEmpty(),
+                    "drafts are not listed as reviewed versions");
             JsonNode v1 = json(status(201, jsonRequest(user, base, path + "/versions", "POST", version("第一版", "测试初版")),
                     "confirmed version created"));
             JsonNode v2 = json(status(201, jsonRequest(user, base, path + "/versions", "POST", version("第二版", "测试修订")),
                     "changes are saved separately"));
             check(!v1.path("id").equals(v2.path("id")), "versions have distinct identities");
+            var catalog = status(200, get(user, base, REFERENCES), "list reviewed versions after confirmation");
+            JsonNode references = json(catalog);
+            check(catalog.headers().firstValue("Cache-Control").orElse("").contains("no-store")
+                    && references.isArray() && references.size() == 2, "private catalog is not cached");
+            for (JsonNode ref : references) {
+                JsonNode version = ref.path("versionId").equals(v1.path("id")) ? v1 : v2;
+                check(ref.size() == 4 && id.equals(ref.path("sourceId").asText())
+                        && ref.path("versionId").equals(version.path("id")) && ref.path("label").equals(version.path("label"))
+                        && ref.path("createdAt").equals(version.path("createdAt")), "metadata only, no contact fields or source text");
+            }
+            check(!references.get(0).path("versionId").equals(references.get(1).path("versionId")),
+                    "both confirmed versions can be selected independently");
             var attempted = jsonRequest(user, base, path + "/versions/" + v1.path("id").asText(), "PUT",
                     version("不允许修改", "无效更新"));
             check(attempted.statusCode() == 404 || attempted.statusCode() == 405, "there is no update route for versions");

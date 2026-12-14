@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useCallback } from 'react'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { BiSearch, BiSave, BiMoney, BiPlay, BiStop, BiLogOut, BiBriefcase } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
@@ -32,6 +32,21 @@ interface LiepinOptions {
   city: LiepinOption[]
 }
 
+function parseKeywordsFromDb(raw?: string): string {
+  if (!raw) return ''
+  const t = raw.trim()
+  if (t.startsWith('[') && t.endsWith(']')) {
+    try {
+      const arr = JSON.parse(t)
+      if (Array.isArray(arr)) return arr.filter(Boolean).join(', ')
+    } catch (e) {
+      console.warn('解析关键词JSON失败，使用原值:', e)
+    }
+  }
+  // 兼容逗号或中文逗号分隔的原始字符串
+  return t.replace(/，/g, ',')
+}
+
 export default function LiepinPage() {
   const [config, setConfig] = useState<LiepinConfig>({
     keywords: '',
@@ -52,21 +67,20 @@ export default function LiepinPage() {
   const [showLogoutResultDialog, setShowLogoutResultDialog] = useState(false)
   const [logoutResult, setLogoutResult] = useState<{ success: boolean; message: string } | null>(null)
 
-  const syncDeliveryStatus = async () => {
+  const syncDeliveryStatus = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE}/api/liepin/status`, { cache: 'no-store' })
-      if (!response.ok) return
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json()
       if (typeof data?.isRunning === 'boolean') {
         setIsDelivering(data.isRunning)
       }
-    } catch {
-      // ignore transient polling errors
+    } catch (error) {
+      console.warn('[猎聘] 投递状态刷新失败，保留上次状态', error)
     }
-  }
+  }, [])
 
   useEffect(() => {
-    fetchAllData()
     void syncDeliveryStatus()
     const onFocus = () => { void syncDeliveryStatus() }
     window.addEventListener('focus', onFocus)
@@ -123,8 +137,7 @@ export default function LiepinPage() {
       window.removeEventListener('focus', onFocus)
       client.close()
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [syncDeliveryStatus])
 
   useEffect(() => {
     if (!isDelivering) return
@@ -132,24 +145,7 @@ export default function LiepinPage() {
       void syncDeliveryStatus()
     }, 4000)
     return () => window.clearInterval(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDelivering])
-
-  // 将数据库中的 JSON 数组字符串转换为逗号分隔的可读字符串
-  const parseKeywordsFromDb = (raw?: string): string => {
-    if (!raw) return ''
-    const t = raw.trim()
-    if (t.startsWith('[') && t.endsWith(']')) {
-      try {
-        const arr = JSON.parse(t)
-        if (Array.isArray(arr)) return arr.filter(Boolean).join(', ')
-      } catch (e) {
-        console.warn('解析关键词JSON失败，使用原值:', e)
-      }
-    }
-    // 兼容逗号或中文逗号分隔的原始字符串
-    return t.replace(/，/g, ',')
-  }
+  }, [isDelivering, syncDeliveryStatus])
 
   // 将输入的逗号分隔字符串转换为 JSON 数组字符串保存到数据库
   const serializeKeywordsForDb = (display?: string): string => {
@@ -163,12 +159,10 @@ export default function LiepinPage() {
     return JSON.stringify(tokens)
   }
 
-  const fetchAllData = async () => {
+  const fetchAllData = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE}/api/liepin/config`)
       const data = await response.json()
-
-      console.log('Fetched liepin data:', data)
 
       if (data.config) {
         const normalized = { ...data.config }
@@ -188,7 +182,11 @@ export default function LiepinPage() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
+
+  useEffect(() => {
+    void fetchAllData()
+  }, [fetchAllData])
 
   const handleSave = async () => {
     try {

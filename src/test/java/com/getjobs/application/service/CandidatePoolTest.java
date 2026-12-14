@@ -6,6 +6,9 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.application.controller.ResumeMatchController;
 import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.mapper.JobMatchCandidateMapper;
+import com.getjobs.application.resume.ResumeImportData;
+import com.getjobs.application.resume.ResumeImportStore;
+import com.getjobs.worker.common.JobRelevanceFilter;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.junit.jupiter.api.BeforeEach;
@@ -14,15 +17,20 @@ import org.junit.jupiter.api.io.TempDir;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.test.util.ReflectionTestUtils;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.Mockito.*;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -115,6 +123,40 @@ class CandidatePoolTest {
                 .andExpect(jsonPath("$.items[0].deliveryTrace.resumeVersionId").value("v1"))
                 .andExpect(jsonPath("$.items[0].deliveryTrace.greetingDraft").value("沟通草稿"))
                 .andExpect(jsonPath("$.items[0].deliveryTrace.jdSummary").value(first.getJdSummary()));
+    }
+
+    @Test
+    void rescoringKeepsTheSavedDraftSeparateFromTheCurrentAction() {
+        var first = job("boss", "上海", "https://www.zhipin.com/job_detail/save.html");
+        first.setGreetingDraft("初始话术");
+        var stale = service.recordCandidate(first);
+        Long id = stale.getId();
+        var insights = withAi(new AiService(null, null) {
+            @Override public String sendRequest(String prompt) {
+                return "{\"greetingDraft\":\"诊断稿\",\"missingSkills\":\"差距\",\"interviewTips\":\"追问\"}";
+            }
+        });
+        insights.generateCandidateInsights(id, "初始话术");
+        service.updateCandidateGreeting(id, "手写稿", "诊断稿");
+        var scan = job("boss", "上海", first.getJobUrl());
+        scan.setScore(92);
+        scan.setGreetingDraft("本次扫描的话术");
+        var current = service.recordCandidate(scan);
+        assertEquals(id, current.getId());
+        assertTrue(service.markCandidateAction(current));
+        var saved = mapper.selectById(id);
+        assertEquals(92, saved.getScore());
+        assertEquals("手写稿", saved.getGreetingDraft());
+        assertEquals("本次扫描的话术", saved.getDeliveryTrace().greetingDraft());
+        service.updateCandidateGreeting(id, "", "手写稿");
+        service.recordCandidate(scan);
+        assertEquals("", mapper.selectById(id).getGreetingDraft());
+        assertEquals(1, mapper.updateById(stale));
+        var after = mapper.selectById(id);
+        assertEquals("", after.getGreetingDraft());
+        assertEquals("差距", after.getMissingSkills());
+        assertEquals("追问", after.getInterviewTips());
+        assertEquals(saved.getDeliveryTrace(), after.getDeliveryTrace());
     }
 
     @Test
@@ -268,7 +310,7 @@ class CandidatePoolTest {
         var totals = (Map<?, ?>) service.getAnalytics("all").get("totals");
         assertEquals(2, totals.get("scoreFailed"));
         assertEquals(70L, totals.get("avgScore"));
-        var edited = service.updateCandidateGreeting(invalid.getId(), "新的草稿");
+        var edited = service.updateCandidateGreeting(invalid.getId(), "新的草稿", "");
         assertEquals("SCORE_FAILED", edited.getDecision());
         assertEquals("新的草稿", edited.getGreetingDraft());
         assertEquals("旧版评分异常，请重新评分", edited.getRiskReason());
@@ -276,27 +318,242 @@ class CandidatePoolTest {
         assertEquals(88, mapper.selectById(invalid.getId()).getScore());
     }
 
+    private ResumeMatchService withAi(AiService ai) {
+        return new ResumeMatchService(mapper, null, ai, null, null, null, null, new ObjectMapper()) {
+            @Override public SelectedResume selectBestResumeForJob(String title, String jd, String keyword) {
+                return new SelectedResume("v1", "核对版", "合成的分析项目经验");
+            }
+        };
+    }
+
     @Test
-    void delayedInsightsCannotReplaceAUserEditOrChangeTheActionSnapshot() {
+    void staleWindowsCannotOverwriteTheSavedGreetingOrTriggerPaidRegeneration() throws Exception {
+        var first = job("boss", "上海", null);
+        first.setGreetingDraft("旧稿");
+        var id = service.recordCandidate(first).getId();
+        var path = "/api/match/candidates/" + id;
+        http.perform(put(path + "/greeting").contentType("application/json")
+                        .content("{\"expectedGreetingDraft\":\"旧稿\",\"greetingDraft\":\" 新稿 \"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.greetingDraft").value(" 新稿 "));
+        var saved = mapper.selectById(id);
+        for (String stale : List.of("旧稿", "新稿", "")) {
+            http.perform(put(path + "/greeting").contentType("application/json")
+                            .content("{\"expectedGreetingDraft\":\"" + stale + "\",\"greetingDraft\":\"覆盖\"}"))
+                    .andExpect(status().isConflict()).andExpect(jsonPath("$.success").value(false));
+        }
+        http.perform(put(path + "/greeting").contentType("application/json").content("{\"greetingDraft\":\"覆盖\"}"))
+                .andExpect(status().isBadRequest());
+        http.perform(post(path + "/insights").contentType("application/json").content("{\"expectedGreetingDraft\":\"旧稿\"}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.success").value(false));
+        assertEquals(saved, mapper.selectById(id));
+    }
+
+    @Test
+    void greetingRejectsOversizeOrMalformedInputWithoutReplacingTheText() throws Exception {
+        var row = service.recordCandidate(job("liepin", "杭州", null));
+        String path = "/api/match/candidates/" + row.getId() + "/greeting";
+        String exact = "文".repeat(598) + "🌱";
+        http.perform(put(path).contentType("application/json").content("{\"expectedGreetingDraft\":\"\",\"greetingDraft\":\"" + exact + "\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.greetingDraft").value(exact));
+        var original = mapper.selectById(row.getId());
+        String before = "{\"expectedGreetingDraft\":\"" + exact + "\"";
+        for (String bad : List.of(",\"greetingDraft\":\"" + "长".repeat(599) + "🌱\"",
+                "", ",\"greetingDraft\":null", ",\"greetingDraft\":42", ",\"greetingDraft\":[\"误传\"]")) {
+            http.perform(put(path).contentType("application/json").content(before + bad + "}"))
+                    .andExpect(status().isBadRequest()).andExpect(jsonPath("$.success").value(false));
+            var saved = mapper.selectById(row.getId());
+            assertEquals(exact, saved.getGreetingDraft());
+            assertEquals(original.getUpdatedAt(), saved.getUpdatedAt());
+        }
+        assertThrows(IllegalArgumentException.class, () -> service.updateCandidateGreeting(row.getId(), "长".repeat(601), exact));
+        assertThrows(IllegalArgumentException.class, () -> service.updateCandidateGreeting(row.getId(), null, exact));
+        http.perform(put(path).contentType("application/json").content(before + ",\"greetingDraft\":\"\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.greetingDraft").value(""));
+        assertEquals("", mapper.selectById(row.getId()).getGreetingDraft());
+    }
+
+    @Test
+    void invalidInsightsNeverBecomeSuccessOrOverwriteTheDraftAndSnapshot() throws Exception {
+        var input = job("boss", "上海", null);
+        input.setGreetingDraft("原始话术");
+        input.setMissingSkills("原始差距");
+        input.setInterviewTips("原始追问");
+        input.setResumeVersionId("original");
+        var row = service.recordCandidate(input);
+        service.markCandidateAction(row);
+        var before = mapper.selectById(row.getId());
+        var insights = withAi(new AiService(null, null) {
+            @Override public String sendRequest(String prompt) { return "合成异常内容-不应展示"; }
+        });
+        var client = MockMvcBuilders.standaloneSetup(new ResumeMatchController(insights, null)).build();
+        var response = client.perform(post("/api/match/candidates/{id}/insights", row.getId())
+                        .contentType("application/json").content("{\"expectedGreetingDraft\":\"原始话术\"}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.success").value(false))
+                .andReturn().getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+        assertFalse(response.contains("合成异常内容"));
+        assertTrue(response.contains("保留"));
+        var saved = mapper.selectById(row.getId());
+        assertEquals("原始话术", saved.getGreetingDraft());
+        assertEquals("原始差距", saved.getMissingSkills());
+        assertEquals("原始追问", saved.getInterviewTips());
+        assertEquals("original", saved.getResumeVersionId());
+        assertEquals(before.getDeliveryTrace(), saved.getDeliveryTrace());
+        assertEquals(before.getUpdatedAt(), saved.getUpdatedAt());
+    }
+
+    @Test
+    void invisibleInsightsLeaveTheEntireSavedCandidateUnchanged() {
+        var input = job("boss", "上海", null);
+        input.setGreetingDraft("手写稿");
+        input.setMissingSkills("原差距");
+        input.setInterviewTips("原追问");
+        var id = service.recordCandidate(input).getId();
+        var before = mapper.selectById(id);
+        var insights = withAi(new AiService(null, null) {
+            @Override public String sendRequest(String prompt) {
+                return "{\"greetingDraft\":\"\u00a0\ufeff\",\"missingSkills\":\"差距\",\"interviewTips\":\"追问\"}";
+            }
+        });
+        assertThrows(IllegalStateException.class, () -> insights.generateCandidateInsights(id, "手写稿"));
+        assertEquals(before, mapper.selectById(id));
+    }
+
+    @Test
+    void providerErrorsKeepTheEditAndDoNotExposeProviderDetails() throws Exception {
+        var row = service.recordCandidate(job("51job", "苏州", null));
+        service.updateCandidateGreeting(row.getId(), "手写稿", "");
+        var insights = withAi(new AiService(null, null) {
+            @Override public String sendRequest(String prompt) { throw new IllegalStateException("合成上游异常详情"); }
+        });
+        var client = MockMvcBuilders.standaloneSetup(new ResumeMatchController(insights, null)).build();
+        client.perform(post("/api/match/candidates/{id}/insights", row.getId())
+                        .contentType("application/json").content("{\"expectedGreetingDraft\":\"手写稿\"}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.message").value("AI 诊断请求失败，已保留原稿。请检查模型配置后重试。"));
+        assertEquals("手写稿", mapper.selectById(row.getId()).getGreetingDraft());
+    }
+
+    @Test
+    void matchingAndInsightsUseAllThreeResumeSectionsButNotContactFields() {
+        var version = new ResumeImportData.Version("v1", "数据方向", Map.of(
+                "fullName", "合成求职者", "email", "test@example.invalid", "phone", "合成号码",
+                "summary", "概".repeat(1200), "skills", "技".repeat(400),
+                "evidence", "项目核验" + "项".repeat(3596), "experience", "工作核验" + "工".repeat(3596),
+                "education", "教育核验" + "教".repeat(996)), 1L);
+        var store = mock(ResumeImportStore.class);
+        when(store.findConfirmedVersionById("v1")).thenReturn(Optional.of(version));
+        var config = mock(ConfigService.class);
+        when(config.getConfigValue(ResumeMatchService.KEY_RESUME_VERSION_ID)).thenReturn("v1");
+        var ai = mock(AiService.class);
+        when(ai.sendRequest(anyString())).thenReturn(
+                "{\"score\":90,\"matchedEvidence\":\"项目\",\"riskReason\":\"无\"}",
+                "{\"greetingDraft\":\"合成草稿\",\"missingSkills\":\"SQL\",\"interviewTips\":\"准备项目\"}");
+        var match = new ResumeMatchService(mapper, config, ai, null, null, null, null, new ObjectMapper());
+        ReflectionTestUtils.setField(match, "resumeImportStore", store);
+        String text = match.getEffectiveResumeText();
+        for (var key : List.of("evidence", "experience", "education")) assertTrue(text.contains(version.fields().get(key)));
+        assertEquals(90, JobRelevanceFilter.evaluateAiScore(ai, text, "合成企业", "数据分析师", "",
+                "面向业务团队进行数据分析与 SQL 建模", "数据分析", 70).score());
+        var job = job("boss", "合成城市", null);
+        job.setResumeVersionId("v1");
+        match.generateCandidateInsights(service.recordCandidate(job).getId(), "");
+        var prompts = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(ai, times(2)).sendRequest(prompts.capture());
+        for (String prompt : prompts.getAllValues()) {
+            for (var marker : List.of("工作核验", "项目核验", "教育核验")) assertTrue(prompt.contains(marker), marker);
+            for (var key : List.of("fullName", "email", "phone")) assertFalse(prompt.contains(version.fields().get(key)));
+        }
+        var diagnosis = prompts.getValue();
+        String excerpt = diagnosis.substring(diagnosis.indexOf("目标岗位版本："), diagnosis.indexOf("【目标岗位】")).strip();
+        assertTrue(excerpt.length() <= 2200, "诊断仍须遵守原有简历篇幅预算");
+    }
+
+    @Test
+    void workHistoryIsNotCopiedToTheSharedIntroductionOrUnrelatedAiTools() {
+        var version = new ResumeImportData.Version("v1", "分析方向",
+                Map.of("evidence", "公开项目", "experience", "仅匹配与诊断使用", "fullName", "合成姓名"), 1L);
+        var store = mock(ResumeImportStore.class);
+        when(store.recentConfirmedVersions()).thenReturn(List.of(new ResumeImportStore.VersionReference(
+                "source", "v1", "分析方向", 1L)));
+        when(store.findConfirmedVersionById("v1")).thenReturn(Optional.of(version));
+        var config = mock(ConfigService.class);
+        when(config.getConfigValue(ResumeMatchService.KEY_RESUME_VERSION_ID)).thenReturn("v1");
+        var ai = mock(AiService.class);
+        when(ai.sendRequest(anyString())).thenReturn("{}");
+        var match = new ResumeMatchService(mapper, config, ai, null, null, null, null, new ObjectMapper());
+        ReflectionTestUtils.setField(match, "resumeImportStore", store);
+        assertTrue(match.selectBestResumeForJob("分析师", "SQL", "").text().contains("仅匹配与诊断使用"));
+        match.updateProfile("v1", null);
+        match.recommendFilters("v1");
+        match.recommendFilters(null);
+        new CareerCopilotService(ai, match).draftHrReplies(null, "示例公司", "分析师", "", "何时面试？", "");
+        var texts = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(ai).saveOrUpdateAiConfig(texts.capture(), isNull());
+        verify(ai, times(3)).sendRequest(texts.capture());
+        for (var text : texts.getAllValues()) {
+            assertTrue(text.contains("公开项目"));
+            assertFalse(text.contains("仅匹配与诊断使用"));
+            assertFalse(text.contains("合成姓名"));
+        }
+    }
+
+    @Test
+    void longRoutedWorkHistoryCanUseTheBudgetLeftByShortSections() {
+        var version = new ResumeImportData.Version("v1", "分析方向", Map.of("education", "合成学历",
+                "experience", "工".repeat(1800) + "关键工作成果" + "续".repeat(1200)), 1L);
+        var store = mock(ResumeImportStore.class);
+        when(store.recentConfirmedVersions()).thenReturn(List.of(new ResumeImportStore.VersionReference(
+                "source", "v1", "分析方向", 1L)));
+        when(store.findConfirmedVersionById("v1")).thenReturn(Optional.of(version));
+        var ai = mock(AiService.class);
+        when(ai.sendRequest(anyString())).thenReturn(
+                "{\"greetingDraft\":\"合成草稿\",\"missingSkills\":\"SQL\",\"interviewTips\":\"准备项目\"}");
+        var match = new ResumeMatchService(mapper, mock(ConfigService.class), ai, null, null, null, null, new ObjectMapper());
+        ReflectionTestUtils.setField(match, "resumeImportStore", store);
+        var row = service.recordCandidate(job("51job", "南京", null));
+        assertEquals("v1", match.generateCandidateInsights(row.getId(), "").getResumeVersionId());
+        verify(ai).sendRequest(argThat(prompt -> prompt.contains("关键工作成果") && prompt.contains("合成学历")
+                && !prompt.contains("续".repeat(1200))));
+    }
+
+    @Test
+    void newerDraftWrittenBeforeTheInsightResponseIsNotReportedAsOurGeneration() throws Exception {
+        Long id = service.recordCandidate(job("boss", "深圳", null)).getId();
+        var ai = mock(AiService.class);
+        when(ai.sendRequest(anyString())).thenReturn(
+                "{\"greetingDraft\":\"模型原稿\",\"missingSkills\":\"SQL\",\"interviewTips\":\"准备项目\"}");
+        var insights = spy(withAi(ai));
+        doCallRealMethod().doAnswer(call -> {
+            service.updateCandidateGreeting(id, "另一窗口更新", "模型原稿");
+            return call.callRealMethod();
+        }).when(insights).findCandidateById(id);
+        MockMvcBuilders.standaloneSetup(new ResumeMatchController(insights, null)).build()
+                .perform(post("/api/match/candidates/{id}/insights", id).contentType("application/json")
+                        .content("{\"expectedGreetingDraft\":\"\"}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.success").value(false));
+        assertEquals("另一窗口更新", mapper.selectById(id).getGreetingDraft());
+    }
+
+    @Test
+    void delayedInsightsCannotReplaceAUserEditOrChangeTheActionSnapshot() throws Exception {
         var row = service.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/321.html"));
         Long id = row.getId();
         var ai = new AiService(null, null) {
             private int calls;
             @Override public String sendRequest(String prompt) {
-                if (++calls == 2) service.updateCandidateGreeting(id, "人工修订");
+                if (++calls == 2) service.updateCandidateGreeting(id, "人工修订", "合成草稿");
                 return "{\"greetingDraft\":\"合成草稿\",\"missingSkills\":\"SQL\",\"interviewTips\":\"准备项目\"}";
             }
         };
-        var insights = new ResumeMatchService(mapper, null, ai, null, null, null, null, new ObjectMapper()) {
-            @Override public SelectedResume selectBestResumeForJob(String title, String jd, String keyword) {
-                return new SelectedResume("v1", "核对版", "合成的分析项目经验");
-            }
-        };
-        var first = insights.generateCandidateInsights(id);
+        var insights = withAi(ai);
+        var first = insights.generateCandidateInsights(id, "");
         assertEquals("合成草稿", first.getGreetingDraft());
         assertEquals("v1", first.getResumeVersionId());
         service.markCandidateAction(first);
-        assertThrows(IllegalStateException.class, () -> insights.generateCandidateInsights(id));
+        MockMvcBuilders.standaloneSetup(new ResumeMatchController(insights, null)).build()
+                .perform(post("/api/match/candidates/{id}/insights", id).contentType("application/json")
+                        .content("{\"expectedGreetingDraft\":\"合成草稿\"}"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.success").value(false));
         var saved = mapper.selectById(id);
         assertEquals("人工修订", saved.getGreetingDraft());
         assertEquals("合成草稿", saved.getDeliveryTrace().greetingDraft());

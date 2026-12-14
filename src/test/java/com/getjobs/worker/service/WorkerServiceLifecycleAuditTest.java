@@ -19,6 +19,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.*;
@@ -47,6 +48,59 @@ class WorkerServiceLifecycleAuditTest {
     }
 
     @Test
+    void allPlatformsReleaseCancelledRunsWithoutBrowserOrNotificationSideEffects() {
+        var browser = mock(PlaywrightManager.class);
+        var cfg = mock(ConfigService.class);
+        var pool = mock(ResumeMatchService.class);
+        var notify = mock(NotificationService.class);
+        var gate = new JobStartGate();
+        List<JobPlatformService> workers = List.of(
+                new BossJobService(browser, cfg, notify, pool, null, gate),
+                new Job51JobService(browser, null, cfg, pool, notify, gate),
+                new LiepinJobService(browser, cfg, pool, notify, null, gate),
+                new ZhilianJobService(browser, null, cfg, pool, notify, gate));
+        for (var worker : workers) {
+            var progress = new ArrayList<JobProgressMessage>();
+            assertEquals(0, worker.executeSelectedDelivery(List.of(new JobMatchCandidateEntity()), progress::add, () -> true));
+            assertFalse(worker.isRunning());
+            assertEquals(0, worker.executeDeliveryWithOptions(false, 1, null, progress::add, () -> true));
+            assertFalse(worker.isRunning());
+            assertEquals(0, worker.executeDeliveryWithOptions(true, null, 5, progress::add, () -> true));
+            assertFalse(worker.isRunning());
+            assertTrue(progress.isEmpty(), worker.getPlatformName());
+        }
+        assertTrue(gate.closeIfIdle(() -> workers.stream().anyMatch(JobPlatformService::isRunning)));
+        for (var worker : workers) {
+            var blocked = new ArrayList<JobProgressMessage>();
+            assertEquals(0, worker.executeSelectedDelivery(List.of(new JobMatchCandidateEntity()), blocked::add));
+            assertEquals(0, worker.executeDeliveryWithOptions(true, null, 5, blocked::add));
+            assertFalse(worker.isRunning());
+            assertEquals(2, blocked.size(), worker.getPlatformName());
+        }
+        verifyNoInteractions(browser, cfg, pool, notify);
+    }
+
+    @Test
+    void cancellationWhileWaitingForTheBrowserPreventsThePlatformAction() {
+        var browser = readyManager("liepin", mock(Page.class));
+        var cancelled = new AtomicBoolean();
+        doAnswer(inv -> {
+            cancelled.set(true);
+            return inv.<Callable<?>>getArgument(0).call();
+        }).when(browser).callOnPlaywright(any());
+        var pool = mock(ResumeMatchService.class);
+        var platform = mock(Liepin.class);
+        var worker = new LiepinJobService(browser, mock(ConfigService.class), pool,
+                mock(NotificationService.class), providerOf(platform), new JobStartGate());
+        assertEquals(0, worker.executeSelectedDelivery(List.of(new JobMatchCandidateEntity()), m -> {}, cancelled::get));
+        assertTrue(cancelled.get());
+        assertFalse(worker.isRunning());
+        verify(platform, never()).deliverCandidates(anyList());
+        verify(browser).resumeLiepinMonitoring();
+        verifyNoInteractions(pool);
+    }
+
+    @Test
     void liepinServiceEmitsLifecycleNotificationsOnlyOnNonScanDeliveries() {
         Page page = mock(Page.class);
         PlaywrightManager pm = readyManager("liepin", page);
@@ -58,7 +112,7 @@ class WorkerServiceLifecycleAuditTest {
         Liepin liepin = mock(Liepin.class);
         when(liepin.execute()).thenReturn(2);
 
-        LiepinJobService svc = new LiepinJobService(pm, cfg, rms, notify, providerOf(liepin));
+        LiepinJobService svc = new LiepinJobService(pm, cfg, rms, notify, providerOf(liepin), new JobStartGate());
         List<JobProgressMessage> progress = new ArrayList<>();
 
         int sent = svc.executeDeliveryWithLimit(5, progress::add);
@@ -85,7 +139,7 @@ class WorkerServiceLifecycleAuditTest {
         Job51 job51 = mock(Job51.class);
         when(job51.deliverCandidates(anyList())).thenReturn(1);
 
-        Job51JobService s51 = new Job51JobService(pm51, providerOf(job51), cfg51, rms51, notify51);
+        Job51JobService s51 = new Job51JobService(pm51, providerOf(job51), cfg51, rms51, notify51, new JobStartGate());
         JobMatchCandidateEntity c51 = new JobMatchCandidateEntity();
         c51.setId(1L);
         assertEquals(1, s51.executeSelectedDelivery(List.of(c51), m -> {}));
@@ -102,7 +156,7 @@ class WorkerServiceLifecycleAuditTest {
         ZhiLian zhilian = mock(ZhiLian.class);
         when(zhilian.deliverCandidates(anyList())).thenReturn(1);
 
-        ZhilianJobService sz = new ZhilianJobService(pmz, providerOf(zhilian), cfgz, rmsz, notifyz);
+        ZhilianJobService sz = new ZhilianJobService(pmz, providerOf(zhilian), cfgz, rmsz, notifyz, new JobStartGate());
         JobMatchCandidateEntity cz = new JobMatchCandidateEntity();
         cz.setId(2L);
         assertEquals(1, sz.executeSelectedDelivery(List.of(cz), m -> {}));

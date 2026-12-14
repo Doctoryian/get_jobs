@@ -17,6 +17,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -36,6 +37,7 @@ public class BossJobService implements JobPlatformService {
     private final ObjectProvider<Boss> bossProvider;
 
     // 原子任务运行状态 + 代次编号（防止并发双启动与看门狗 ABA 误清）
+    private final JobStartGate jobStartGate;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong runSequence = new AtomicLong(0L);
     // 停止标志
@@ -51,23 +53,27 @@ public class BossJobService implements JobPlatformService {
     /**
      * 执行 Boss 抓岗打分预览或带定量上限的投递任务，返回本次达标/投递数量。
      */
+    @Override
     public int executeDeliveryWithOptions(
             boolean scanOnly,
             Integer maxPerRun,
             Integer scanMaxPerKeyword,
-            Consumer<JobProgressMessage> progressCallback
+            Consumer<JobProgressMessage> progressCallback,
+            BooleanSupplier cancelled
     ) {
-        if (!running.compareAndSet(false, true)) {
-            progressCallback.accept(JobProgressMessage.warning(PLATFORM, "任务已在运行中"));
+        if (!jobStartGate.tryStart(running)) {
+            progressCallback.accept(JobProgressMessage.warning(PLATFORM, jobStartGate.isClosed() ? "工作台正在退出" : "任务已在运行中"));
             return 0;
         }
         final long currentRunId = runSequence.incrementAndGet();
         shouldStop = false;
+        BooleanSupplier stopped = () -> cancelled.getAsBoolean() || shouldStop() || runSequence.get() != currentRunId;
         runningSince = System.currentTimeMillis();
         boolean monitoringPaused = false;
         int countResult = 0;
 
         try {
+            if (stopped.getAsBoolean()) return 0;
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensureReady();
 
@@ -112,10 +118,10 @@ public class BossJobService implements JobPlatformService {
             boss.setScanMaxJobsPerKeyword(scanMaxPerKeyword);
             boss.setMaxPerRunOverride(maxPerRun);
             boss.setProgressCallback(bossCallback);
-            boss.setShouldStopCallback(this::shouldStop);
+            boss.setShouldStopCallback(stopped::getAsBoolean);
             boss.prepare();
 
-            countResult = playwrightManager.callOnPlaywright(boss::execute);
+            countResult = playwrightManager.callOnPlaywright(() -> stopped.getAsBoolean() ? 0 : boss.execute());
 
             if (scanOnly) {
                 progressCallback.accept(JobProgressMessage.success(PLATFORM,
@@ -139,9 +145,9 @@ public class BossJobService implements JobPlatformService {
             return countResult;
         } finally {
             if (runSequence.get() == currentRunId) {
-                running.set(false);
                 shouldStop = false;
                 runningSince = 0L;
+                running.set(false);
             }
             if (monitoringPaused) {
                 try {
@@ -154,25 +160,29 @@ public class BossJobService implements JobPlatformService {
     /**
      * 精准投递用户在候选预览列表中勾选的高分 Boss 岗位。
      */
+    @Override
     public int executeSelectedDelivery(
             java.util.List<JobMatchCandidateEntity> candidates,
-            Consumer<JobProgressMessage> progressCallback
+            Consumer<JobProgressMessage> progressCallback,
+            BooleanSupplier cancelled
     ) {
         if (candidates == null || candidates.isEmpty()) {
             progressCallback.accept(JobProgressMessage.warning(PLATFORM, "未选择可投递岗位"));
             return 0;
         }
-        if (!running.compareAndSet(false, true)) {
-            progressCallback.accept(JobProgressMessage.warning(PLATFORM, "任务已在运行中"));
+        if (!jobStartGate.tryStart(running)) {
+            progressCallback.accept(JobProgressMessage.warning(PLATFORM, jobStartGate.isClosed() ? "工作台正在退出" : "任务已在运行中"));
             return 0;
         }
         final long currentRunId = runSequence.incrementAndGet();
         shouldStop = false;
+        BooleanSupplier stopped = () -> cancelled.getAsBoolean() || shouldStop() || runSequence.get() != currentRunId;
         runningSince = System.currentTimeMillis();
         boolean monitoringPaused = false;
         int deliveredCount = 0;
 
         try {
+            if (stopped.getAsBoolean()) return 0;
             playwrightManager.ensureReady();
             Page page = playwrightManager.getBossPage();
             if (page == null || !playwrightManager.isLoggedIn(PLATFORM)) {
@@ -197,10 +207,10 @@ public class BossJobService implements JobPlatformService {
             boss.setPage(page);
             boss.setConfig(config);
             boss.setProgressCallback(bossCallback);
-            boss.setShouldStopCallback(this::shouldStop);
+            boss.setShouldStopCallback(stopped::getAsBoolean);
             boss.prepare();
 
-            deliveredCount = playwrightManager.callOnPlaywright(() -> boss.deliverCandidates(candidates));
+            deliveredCount = playwrightManager.callOnPlaywright(() -> stopped.getAsBoolean() ? 0 : boss.deliverCandidates(candidates));
             if (deliveredCount > 0) {
                 resumeMatchService.incrementTodayDeliveredCount(deliveredCount);
             }
@@ -214,9 +224,9 @@ public class BossJobService implements JobPlatformService {
             return deliveredCount;
         } finally {
             if (runSequence.get() == currentRunId) {
-                running.set(false);
                 shouldStop = false;
                 runningSince = 0L;
+                running.set(false);
             }
             if (monitoringPaused) {
                 try {

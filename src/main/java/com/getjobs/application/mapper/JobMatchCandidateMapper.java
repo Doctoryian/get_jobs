@@ -152,6 +152,13 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
                             @Param("clicked") JobMatchCandidateEntity.DeliveryTrace clicked,
                             @Param("reported") JobMatchCandidateEntity.DeliveryTrace reported);
 
+    @Update("""
+            UPDATE gj_job_match_candidate SET greeting_draft = #{draft}, updated_at = #{now}
+            WHERE id = #{id} AND COALESCE(greeting_draft, '') = #{expected}
+            """)
+    int saveGreeting(@Param("id") long id, @Param("draft") String draft,
+                     @Param("expected") String expected, @Param("now") LocalDateTime now);
+
     // 生成诊断期间可能发生重扫、换简历或用户手改草稿，不能用旧对象整行回写。
     @Update("""
             UPDATE gj_job_match_candidate

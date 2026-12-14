@@ -5,10 +5,10 @@ import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.application.service.ScheduledDeliveryService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -141,13 +141,21 @@ public class ResumeMatchController {
         }
     }
 
+    private static String expectedDraft(Map<String, Object> body) {
+        if (body == null || !(body.get("expectedGreetingDraft") instanceof String draft)) {
+            throw new IllegalArgumentException("缺少编辑前的开场白，请刷新候选池后核对。");
+        }
+        return draft;
+    }
+
     @PostMapping("/candidates/{id}/insights")
-    public ResponseEntity<Map<String, Object>> generateCandidateInsights(@PathVariable("id") Long id) {
+    public ResponseEntity<Map<String, Object>> generateCandidateInsights(
+            @PathVariable("id") Long id, @RequestBody(required = false) Map<String, Object> body) {
         try {
-            JobMatchCandidateEntity updated = resumeMatchService.generateCandidateInsights(id);
+            JobMatchCandidateEntity updated = resumeMatchService.generateCandidateInsights(id, expectedDraft(body));
             return ResponseEntity.ok(Map.of("success", true, "data", updated));
         } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of(
+            return ResponseEntity.status(e instanceof OptimisticLockingFailureException ? 409 : 400).body(Map.of(
                     "success", false,
                     "message", e.getMessage() != null ? e.getMessage() : "生成 AI 深度诊断失败"
             ));
@@ -160,12 +168,13 @@ public class ResumeMatchController {
             @RequestBody Map<String, Object> body
     ) {
         try {
-            String greeting = body != null && body.get("greetingDraft") != null
-                    ? String.valueOf(body.get("greetingDraft")) : "";
-            JobMatchCandidateEntity updated = resumeMatchService.updateCandidateGreeting(id, greeting);
+            if (body == null || !(body.get("greetingDraft") instanceof String greeting)) {
+                throw new IllegalArgumentException("开场白必须是文本，已保留原稿。");
+            }
+            JobMatchCandidateEntity updated = resumeMatchService.updateCandidateGreeting(id, greeting, expectedDraft(body));
             return ResponseEntity.ok(Map.of("success", true, "data", updated));
         } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of(
+            return ResponseEntity.status(e instanceof OptimisticLockingFailureException ? 409 : 400).body(Map.of(
                     "success", false,
                     "message", e.getMessage() != null ? e.getMessage() : "保存定制开场白失败"
             ));
@@ -176,23 +185,34 @@ public class ResumeMatchController {
     @PostMapping("/deliver-selected")
     public ResponseEntity<Map<String, Object>> deliverSelectedAcrossPlatforms(@RequestBody Map<String, Object> body) {
         try {
-            List<Long> ids = new ArrayList<>();
-            if (body != null && body.get("candidateIds") instanceof List<?> raw) {
-                for (Object o : raw) {
-                    if (o instanceof Number n) ids.add(n.longValue());
-                    else if (o != null) {
-                        try { ids.add(Long.parseLong(o.toString().trim())); } catch (NumberFormatException ignored) {}
-                    }
-                }
+            if (body == null || !(body.get("candidateIds") instanceof List<?> raw)
+                    || !(body.get("expectedGreetings") instanceof Map<?, ?> expected)) {
+                throw new IllegalArgumentException("缺少所选岗位的开场白，请刷新候选池后重新勾选。");
             }
-            Map<String, Object> res = scheduledDeliveryService.startSelectedBatchDelivery(ids, null);
+            Map<Long, String> drafts = new LinkedHashMap<>();
+            for (Object value : raw) {
+                long id;
+                try {
+                    id = Long.parseLong(String.valueOf(value).trim());
+                } catch (NumberFormatException invalid) {
+                    throw new IllegalArgumentException("候选岗位编号无效，请刷新后重新勾选。", invalid);
+                }
+                if (id <= 0 || !(expected.get(Long.toString(id)) instanceof String draft)) {
+                    throw new IllegalArgumentException("所选岗位或开场白不完整，请刷新后重新勾选。");
+                }
+                drafts.put(id, draft);
+            }
+            if (expected.size() != drafts.size()) {
+                throw new IllegalArgumentException("开场白与所选岗位不一致，请刷新后重新勾选。");
+            }
+            Map<String, Object> res = scheduledDeliveryService.startSelectedBatchDelivery(drafts, null);
             return ResponseEntity.ok(Map.of(
                     "success", true,
                     "data", res,
                     "message", "定向任务已受理 " + res.get("accepted") + " 个岗位，跳过 " + res.get("skipped") + " 个。请在原平台核实结果。"
             ));
         } catch (Exception e) {
-            return ResponseEntity.badRequest().body(Map.of(
+            return ResponseEntity.status(e instanceof OptimisticLockingFailureException ? 409 : 400).body(Map.of(
                     "success", false,
                     "message", e.getMessage() != null ? e.getMessage() : "启动跨平台定向投递失败"
             ));

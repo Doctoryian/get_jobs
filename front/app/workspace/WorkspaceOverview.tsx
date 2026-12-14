@@ -3,7 +3,7 @@ import Link from 'next/link'
 import { ArrowRight, Bot, BriefcaseBusiness, CalendarClock, FileText, PlayCircle, Radar, Settings2, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { applicationWorklist, nextApplicationWorklistGroup } from '@/lib/application-worklist'
-import { interviewAgenda, jobQueue, manualUnscheduledFollowUps, todayFollowUps, type TodayFollowUpAction, type TodayFollowUpReason } from '@/lib/workspace'
+import { interviewAgenda, todayFollowUps, type TodayFollowUpAction, type TodayFollowUpReason } from '@/lib/workspace'
 import { ApplicationWorklist, type WorklistNavigation } from './ApplicationWorklist'
 import { GlobalStrategyCenter } from './GlobalStrategyCenter'
 import { InterviewReminders } from './InterviewFollowUp'
@@ -57,22 +57,22 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
   const worklist = useRef<WorklistNavigation>(null)
   const suggested = nextApplicationWorklistGroup(board)
   const group = suggested === 'prepare' && !resumes.length ? undefined : suggested
-  const due = jobQueue(jobs, today).length
-  const agenda = interviewAgenda(jobs, today)
-  const interviewCount = agenda.upcoming.length + agenda.awaiting.length + agenda.overdue.length
-  const unscheduled = useMemo(() => manualUnscheduledFollowUps(data.manualActions ?? [], jobs, today).length,
-    [data.manualActions, jobs, today])
   const followUps = useMemo(() => todayFollowUps(data, today), [data, today])
-  const scheduleAgenda = useMemo(() => ({
+  const due = followUps.filter(item => item.action === 'follow-up').length
+  const unscheduled = followUps.filter(item => item.action === 'schedule').length
+  const agenda = interviewAgenda(jobs, today)
+  const scheduleAgenda = {
     upcoming: agenda.upcoming,
     awaiting: agenda.awaiting.filter(({ round }) => !!round.followUp && round.followUp > today),
     overdue: [],
-  }), [agenda.awaiting, agenda.upcoming, today])
+  }
+  const pendingRounds = followUps.reduce((count, item) => count + item.reasons.filter(r => r.roundId).length, 0)
+  const futureRounds = scheduleAgenda.upcoming.length + scheduleAgenda.awaiting.length
+  const interviewCount = pendingRounds + futureRounds
 
   const breakdown = [
     due > 0 ? `${due} 条到期或逾期` : '',
-    (agenda.overdue.length + agenda.awaiting.filter(({ round }) => !round.followUp || round.followUp <= today).length) > 0
-      ? `${agenda.overdue.length + agenda.awaiting.filter(({ round }) => !round.followUp || round.followUp <= today).length} 项面试待更新或待回复` : '',
+    pendingRounds > 0 ? `${pendingRounds} 项面试待更新或待回复` : '',
     unscheduled > 0 ? `${unscheduled} 条已投未设日期` : '',
   ].filter(Boolean)
 
@@ -91,7 +91,8 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
         ? {
             title: followUps.length > 0 ? '先处理今日必跟进与面试' : '先看看近期面试日程',
             summary: breakdown.length > 0
-              ? `共 ${followUps.length} 个岗位需要跟进（${breakdown.join('，')}）；另有 ${agenda.upcoming.length} 场近期面试日程。`
+              ? `共 ${followUps.length} 个岗位需要跟进（${breakdown.join('，')}）。` +
+                (futureRounds ? `另有 ${futureRounds} 项面试或回访日程。` : '')
               : `本机有 ${interviewCount} 项面试安排或待回复。`,
             action: '查看求职进度',
           }
@@ -161,8 +162,8 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
                 {job.title} · {job.company}
               </button>
               <div className="ws-followup-reasons">
-                {reasons.map((reason, idx) => (
-                  <span key={`${reason.kind}-${idx}`} className={`ws-pill ${reasonTone(reason)}`}>{reason.label}</span>
+                {reasons.map(reason => (
+                  <span key={`${reason.kind}:${reason.roundId ?? ''}`} className={`ws-pill ${reasonTone(reason)}`}>{reason.label}</span>
                 ))}
               </div>
               {details.length > 0 && <p className="ws-followup-sub">下一步：{details.join('；')}</p>}

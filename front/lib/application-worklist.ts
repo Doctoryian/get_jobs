@@ -43,8 +43,9 @@ export function applicationWorklist(data: Pick<Workspace, 'jobs' | 'resumes' | '
     const record = confirmed.get(job.id)
     if (record) { board.confirmed.push({ state: 'confirmed', job, record }); continue }
     if (job.stage !== 'saved' || !isUnreviewedOpportunity(job, undefined)) continue
-    if (rejectedRoles(job).length > 0) continue
     const signal = jobApplicationSignal(job, signals.get(job.id))
+    // A rejection elsewhere blocks a new application, not verification of this job's own record.
+    if (!signal && !futureApplications.has(job.id) && rejectedRoles(job).length > 0) continue
     const reason: VerificationReason | undefined = signal && signal !== 'confirmed' ? signal
       : futureApplications.has(job.id) ? 'date' : clues(job).length ? 'similar' : undefined
     if (reason) { board.verify.push({ state: 'verify', job, reason }); continue }

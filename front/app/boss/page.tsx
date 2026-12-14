@@ -76,6 +76,20 @@ interface ResumeImageInfo {
   previewUrl?: string
 }
 
+// 解析括号列表字符串为数组，如 "[a,b]" 或 "a,b"
+function parseListString(raw?: string): string[] {
+  if (!raw) return []
+  let s = raw.trim()
+  if (s.startsWith('[') && s.endsWith(']')) {
+    s = s.slice(1, -1)
+  }
+  if (!s) return []
+  return s
+    .split(',')
+    .map(v => v.trim().replace(/^"|"$/g, ''))
+    .filter(v => v.length > 0)
+}
+
 export default function BossPage() {
   const [config, setConfig] = useState<BossConfig>({
     keywords: '',
@@ -151,21 +165,20 @@ export default function BossPage() {
     }
   }, [showResumePreview])
 
-  const syncDeliveryStatus = async () => {
+  const syncDeliveryStatus = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE}/api/boss/status`, { cache: 'no-store' })
-      if (!response.ok) return
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json()
       if (typeof data?.isRunning === 'boolean') {
         setIsDelivering(data.isRunning)
       }
-    } catch {
-      // ignore transient polling errors
+    } catch (error) {
+      console.warn('[Boss] 投递状态刷新失败，保留上次状态', error)
     }
-  }
+  }, [])
 
   useEffect(() => {
-    fetchAllData()
     void syncDeliveryStatus()
     const onFocus = () => { void syncDeliveryStatus() }
     window.addEventListener('focus', onFocus)
@@ -222,8 +235,7 @@ export default function BossPage() {
       window.removeEventListener('focus', onFocus)
       client.close()
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [])
+  }, [syncDeliveryStatus])
 
   useEffect(() => {
     if (!isDelivering) return
@@ -231,16 +243,12 @@ export default function BossPage() {
       void syncDeliveryStatus()
     }, 4000)
     return () => window.clearInterval(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDelivering])
+  }, [isDelivering, syncDeliveryStatus])
 
-  const fetchAllData = async () => {
+  const fetchAllData = useCallback(async () => {
     try {
       const response = await fetch(`${API_BASE}/api/boss/config`)
       const data = await response.json()
-
-      console.log('Fetched data:', data)
-      console.log('Blacklist:', data.blacklist)
 
       const fetchedResumeImage: ResumeImageInfo = data.resumeImage?.exists
         ? data.resumeImage
@@ -403,7 +411,6 @@ export default function BossPage() {
           ...item,
           type: item.type === 'boss' ? 'company' : item.type
         }))
-        console.log('Normalized blacklist:', normalizedBlacklist)
         setBlacklist(normalizedBlacklist)
       }
     } catch (error) {
@@ -411,21 +418,11 @@ export default function BossPage() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
-  // 工具：解析括号列表字符串为数组，如 "[a,b]" 或 "a,b"
-  const parseListString = (raw?: string): string[] => {
-    if (!raw) return []
-    let s = raw.trim()
-    if (s.startsWith('[') && s.endsWith(']')) {
-      s = s.slice(1, -1)
-    }
-    if (!s) return []
-    return s
-      .split(',')
-      .map(v => v.trim().replace(/^"|"$/g, ''))
-      .filter(v => v.length > 0)
-  }
+  useEffect(() => {
+    void fetchAllData()
+  }, [fetchAllData])
 
   // 工具：将数组转为括号列表字符串
   const toBracketList = (list: string[]): string => {
@@ -1418,6 +1415,7 @@ function MultiSelect({
   useEffect(() => {
     if (open) {
       updatePosition()
+      dropdownRef.current?.querySelector('button')?.focus({ preventScroll: true })
       // 监听滚动和窗口大小变化，更新位置
       const handleUpdate = () => updatePosition()
       window.addEventListener('scroll', handleUpdate, true)
@@ -1446,17 +1444,15 @@ function MultiSelect({
     const handleEscape = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         setOpen(false)
+        buttonRef.current?.focus()
         onClose?.()
       }
     }
 
-    const timer = window.setTimeout(() => {
-      document.addEventListener('mousedown', handleOutsideClick)
-      document.addEventListener('keydown', handleEscape)
-    }, 0)
+    document.addEventListener('mousedown', handleOutsideClick)
+    document.addEventListener('keydown', handleEscape)
 
     return () => {
-      window.clearTimeout(timer)
       document.removeEventListener('mousedown', handleOutsideClick)
       document.removeEventListener('keydown', handleEscape)
     }
@@ -1479,6 +1475,7 @@ function MultiSelect({
       <button
         ref={buttonRef}
         type="button"
+        aria-expanded={open}
         onClick={() => { const next = !open; setOpen(next); if (!next) onClose?.() }}
         className="flex h-10 w-full cursor-pointer items-center justify-between gap-2 rounded-lg border border-input bg-card px-3 py-2 text-left text-sm text-foreground shadow-[var(--shadow-xs)] transition-colors duration-150 hover:border-foreground/30 focus-visible:outline-none focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/20"
       >
@@ -1512,22 +1509,24 @@ function MultiSelect({
             {options.map((opt) => {
               const checked = selected.includes(opt.code)
               return (
-                <div
+                <button
                   key={opt.id}
+                  type="button"
+                  aria-pressed={checked}
                   className={`group flex cursor-pointer items-center justify-between gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${checked ? 'bg-accent font-medium text-accent-foreground' : 'text-popover-foreground hover:bg-muted'}`}
                   onClick={() => toggle(opt.code)}
                 >
                   <span className="flex min-w-0 items-center gap-2.5">
                     <span className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${checked ? 'border-primary bg-primary text-primary-foreground' : 'border-input bg-card'}`}>
                       {checked && (
-                        <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
+                        <svg aria-hidden="true" className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
                           <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
                         </svg>
                       )}
                     </span>
                     <span className="truncate">{opt.name}</span>
                   </span>
-                </div>
+                </button>
               )
             })}
           </div>

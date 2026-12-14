@@ -256,13 +256,23 @@ def follow_up_and_offer(page, origin, version, screenshots):
     expect(details.get_by_label("跟进备注")).to_have_value("保留原有跟进备注")
     expect(details.get_by_text("下一步：回访技术面结果")).to_be_visible()
     details.get_by_role("button", name="关闭窗口").click()
-    page.get_by_role("tab", name="今天").click()
-    expect(reminders.get_by_role("heading", name=re.compile("近期面试"))).to_be_visible()
     expect(reminders.get_by_role("heading", name=re.compile("待回复"))).to_be_visible()
-    expect(reminders.get_by_text(f"已逾期 · {yesterday}")).to_be_visible()
-    expect(reminders.get_by_text(f"{tomorrow} 12:30")).to_be_visible()
+    expect(reminders.get_by_text(f"示例物流 · 已逾期 · {yesterday}", exact=True)).to_be_visible()
+    page.get_by_role("tab", name="今天").click()
+    follow_up = page.get_by_role("list", name="今日必跟进岗位列表").get_by_role("listitem")
+    expect(follow_up).to_have_count(1)
+    expect(follow_up.get_by_text(f"技术反馈 · 待回复已逾期（{yesterday}）", exact=True)).to_be_visible()
+    expect(follow_up.get_by_text("下一步：回访技术面结果", exact=True)).to_be_visible()
+    expect(reminders.get_by_role("heading", name=re.compile("近期面试"))).to_be_visible()
+    expect(reminders.get_by_role("button", name="ERP 实施顾问 · 业务一面")).to_be_visible()
+    expect(reminders.get_by_text(f"示例物流 · {tomorrow} 12:30", exact=True)).to_be_visible()
+    expect(reminders.get_by_text("技术反馈", exact=False)).to_have_count(0)
     if screenshots:
         page.screenshot(path=str(screenshots / "interview-reminders.png"), full_page=True, animations="disabled")
+    follow_up.get_by_role("button", name="更新面试：ERP 实施顾问 · 示例物流", exact=True).click()
+    expect(details.get_by_label("跟进备注")).to_have_value("保留原有跟进备注")
+    expect(details.get_by_role("button", name="编辑面试：技术反馈")).to_be_visible()
+    details.get_by_role("button", name="关闭窗口").click()
 
     workspace_url = origin + "/api/local-preview/workspace"
     before = page.request.get(workspace_url).json()
@@ -276,13 +286,14 @@ def follow_up_and_offer(page, origin, version, screenshots):
     choose_offer = cycle.get_by_label("要确认已接受的 Offer")
     decision = cycle.get_by_role("checkbox", name="我已实际接受这份 Offer，并同意暂停本机试跑")
     accept = cycle.get_by_role("button", name="确认接受并暂停试跑")
-    expect(choose_offer).to_have_value(offer_id)
+    expect_selected(choose_offer, offer_id)
     expect(cycle).to_be_focused()
     assert urlsplit(page.url).fragment == f"offer-decision?job={offer_id}"
     expect(decision).not_to_be_checked()
     expect(accept).to_be_disabled()
     decision.check()
     pick(choose_offer, other_id)
+    expect_selected(choose_offer, other_id)
     expect(decision).not_to_be_checked()
     expect(accept).to_be_disabled()
     page.get_by_role("link", name="返回求职进度").click()
@@ -292,14 +303,14 @@ def follow_up_and_offer(page, origin, version, screenshots):
     for suffix in (f"?job={offer_id}&job={other_id}", f"?job={ids['ERP 实施顾问']}", "?job=missing-offer"):
         page.goto(preview + suffix)
         expect(cycle.get_by_role("alert")).to_contain_text("请回到求职进度核对")
-        expect(choose_offer).to_have_value("")
+        expect_selected(choose_offer, "")
         expect(decision).to_be_disabled()
         expect(accept).to_be_disabled()
     page.goto(preview)
-    expect(choose_offer).to_have_value("")
+    expect_selected(choose_offer, "")
     expect(cycle.get_by_role("alert")).to_have_count(0)
     page.goto(preview + f"?job={offer_id}")
-    expect(choose_offer).to_have_value(offer_id)
+    expect_selected(choose_offer, offer_id)
     expect(decision).not_to_be_checked()
     expect(accept).to_be_disabled()
     assert page.request.get(workspace_url).json() == before
@@ -393,7 +404,7 @@ def job_advice_handoff(page, origin, source, original_version, screenshots):
             region = advice.get_by_role("region", name="岗位简历调整")
             expect(region.get_by_role("heading", name=target["title"])).to_be_visible()
             expect(region.get_by_text(target["company"], exact=True)).to_be_visible()
-            expect(region.get_by_label("已确认的简历版本")).to_have_value(original_version)
+            expect_selected(region.get_by_label("已确认的简历版本"), original_version)
             expect(advice.get_by_role("button", name="启动本机试跑")).to_have_count(0)
             expect(details.get_by_label("跟进备注")).to_have_value(draft)
             assert stored(advice) == state and not writes
@@ -728,6 +739,58 @@ def application_attachment(browser, page, origin, source, screenshots, allowed):
     print("Live Chromium: locked route and 401, exact revised résumé, default/opt-in contact isolation, A4 PDF and TXT, 390/320, no writes or original download.")
 
 
+def sync_reviewed_version(browser, origin, code, source, version):
+    """A fresh browser has no workspace or authorization, but shares the local résumé database."""
+    context = browser.new_context(service_workers="block", viewport={"width": 390, "height": 844})
+    calls, blocked, errors = [], [], []
+    session = "/api/local-access/session"
+    catalog = "/api/resume-imports/versions/recent"
+    detail = "/api/resume-imports/" + source
+
+    def guard(route):
+        method, url = route.request.method, route.request.url
+        path = url.removeprefix(origin)
+        if url.startswith(origin + "/") and method == "GET" and not path.startswith("/api/"):
+            route.continue_()
+        elif (method, path) in [("GET", session), ("POST", session), ("GET", catalog), ("GET", detail)]:
+            calls.append((method, path))
+            route.continue_()
+        else:
+            blocked.append((method, urlsplit(url).path))
+            route.abort()
+
+    try:
+        context.route("**/*", guard)
+        page = context.new_page()
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        assert page.goto(origin + "/#materials").ok
+        sync = page.get_by_role("button", name="同步本机核对版", exact=True)
+        expect(sync).to_be_visible()
+        assert not calls and not blocked
+        sync.click()
+        dialog = page.get_by_role("dialog", name="同步本机核对版")
+        dialog.get_by_label("本地访问码").fill(code)
+        assert calls == [("GET", session)]
+        dialog.get_by_role("button", name="解锁此浏览器").click()
+        select = dialog.get_by_role("button", name=f"同步「{version['label']}」到工作台")
+        expect(select).to_be_enabled()
+        assert calls == [("GET", session), ("POST", session), ("GET", catalog)]
+        assert page.evaluate("key => localStorage.getItem(key)", KEY) is None
+        select.click()
+        heading = page.get_by_role("heading", name=version["label"], exact=True)
+        expect(heading).to_be_visible()
+        page.reload()
+        expect(heading).to_be_visible()
+        raw = page.evaluate("key => localStorage.getItem(key)", KEY)
+        [saved] = json.loads(raw)["resumes"]
+        assert saved["id"] == f"rv_{source}_{version['id']}" and saved["target"] == version["fields"]["target"]
+        assert all(value not in raw for value in ATTACHMENT_CONTACT.values())
+        assert calls[3:] == [("GET", detail)] and not blocked and not errors, (blocked, errors)
+        print("Live Chromium: fresh browser, explicit unlock, catalog then selected source only, reload and no contact fields.")
+    finally:
+        context.close()
+
+
 def browser_check(browser, origin, code, screenshots):
     state = json.dumps(synthetic_workspace(), ensure_ascii=True)
     context = browser.new_context(viewport={"width": 1280, "height": 1000}, service_workers="block")
@@ -766,7 +829,9 @@ def browser_check(browser, origin, code, screenshots):
                                                        "evidence": ADVICE_EXPERIENCE,
                                                        "experience": "未取得 PMP 证书\n" + ATTACHMENT_EXPERIENCE}})
         assert confirmed.status == 201
-        version = confirmed.json()["id"]
+        reviewed = confirmed.json()
+        sync_reviewed_version(browser, origin, code, source, reviewed)
+        version = reviewed["id"]
         page.reload()
         pick(page.get_by_label("已确认的简历版本"), version)
         page.get_by_label("搜索岗位或公司").fill("采购")

@@ -19,6 +19,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -37,6 +38,7 @@ public class Job51JobService implements JobPlatformService {
     private final ResumeMatchService resumeMatchService;
     private final NotificationService notificationService;
 
+    private final JobStartGate jobStartGate;
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong runSequence = new AtomicLong(0);
     private volatile boolean shouldStop = false;
@@ -54,22 +56,26 @@ public class Job51JobService implements JobPlatformService {
         return executeDeliveryWithOptions(true, null, scanMaxPerKeyword, progressCallback);
     }
 
+    @Override
     public int executeDeliveryWithOptions(
             boolean scanOnly,
             Integer maxPerRun,
             Integer scanMaxPerKeyword,
-            Consumer<JobProgressMessage> progressCallback
+            Consumer<JobProgressMessage> progressCallback,
+            BooleanSupplier cancelled
     ) {
-        if (!running.compareAndSet(false, true)) {
-            progressCallback.accept(JobProgressMessage.warning(PLATFORM, "任务已在运行中"));
+        if (!jobStartGate.tryStart(running)) {
+            progressCallback.accept(JobProgressMessage.warning(PLATFORM, jobStartGate.isClosed() ? "工作台正在退出" : "任务已在运行中"));
             return 0;
         }
         final long currentRunId = runSequence.incrementAndGet();
         shouldStop = false;
+        BooleanSupplier stopped = () -> cancelled.getAsBoolean() || shouldStop() || runSequence.get() != currentRunId;
         boolean monitoringPaused = false;
         int resultCount = 0;
 
         try {
+            if (stopped.getAsBoolean()) return 0;
             progressCallback.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensureReady();
 
@@ -112,10 +118,10 @@ public class Job51JobService implements JobPlatformService {
             job51.setScanMaxJobsPerKeyword(scanMaxPerKeyword);
             job51.setMaxPerRunOverride(maxPerRun);
             job51.setProgressCallback(job51Callback);
-            job51.setShouldStopCallback(this::shouldStop);
+            job51.setShouldStopCallback(stopped::getAsBoolean);
             job51.prepare();
 
-            resultCount = playwrightManager.callOnPlaywright(job51::execute);
+            resultCount = playwrightManager.callOnPlaywright(() -> stopped.getAsBoolean() ? 0 : job51.execute());
 
             if (scanOnly) {
                 progressCallback.accept(JobProgressMessage.success(PLATFORM,
@@ -139,8 +145,8 @@ public class Job51JobService implements JobPlatformService {
             return resultCount;
         } finally {
             if (runSequence.get() == currentRunId) {
-                running.set(false);
                 shouldStop = false;
+                running.set(false);
             }
             if (monitoringPaused) {
                 try { playwrightManager.resume51jobMonitoring(); } catch (Exception ignored) {}
@@ -148,20 +154,24 @@ public class Job51JobService implements JobPlatformService {
         }
     }
 
-    public int executeSelectedDelivery(List<JobMatchCandidateEntity> candidates, Consumer<JobProgressMessage> progressCallback) {
+    @Override
+    public int executeSelectedDelivery(List<JobMatchCandidateEntity> candidates,
+                                       Consumer<JobProgressMessage> progressCallback, BooleanSupplier cancelled) {
         if (candidates == null || candidates.isEmpty()) {
             progressCallback.accept(JobProgressMessage.warning(PLATFORM, "未选择可投递岗位"));
             return 0;
         }
-        if (!running.compareAndSet(false, true)) {
-            progressCallback.accept(JobProgressMessage.warning(PLATFORM, "任务已在运行中"));
+        if (!jobStartGate.tryStart(running)) {
+            progressCallback.accept(JobProgressMessage.warning(PLATFORM, jobStartGate.isClosed() ? "工作台正在退出" : "任务已在运行中"));
             return 0;
         }
         final long currentRunId = runSequence.incrementAndGet();
         shouldStop = false;
+        BooleanSupplier stopped = () -> cancelled.getAsBoolean() || shouldStop() || runSequence.get() != currentRunId;
         boolean monitoringPaused = false;
         int sent = 0;
         try {
+            if (stopped.getAsBoolean()) return 0;
             playwrightManager.ensureReady();
             Page page = playwrightManager.getJob51Page();
             if (page == null || !playwrightManager.isLoggedIn(PLATFORM)) {
@@ -175,13 +185,13 @@ public class Job51JobService implements JobPlatformService {
             Job51 job51 = job51Provider.getObject();
             job51.setPage(page);
             job51.setConfig(configService.getJob51Config());
-            job51.setShouldStopCallback(this::shouldStop);
+            job51.setShouldStopCallback(stopped::getAsBoolean);
             job51.setProgressCallback((msg, cur, tot) -> {
                 progressCallback.accept(
                         (cur != null && tot != null) ? JobProgressMessage.progress(PLATFORM, msg, cur, tot) : JobProgressMessage.info(PLATFORM, msg));
                 notificationService.onProgress(PLATFORM, msg, cur, tot);
             });
-            sent = playwrightManager.callOnPlaywright(() -> job51.deliverCandidates(candidates));
+            sent = playwrightManager.callOnPlaywright(() -> stopped.getAsBoolean() ? 0 : job51.deliverCandidates(candidates));
             if (sent > 0) {
                 resumeMatchService.incrementTodayDeliveredCount(sent);
             }
@@ -195,8 +205,8 @@ public class Job51JobService implements JobPlatformService {
             return sent;
         } finally {
             if (runSequence.get() == currentRunId) {
-                running.set(false);
                 shouldStop = false;
+                running.set(false);
             }
             if (monitoringPaused) {
                 try { playwrightManager.resume51jobMonitoring(); } catch (Exception ignored) {}

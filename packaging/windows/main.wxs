@@ -21,6 +21,33 @@
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize" Sequence="execute">
       NOT Installed OR REINSTALL
     </SetProperty>
+    <!-- Skip upgrades and repairs. Recheck the exact HKCU value at commit, never execute its contents. -->
+    <Property Id="GETJOB_RUN_VALUE" Hidden="yes">
+      <RegistrySearch Id="GetJobRunSearch" Root="HKCU" Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                      Name="GetJob" Type="raw" Win64="yes" />
+    </Property>
+    <SetProperty Id="RemoveOwnedAutoStart" Value="&quot;[INSTALLDIR]GetJob.exe&quot; --minimized"
+                 Before="RemoveOwnedAutoStart" Sequence="execute">
+      Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE
+    </SetProperty>
+    <CustomAction Id="RemoveOwnedAutoStart" Script="jscript" Execute="commit" Impersonate="yes" Return="check" Win64="yes"><![CDATA[
+      var shell = new ActiveXObject("WScript.Shell");
+      var key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\GetJob";
+      var expected = Session.Property("CustomActionData");
+      try {
+          var current = shell.RegRead(key);
+          if (expected && typeof current === "string" && current.toLowerCase() === expected.toLowerCase()) {
+              shell.RegDelete(key);
+          }
+      } catch (error) {
+          if ((error.number >>> 0) !== 0x80070002) throw error;
+      }
+    ]]></CustomAction>
+    <InstallExecuteSequence>
+      <Custom Action="RemoveOwnedAutoStart" Before="InstallFinalize">
+        Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND GETJOB_RUN_VALUE ~= RemoveOwnedAutoStart
+      </Custom>
+    </InstallExecuteSequence>
     <?ifdef JpIcon ?>
       <Icon Id="GetJobIcon" SourceFile="$(var.JpIcon)" />
       <Property Id="ARPPRODUCTICON" Value="GetJobIcon" />
@@ -33,7 +60,7 @@
         <RegistryValue Root="HKCU" Key="Software\Get Job (Noncommercial Trial)\GetJob\UninstallEntry"
                        Name="installed" Type="integer" Value="1" KeyPath="yes" />
         <Shortcut Id="UninstallGetJobShortcut" Name="卸载 GetJob" Target="[System64Folder]msiexec.exe"
-                  Arguments="/x [ProductCode]" Description="卸载 Get Job 应用程序（保留个人资料目录）" />
+                  Arguments="/x [ProductCode] /norestart" Description="卸载 Get Job 应用程序（请先退出，保留个人资料）" />
       </Component>
     </DirectoryRef>
     <Feature Id="DefaultFeature" Title="!(loc.MainFeatureTitle)" Level="1">

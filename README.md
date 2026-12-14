@@ -17,14 +17,14 @@
 
 **先决定是否值得投，再跟进每一次沟通和申请。**
 
-[下载 Windows x64 安装包 · v2.5.2][latest] · [版本说明][notes] ·
+[下载 Windows x64 安装包 · v2.5.3][latest] · [版本说明][notes] ·
 [工作台指南](doc/workspace.md)
 
 > 本仓库是 [Doctoryian/get_jobs][fork]，基于 [loks666/get_jobs][upstream]。
 > 沿用 **PolyForm Noncommercial 1.0.0**，仅供个人非商业使用。
 
-[latest]: https://github.com/Doctoryian/get_jobs/releases/download/v2.5.2/GetJob-2.5.2-full-windows-x64.msi
-[notes]: https://github.com/Doctoryian/get_jobs/releases/tag/v2.5.2
+[latest]: https://github.com/Doctoryian/get_jobs/releases/download/v2.5.3/GetJob-2.5.3-full-windows-x64.msi
+[notes]: https://github.com/Doctoryian/get_jobs/releases/tag/v2.5.3
 [fork]: https://github.com/Doctoryian/get_jobs
 [upstream]: https://github.com/loks666/get_jobs
 
@@ -101,10 +101,12 @@
 
 ## 📦 方式一：下载 Windows x64 全功能桌面安装包（推荐）
 
-1. 下载 [GetJob-2.5.2-full-windows-x64.msi][latest]。
+1. 下载 [GetJob-2.5.3-full-windows-x64.msi][latest]。
    **安装包未做 Authenticode 签名**。请先对照[正式版说明][notes]核对 SHA-256；
    若系统提示未知发布者，不要关闭系统保护或在校验不一致时继续安装。
 2. 升级前先在工作台导出 JSON，从托盘退出旧版，备份 `%APPDATA%\GetJob`。
+   **从旧版升级前**，若在安装目录（默认 `%LOCALAPPDATA%\GetJob`）存放了自己的文件，请先移出。
+   升级仍会调用旧包的卸载程序，v2.5.2 会递归清理该目录。
    不要用空白数据库模板覆盖现有数据库。旧版试用包和全功能版的数据目录不同。
 3. 双击 MSI 安装或覆盖升级，再从桌面或开始菜单启动 GetJob。
    安装包自带 Java、Node 和 PDFBox；使用招聘网站还需本机 Chrome 或 Microsoft Edge。
@@ -113,6 +115,16 @@
 
 全功能版从 [GitHub Releases](https://github.com/Doctoryian/get_jobs/releases)
 手动下载安装更新。便携试用版的更新提醒不适用于全功能版。
+
+### 安全卸载与重装
+
+在桌面控制中心底部点「安全卸载」。若有抓岗、投递或排队任务，请先等它结束或点「全部停止」。
+在应用里取消不会退出；选择「退出并继续卸载」后，程序关闭本地服务，再由 Windows 确认。
+若在 Windows 确认框取消，程序仍已安装，可重新打开。也可先完全退出，再从 Windows「已安装的应用」卸载。
+
+v2.5.3 只移除安装包管理的程序文件、快捷方式与指向本安装的开机自启项。
+**卸载不会清除隐私资料**：简历、投递记录、API 密钥、配置和登录资料仍在本机。请妥善保护备份；
+工作台浏览器记录需另行导出 JSON。重装后使用原 Windows 账户，按需重新开启自启。
 
 ---
 
@@ -223,7 +235,7 @@ Pop-Location
 python -B src/test/fixtures/full-desktop-smoke.py "$env:LOCALAPPDATA\GetJob"
 
 # 4. 可选：另行构建轻量工作台 ZIP，不是上述全功能 MSI
-.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.5.2'
+.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.5.3'
 ```
 
 ### 生成 Windows 全功能 MSI
@@ -244,9 +256,10 @@ $inputs = @{
 .\packaging\windows\package-full-msi.ps1 @inputs
 ```
 
-输出位于 `build/desktop-full/package-2.5.2/msi/`。脚本校验版本、驱动、运行时和空白模板，
+输出位于 `build/desktop-full/package-2.5.3/msi/`。脚本校验版本、驱动、运行时和空白模板，
 不覆盖旧产物，不签名或发布。更换依赖后应先复核来源、许可和内容，再更新脚本的校验值。
-发版前用隔离环境从上一版升级，确认只有一条安装记录、用户资料保留，并运行上述冒烟测试。
+构建时需要 Windows 自带的 cscript 与 MSXML 6；打包脚本检查最终 MSI，拒绝递归删除规则。
+发版前在隔离环境验证升级后只有一条安装记录，取消时不丢自启，卸载和重装保留资料，并运行上述冒烟测试。
 
 [apache]: https://www.apache.org/licenses/LICENSE-2.0.txt
 

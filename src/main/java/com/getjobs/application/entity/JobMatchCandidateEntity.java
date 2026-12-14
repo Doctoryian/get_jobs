@@ -71,7 +71,8 @@ public class JobMatchCandidateEntity {
     @TableField("risk_reason")
     private String riskReason;
 
-    @TableField("greeting_draft")
+    // 插入后仅由手动保存或完整诊断更新，重扫不能覆盖已保存或主动清空的草稿。
+    @TableField(value = "greeting_draft", updateStrategy = FieldStrategy.NEVER)
     private String greetingDraft;
 
     @TableField("resume_version_id")
@@ -80,10 +81,10 @@ public class JobMatchCandidateEntity {
     @TableField("resume_label")
     private String resumeLabel;
 
-    @TableField("missing_skills")
+    @TableField(value = "missing_skills", updateStrategy = FieldStrategy.NEVER)
     private String missingSkills;
 
-    @TableField("interview_tips")
+    @TableField(value = "interview_tips", updateStrategy = FieldStrategy.NEVER)
     private String interviewTips;
 
     @TableField("benefit_tags")

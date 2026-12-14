@@ -1,8 +1,11 @@
 package com.getjobs.worker.service;
 
+import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.worker.dto.JobProgressMessage;
 
+import java.util.List;
 import java.util.Map;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 /**
@@ -17,6 +20,22 @@ public interface JobPlatformService {
      * @param progressCallback 进度回调函数，用于实时推送任务进度
      */
     void executeDelivery(Consumer<JobProgressMessage> progressCallback);
+
+    default int executeDeliveryWithOptions(boolean scanOnly, Integer maxPerRun, Integer scanMaxPerKeyword,
+                                           Consumer<JobProgressMessage> progressCallback) {
+        return executeDeliveryWithOptions(scanOnly, maxPerRun, scanMaxPerKeyword, progressCallback, () -> false);
+    }
+
+    int executeDeliveryWithOptions(boolean scanOnly, Integer maxPerRun, Integer scanMaxPerKeyword,
+                                   Consumer<JobProgressMessage> progressCallback, BooleanSupplier cancelled);
+
+    default int executeSelectedDelivery(List<JobMatchCandidateEntity> candidates,
+                                        Consumer<JobProgressMessage> progressCallback) {
+        return executeSelectedDelivery(candidates, progressCallback, () -> false);
+    }
+
+    int executeSelectedDelivery(List<JobMatchCandidateEntity> candidates,
+                                Consumer<JobProgressMessage> progressCallback, BooleanSupplier cancelled);
 
     /**
      * 停止当前投递任务

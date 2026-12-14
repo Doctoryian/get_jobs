@@ -162,8 +162,14 @@ function ResumeImportContent() {
   function applyVersion(version: ResumeVersion) {
     if (!detail) return
     try {
-      commitWorkspace(data => adoptReviewedVersion(data, detail.source.id, version))
-      setFeedback({ text: '已在岗位工作台添加核对快照，可在岗位详情中选择它。', error: false })
+      let message = '已在岗位工作台添加核对快照，可在岗位详情中选择它。'
+      commitWorkspace(data => {
+        const next = adoptReviewedVersion(data, detail.source.id, version)
+        if (next === data) message = '工作台已保存相同的核对快照。'
+        else if (next.resumes.length === data.resumes.length) message = '已补全工作台快照，请重新核对关联岗位的材料。'
+        return next
+      })
+      setFeedback({ text: message, error: false })
     } catch (error) {
       setFeedback({ text: errorText(error), error: true })
     }
@@ -292,7 +298,7 @@ function ResumeImportContent() {
           {choices.map(([key, spec]) => version.fields[key] && <div key={key}><dt className="ws-muted">{spec.label}</dt>
             <dd className="ws-pre ws-break">{version.fields[key]}</dd></div>)}
         </dl>
-        <p className="ws-muted text-sm">加入岗位工作台只复制目标、简介、技能和经历摘录，不复制原件、姓名、手机号或邮箱字段。</p>
+        <p className="ws-muted text-sm">加入工作台会保留目标、简介、技能和完整的项目、工作、教育经历，不复制原件、姓名、手机号或邮箱字段。再次添加可补全旧版截断的经历。</p>
         <div className="ws-actions">
           <Button type="button" onClick={() => applyVersion(version)} disabled={disabled}>添加到岗位工作台</Button>
           <Button type="button" variant="outline" disabled={disabled} onClick={() => {

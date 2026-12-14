@@ -8,7 +8,7 @@ import {
   extractJobFields, interviewAgenda, isUnreviewedOpportunity, jobApplicationSignal, jobQueue, manualActionKey,
   manualApplicationSignals, manualDaily, manualDailySummary, manualReviewQueue, manualUnscheduledFollowUps, manualWeeklyReview,
   matchJob, mergeJobProgress, monthlySalary, normalizeLink, parseWorkspace, resetJobResumePrep, resolveManualAction, resumeEvidence, safeCopyText,
-  sameResumeMaterial,
+  removeWorkspaceResume, resumeText, sameResumeMaterial,
   saveInterview, saveManualAction, saveManualReply, setInterviewApplication, simulationLocalHolds, todayFollowUps, updateJobDetails,
 } from '../lib/workspace.ts'
 import { localListUrl, readPlatformJobs } from '../lib/workspace-sources.ts'
@@ -1012,6 +1012,67 @@ test('采用核对版本保留来源身份，不复制原件和联系字段', ()
   assert.throws(() => adoptReviewedVersion(written, sourceId, { ...input, id: sourceId }), /同名/)
 })
 
+test('核对快照保留三段经历各自的上限、换行与表情；手写稿仍限制为 3600', () => {
+  const { sourceId, versionId } = reviewedSource(versionA)
+  const fields = { evidence: '项'.repeat(3598) + '🌱', experience: '工'.repeat(3596) + '工作结尾',
+    education: '校'.repeat(996) + '教育结尾', email: 'fixture@example.invalid' }
+  const input = { id: versionId, label: '完整经历', fields }
+  const state = adoptReviewedVersion(emptyWorkspace(), sourceId, input)
+  const [row] = state.resumes
+  const expected = ['项目：' + fields.evidence, '工作：' + fields.experience, '教育：' + fields.education].join('\n\n')
+  assert.equal(row.evidence.length, expected.length)
+  assert.equal(row.evidence, expected)
+  assert.ok(resumeText(row).endsWith(expected))
+  assert.deepEqual(parseWorkspace(JSON.stringify(state)), state)
+  assert.doesNotMatch(JSON.stringify(state), /fixture@example/)
+  for (const key of ['experience', 'education', 'evidence']) {
+    assert.throws(() => adoptReviewedVersion(emptyWorkspace(), sourceId,
+      { ...input, fields: { [key]: fields[key] + '多' } }), /上限|格式/)
+  }
+  for (const invalid of [{ ...row, id: 'manual' }, { ...row, evidence: expected + '多' }]) {
+    assert.throws(() => parseWorkspace(JSON.stringify({ ...state, resumes: [invalid] })), /格式/)
+  }
+})
+
+test('旧版截断快照可在满额时原位补全，失效的仅是关联岗位材料核对，不改投递历史', () => {
+  const { sourceId, versionId } = reviewedSource(versionA)
+  const input = { id: versionId, label: '历史版本', fields: { evidence: '甲'.repeat(2200), experience: '乙'.repeat(1810), education: '教育结尾' } }
+  const whole = ['项目：' + input.fields.evidence, '工作：' + input.fields.experience, '教育：教育结尾'].join('\n\n')
+  const old = { ...versionSnapshot(versionA, input.label), evidence: whole.slice(0, 3600) }
+  const linked = { ...job('a'), source: '51job', stage: 'applied', resumeId: versionA, deliveryTrace: trace, followUp: '2026-12-08',
+    prep: ['confirmed', 'tailored', 'reviewed'] }
+  const state = { ...emptyWorkspace(), jobs: [linked, job('b')], manualActions: [manual({ resumeVersionId: versionA })],
+    resumes: [old, ...Array.from({ length: 15 }, (_, i) => versionSnapshot('v' + i, '版' + i))] }
+  assert.deepEqual(parseWorkspace(JSON.stringify(state)), state)
+  const repaired = adoptReviewedVersion(state, sourceId, input)
+  assert.equal(repaired.resumes.length, 16)
+  assert.ok(repaired.resumes[0].evidence.endsWith('教育结尾'))
+  assert.deepEqual(repaired.jobs, [{ ...linked, prep: ['confirmed'] }, state.jobs[1]])
+  assert.deepEqual(repaired.manualActions, state.manualActions)
+  assert.deepEqual(parseWorkspace(JSON.stringify(repaired)), repaired)
+  assert.equal(adoptReviewedVersion(repaired, sourceId, input), repaired)
+  assert.throws(() => adoptReviewedVersion(state, sourceId, { ...input, fields: { evidence: '不同正文' } }), /不一致/)
+  assert.throws(() => adoptReviewedVersion(state, sourceId, { ...input, id: reviewedSource(versionB).versionId }), /上限/)
+})
+
+test('移除工作台快照只解除当前关联，保留跟进、面试和两类历史投递材料', () => {
+  const snapshot = versionSnapshot(versionA, '曾使用的核对版')
+  const linked = { ...job('a'), source: '51job', resumeId: versionA, stage: 'interview', followUp: '2026-12-05',
+    prep: ['confirmed', 'tailored', 'reviewed'], deliveryTrace: trace, interviews: [round('one')] }
+  const other = { ...job('b'), resumeId: versionB, prep: ['tailored'] }
+  const state = { ...emptyWorkspace(), resumes: [snapshot, versionSnapshot(versionB, '另一份')],
+    jobs: [linked, other], manualActions: [manual({ resumeVersionId: versionA, resumeLabel: snapshot.name })] }
+  assert.deepEqual(parseWorkspace(JSON.stringify(state)), state)
+  const next = removeWorkspaceResume(state, snapshot)
+  assert.deepEqual(next.resumes, state.resumes.slice(1))
+  assert.deepEqual(next.jobs, [{ ...linked, resumeId: '', prep: ['confirmed'] }, other])
+  assert.deepEqual(next.manualActions, state.manualActions)
+  assert.deepEqual(parseWorkspace(JSON.stringify(next)), next)
+  assert.throws(() => removeWorkspaceResume(next, snapshot), /移除/)
+  assert.throws(() => removeWorkspaceResume(state, { ...snapshot, evidence: '旧快照' }), /修改/)
+  assert.equal(state.resumes.length, 2)
+})
+
 test('岗位简历对照链接只带本机岗位与可核对简历 ID，不接收重复、无效或多余参数', () => {
   const jobId = 'boss:123-erp'
   const resumeId = 'rv_abcdef01-0000-4000-8000-000000000001_abcdef01-0000-4000-8000-000000000002'
@@ -1160,6 +1221,7 @@ test('今日必跟进按岗位ID合并三类事项，保留多轮面试，按逾
   assert.deepEqual(items.map(i => i.job.id), ['job-overdue', 'job-today-reply', 'job-unscheduled'])
   assert.equal(items[0].reasons.length, 3)
   assert.deepEqual(items[0].reasons.map(r => r.kind), ['overdue_follow_up', 'overdue_interview', 'overdue_reply'])
+  assert.deepEqual(items[0].reasons.map(r => r.roundId), [undefined, 'r2', 'r1'])
   assert.equal(items[1].action, 'interview')
   assert.equal(items[2].action, 'schedule')
 })
@@ -1175,7 +1237,7 @@ test('岗位筛选排除关键词同时支持空格和顿号逗号分隔', () =>
   assert.deepEqual(filterJobs(jobs, base, pref).map(x => x.id), ['keep'])
 })
 
-test('同公司同类型岗位被某位 HR 拒绝后，自动跳过同司同类其他岗位且不误伤其他方向或公司', () => {
+test('同司同类被拒后不再建议重复投递，手动跳过不误伤其他方向或公司', () => {
   const today = '2026-11-30'
   assert.equal(roleFamily('高级Java开发工程师（深圳·急招）'), 'java后端')
   assert.equal(roleFamily('Java后端研发工程师 20-35K'), 'java后端')
@@ -1199,7 +1261,7 @@ test('同公司同类型岗位被某位 HR 拒绝后，自动跳过同司同类�
   const followUps = todayFollowUps({ jobs, manualActions: [] }, today)
   assert.deepEqual(followUps.map(x => x.job.id).sort(), ['java-other', 'pm-same'])
 
-  const archived = archiveSameCompanyRoleSiblings(jobs, 'hr-a')
+  const archived = archiveSameCompanyRoleSiblings({ jobs }, 'hr-a')
   assert.equal(archived.archivedCount, 1)
   assert.equal(archived.jobs.find(x => x.id === 'hr-b')?.stage, 'closed')
   assert.equal(archived.jobs.find(x => x.id === 'hr-b')?.followUp, '')
@@ -1219,10 +1281,61 @@ test('同司另一岗位被拒不隐藏明确跟进或活跃面试，也不能�
   assert.deepEqual(todayFollowUps({ jobs, manualActions: [] }, today).map(item => item.job.id), ['due', 'reply'])
   assert.deepEqual(interviewAgenda(jobs, today).upcoming.map(item => item.job.id), ['meeting'])
 
-  const archived = archiveSameCompanyRoleSiblings(jobs, declined.id)
+  const archived = archiveSameCompanyRoleSiblings({ jobs }, declined.id)
   assert.equal(archived.archivedCount, 1)
   assert.deepEqual(archived.jobs.slice(0, -1), jobs.slice(0, -1))
   assert.equal(archived.jobs.at(-1).stage, 'closed')
-  assert.deepEqual(archiveSameCompanyRoleSiblings(jobs, declined.id, awaiting.id), { jobs, archivedCount: 0 })
-  assert.equal(archiveSameCompanyRoleSiblings(jobs, declined.id, cold.id).archivedCount, 1)
+  assert.deepEqual(archiveSameCompanyRoleSiblings({ jobs }, declined.id, awaiting.id), { jobs, archivedCount: 0 })
+  assert.equal(archiveSameCompanyRoleSiblings({ jobs }, declined.id, cold.id).archivedCount, 1)
+})
+
+test('另一位 HR 拒绝不吞掉本人投递的跟进、待核实的点击或人工沟通', () => {
+  const today = '2026-11-28'
+  const make = (id, fields = {}) => ({ ...job(id), source: 'boss', stage: 'saved', ...fields })
+  const jobs = [
+    make('rejected', { stage: 'rejected' }), make('confirmed', { stage: 'inbox' }),
+    make('review'), make('greeting'), make('review-greeting'), make('click', { deliveryTrace: trace }),
+    make('contact', { deliveryTrace: { ...trace, kind: 'CONTACT_CLICK' } }),
+    make('import', { sourceApplied: true }), make('applied', { stage: 'applied' }),
+    make('date', { appliedOn: today }), make('completed', { interviews: [round('first', { state: 'completed' })] }),
+    make('failed'), make('untouched'),
+  ]
+  const manualActions = [
+    manual({ jobId: 'confirmed', day: '2026-11-01' }), manual({ jobId: 'review', result: 'review' }),
+    manual({ jobId: 'greeting', kind: 'greeting' }),
+    manual({ jobId: 'review-greeting', kind: 'greeting', result: 'review' }),
+    manual({ jobId: 'failed', result: 'failed' }),
+  ]
+  const data = parseWorkspace(JSON.stringify({ ...emptyWorkspace(), jobs, manualActions }))
+  const follow = current => todayFollowUps(current, today).map(item => [item.job.id, item.action])
+  assert.deepEqual(follow(data), [['confirmed', 'schedule']])
+  const board = applicationWorklist(data, today)
+  assert.deepEqual(board.verify.map(item => item.job.id).sort(), ['click', 'contact', 'date', 'import', 'review'])
+  assert.deepEqual(board.confirmed.map(item => item.job.id), ['confirmed'])
+  assert.deepEqual([board.prepare, board.ready], [[], []])
+  const archived = archiveSameCompanyRoleSiblings(data, 'rejected')
+  assert.equal(archived.archivedCount, 2)
+  assert.deepEqual(archived.jobs.filter(row => row.stage === 'closed').map(row => row.id), ['failed', 'untouched'])
+  assert.deepEqual(archived.jobs.slice(0, -2), jobs.slice(0, -2))
+  const after = parseWorkspace(JSON.stringify({ ...data, jobs: archived.jobs }))
+  assert.deepEqual(follow(after), follow(data))
+  assert.deepEqual(manualReviewQueue(after.manualActions, after.jobs).map(row => row.jobId), ['review', 'review-greeting'])
+  assert.deepEqual(after.manualActions, manualActions)
+  assert.deepEqual(manualDaily(after.manualActions, today), manualDaily(manualActions, today))
+  assert.equal(archiveSameCompanyRoleSiblings(after, 'rejected').archivedCount, 0)
+})
+
+test('同类归档须按提交时的最新操作重算，不得覆盖刚核实或已有操作的岗位', () => {
+  const jobs = [{ ...job('a'), stage: 'rejected' }, { ...job('b'), stage: 'saved', sourceApplied: true }, job('c')]
+  assert.equal(archiveSameCompanyRoleSiblings({ jobs }, 'a', 'b').archivedCount, 0)
+  const current = { jobs, manualActions: [manual({ jobId: 'c', kind: 'greeting' })] }
+  assert.deepEqual(archiveSameCompanyRoleSiblings(current, 'a', 'c'), { jobs, archivedCount: 0 })
+})
+
+test('归档同类岗位保留原备注，空间不足时不截断原文或追加半条原因', () => {
+  const jobs = [{ ...job('a'), stage: 'rejected' }, { ...job('b'), note: '  原笔记  ' }, { ...job('c'), note: '长'.repeat(1599) }]
+  const result = archiveSameCompanyRoleSiblings({ jobs }, 'a')
+  assert.equal(result.archivedCount, 2)
+  assert.ok(result.jobs[1].note.startsWith(jobs[1].note + '\n同公司同类岗位已被拒'))
+  assert.equal(result.jobs[2].note, jobs[2].note)
 })

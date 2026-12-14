@@ -205,7 +205,8 @@ public class CareerCopilotService {
         if (requireJdOrCandidate && t.isEmpty() && jd.isEmpty()) {
             throw new IllegalArgumentException("请先选择一个候选岗位，或输入目标岗位名称与 JD 描述");
         }
-        ResumeMatchService.SelectedResume selected = resumeMatchService.selectBestResumeForJob(t, jd, keyword);
+        ResumeMatchService.SelectedResume selected = resumeMatchService.selectBestResumeForJob(
+                t, jd, keyword, ResumeMatchService.ResumeUse.GENERAL);
         String resumeText = selected.text();
         if (resumeText == null || resumeText.isBlank()) {
             throw new IllegalStateException("请先在「简历导入与核对」导入简历，或在「AI 与微信通知」填写个人简介。");

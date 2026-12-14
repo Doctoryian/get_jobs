@@ -15,7 +15,11 @@ from playwright.sync_api import expect, sync_playwright
 KEY = "get-jobs:workspace:v1"
 EXPORT = Path(__file__).resolve().parents[1] / "out"
 APPLICATION = "https://example.invalid/job/42"
-SEEKER_TABS = ["今天", "岗位雷达", "求职进度", "简历材料", "渠道与通知"]
+FULL_SETTINGS = "全局策略与护号"
+SEEKER_TABS = ["今天", "岗位雷达", "求职进度", "简历材料", FULL_SETTINGS]
+PORTABLE_TABS = [*SEEKER_TABS[:4], "渠道与通知"]
+FULL_TOOLS = {"/candidates": "候选总池与漏斗", "/assistant": "AI 求职助理", "/boss": "BOSS 直聘",
+              "/liepin": "猎聘", "/51job": "前程无忧", "/zhilian": "智联招聘", "/ai-config": "AI 与通知"}
 
 
 class StaticExport(SimpleHTTPRequestHandler):
@@ -35,6 +39,14 @@ class StaticExport(SimpleHTTPRequestHandler):
 
 def tab(page, name):
     page.get_by_role("tab", name=name, exact=True).click()
+
+
+def expect_navigation(nav, tabs, tools):
+    expect(nav.get_by_role("link")).to_have_count(len(tabs) + len(tools))
+    for view, label in zip(("today", "radar", "pipeline", "materials", "channels"), tabs, strict=True):
+        expect(nav.get_by_role("link", name=label, exact=True)).to_have_attribute("href", "#" + view)
+    for path, label in tools.items():
+        expect(nav.get_by_role("link", name=label, exact=True)).to_have_attribute("href", path)
 
 
 def button(owner, name, exact=True):
@@ -87,6 +99,13 @@ def local_route(context, origin, calls, blocked):
         "zhilian": {"city": cities},
     }
     chart_keys = ("byStatus", "byCity", "byIndustry", "byCompany", "byExperience", "byDegree", "salaryBuckets")
+    # Only the settings view and the four platform pages use the matching service.
+    strategy = {
+        "/api/match/profile": {"success": True, "data": {"versions": [], "minScore": 70}},
+        "/api/match/schedule": {"success": True, "data": {"enabled": False, "platforms": [], "timesText": "09:30",
+                                                         "dailyLimit": 15, "mode": "scan", "weekdaysOnly": True,
+                                                         "todayDeliveredCount": 0, "remainingToday": 15, "running": False}},
+    }
     fixtures = {
         "/api/health": {"status": "UP"},
         "/api/local-access/session": {"configured": True, "authorized": True},
@@ -107,8 +126,22 @@ def local_route(context, origin, calls, blocked):
         parts = urlsplit(url)
         if url.startswith(origin + "/api/") and route.request.method == "GET":
             calls.append((route.request.method, parts.path))
+            view = urlsplit(route.request.frame.url)
+            settings = view.path == "/" and view.fragment == "channels"
+            platform = view.path.removeprefix("/")
             if parts.path == "/api/jobs/login-status/stream":
                 route.fulfill(status=200, content_type="text/event-stream", body="event: connected\ndata: {}\n\n")
+            elif (settings or platform in platform_options) and parts.path in strategy and not parts.query:
+                route.fulfill(json=strategy[parts.path])
+            elif (settings or view.path == "/ai-config") and parts.path == "/api/risk/status" and not parts.query:
+                route.fulfill(json={"success": True, "data": {"healthLevel": "healthy", "todayDelivered": 0, "dailyLimit": 15}})
+            elif view.path == "/ai-config" and parts.path == "/api/ai/stats" and not parts.query:
+                route.fulfill(json={"success": True, "data": {"totalRequests": 37}})
+            elif platform in platform_options and parts.path == f"/api/{platform}/status" and not parts.query:
+                route.fulfill(json={"running": False, "status": "stopped"})
+            elif (platform in platform_options and parts.path == "/api/match/candidates"
+                  and parts.query == f"platform={platform}&size=25&decision=PENDING&minScore=70"):
+                route.fulfill(json={"success": True, "items": [], "total": 0})
             elif parts.path in fixtures:
                 route.fulfill(status=200, json=fixtures[parts.path])
             else:
@@ -132,7 +165,7 @@ def workspace_journey(browser, origin, pictures):
     assert page.goto(origin + "/").status == 200
     expect(page.get_by_role("heading", level=1)).to_have_text("今天", timeout=2500)
     expect(page.get_by_role("tab")).to_have_text(SEEKER_TABS)
-    expect(page.get_by_role("navigation", name="应用导航", exact=True).get_by_role("link")).to_have_count(len(SEEKER_TABS))
+    expect_navigation(page.get_by_role("navigation", name="应用导航", exact=True), SEEKER_TABS, FULL_TOOLS)
     expect(button(page, "切到招聘视角")).to_have_count(0)
     expect(page).to_have_title("Get Jobs · 个人求职工作台")
     if pictures:
@@ -152,15 +185,20 @@ def workspace_journey(browser, origin, pictures):
     saved = state(page)
     assert saved["resumes"][0]["name"] == "导航回归简历"
 
-    page.get_by_role("link", name="AI 与通知", exact=True).click()
+    # Wait for this view's data before changing the URL used to scope local API fixtures.
+    stats = page.get_by_text("本轮运行 AI 请求", exact=True).locator("..")
+    page.get_by_role("tabpanel", name="简历材料").get_by_role("link", name="AI 与通知", exact=True).click()
     expect(page).to_have_url(origin + "/ai-config?from=materials")
     expect(page.get_by_role("heading", level=1)).to_have_text("AI 与通知")
+    expect(stats).to_contain_text("37")
     page.go_back()
     expect(page).to_have_url(origin + "/#materials")
     expect(page.get_by_role("heading", level=1)).to_have_text("简历材料")
     page.go_forward()
     expect(page.get_by_role("heading", level=1)).to_have_text("AI 与通知")
+    expect(stats).to_contain_text("37")
     page.reload()
+    expect(stats).to_contain_text("37")
     page.get_by_role("link", name="返回简历材料").click()
     expect(page).to_have_url(origin + "/#materials")
     expect(page.get_by_role("tab", name="简历材料")).to_have_attribute("aria-selected", "true")
@@ -170,16 +208,18 @@ def workspace_journey(browser, origin, pictures):
         (pictures / "materials.aria.txt").write_text(page.locator("#main-content").aria_snapshot(), encoding="utf-8")
     page.go_back()
     expect(page.get_by_role("link", name="返回简历材料")).to_be_visible()
+    expect(stats).to_contain_text("37")
     page.go_forward()
     expect(page.get_by_role("tab", name="简历材料")).to_have_attribute("aria-selected", "true")
     page.reload()
     expect(page.get_by_role("heading", level=1)).to_have_text("简历材料")
 
     assert page.goto(origin + "/env-config?from=https%3A%2F%2Fexample.invalid").status == 200
-    back = page.get_by_role("link", name="返回渠道与通知")
+    back = page.get_by_role("link", name="返回" + FULL_SETTINGS)
     expect(back).to_have_attribute("href", "/#channels")
     back.click()
-    expect(page.get_by_role("heading", level=1)).to_have_text("渠道与通知")
+    expect(page.get_by_role("heading", level=1)).to_have_text(FULL_SETTINGS)
+    expect(button(page, "刷新状态")).to_be_enabled()
     expect(page.get_by_role("link", name="BOSS 直聘", exact=True)).to_be_visible()
     page.goto(origin + "/#recruiting")
     expect(page.get_by_role("heading", level=1)).to_have_text("今天")
@@ -253,9 +293,12 @@ def desktop(browser, origin, pictures):
 
     button(page, "体验示例").click()
     expect(page.get_by_text("当前为示例模式", exact=False)).to_be_visible()
-    tab(page, "渠道与通知")
+    tab(page, FULL_SETTINGS)
     expect(page.get_by_role("heading", name="示例模式不连接招聘平台")).to_be_visible()
     expect(page.get_by_role("link", name="BOSS 直聘", exact=True)).to_have_count(0)
+    expect_navigation(page.get_by_role("navigation", name="应用导航", exact=True), SEEKER_TABS, {})
+    tab(page, "简历材料")
+    expect(button(page, "同步本机核对版")).to_have_count(0)
     tab(page, "岗位雷达")
     expect(page.get_by_text("5 个结果", exact=False)).to_be_visible()
     if pictures:
@@ -286,6 +329,7 @@ def desktop(browser, origin, pictures):
     expect(page.get_by_role("tab")).to_have_text(SEEKER_TABS)
     assert state(page) is None and not calls
     button(page, "退出示例").click()
+    expect_navigation(page.get_by_role("navigation", name="应用导航", exact=True), SEEKER_TABS, FULL_TOOLS)
     tab(page, "岗位雷达")
     expect(page.get_by_text("0 个结果", exact=False)).to_be_visible()
     print("✓ 示例隔离：5 条岗位，筛选、保存、对比与键盘恢复焦点", flush=True)
@@ -478,7 +522,7 @@ def desktop(browser, origin, pictures):
     print("✓ 本机备份：坏文件不覆盖、跨标签过期恢复与清空均拒绝、重新确认可恢复、其他键不变", flush=True)
 
     page.goto(origin + "/env-config")
-    expect(page.get_by_role("navigation", name="应用导航", exact=True).get_by_role("link", name="渠道与通知")).to_have_attribute("aria-current", "location")
+    expect(page.get_by_role("navigation", name="应用导航", exact=True).get_by_role("link", name=FULL_SETTINGS)).to_have_attribute("aria-current", "location")
     page.get_by_role("navigation", name="应用导航", exact=True).get_by_role("link", name="今天").click()
     expect(page.get_by_role("heading", level=1)).to_have_text("今天")
     button(page, "查看待跟进").click()
@@ -558,8 +602,8 @@ def mobile(browser, origin, pictures):
         page.screenshot(path=pictures / "mobile.png", full_page=True, animations="disabled")
     page.get_by_text("应用菜单", exact=True).click()
     mobile_nav = page.get_by_role("navigation", name="移动端应用导航")
-    expect(mobile_nav.get_by_role("link")).to_have_count(len(SEEKER_TABS))
-    channel_link = mobile_nav.get_by_role("link", name="渠道与通知")
+    expect_navigation(mobile_nav, SEEKER_TABS, {})
+    channel_link = mobile_nav.get_by_role("link", name=FULL_SETTINGS)
     channel_link.press("Enter")
     expect(page.locator("#main-content")).to_be_focused()
     expect(page.get_by_role("heading", name="示例模式不连接招聘平台")).to_be_visible()
@@ -643,13 +687,18 @@ def legacy_routes(browser, origin):
             context = browser.new_context(
                 viewport={"width": width, "height": height}, service_workers="block", reduced_motion="reduce",
             )
-            context.add_init_script(f"localStorage.setItem('theme', '{theme}')")
+            context.add_init_script(f"if (location.origin === {json.dumps(origin)}) localStorage.setItem('theme', '{theme}')")
             calls, blocked, page_errors = [], [], []
             local_route(context, origin, calls, blocked)
+            context.on("page", lambda tab, errors=page_errors: tab.on("pageerror", lambda error: errors.append(str(error))))
             page = context.new_page()
-            page.on("pageerror", lambda error, errors=page_errors: errors.append(str(error)))
             for path, title in routes.items():
-                response = page.goto(origin + path)
+                if path == "/":
+                    response = page.goto(origin + path)
+                else:
+                    with page.expect_response(origin + "/api/local-access/session", timeout=6000) as session:
+                        response = page.goto(origin + path)
+                    assert session.value.ok and session.value.json()["authorized"] is True, (width, theme, path)
                 assert response and response.status == 200, path
                 expect(page.locator("html")).to_have_class(theme)
                 heading = page.get_by_role("heading", level=1)
@@ -660,7 +709,7 @@ def legacy_routes(browser, origin):
                     shell = page.locator("#main-content").evaluate("item => getComputedStyle(item).backgroundColor")
                     size = heading.evaluate("item => getComputedStyle(item).fontSize")
                 else:
-                    expect(page.get_by_role("link", name="返回渠道与通知")).to_be_visible()
+                    expect(page.get_by_role("link", name="返回" + FULL_SETTINGS)).to_have_attribute("href", "/#channels")
                     assert page.locator("#main-content").evaluate("item => getComputedStyle(item).backgroundColor") == shell, path
                     assert heading.evaluate("item => getComputedStyle(item).fontSize") == size, path
                 if path == "/env-config":
@@ -671,6 +720,7 @@ def legacy_routes(browser, origin):
                 if path == "/ai-config":
                     expect(page.get_by_label("API Key", exact=True)).to_have_attribute("type", "password")
                     expect(button(page, "示例模型")).to_have_attribute("aria-pressed", "true")
+                    expect(page.get_by_text("本轮运行 AI 请求", exact=True).locator("..")).to_contain_text("37")
                 if path.endswith("/analysis"):
                     expect(page.locator("canvas").first).to_be_visible()
                 if path == "/liepin":
@@ -759,7 +809,7 @@ def authorization(browser, origin, pictures):
     button(page, "解锁此浏览器").click()
     expect(page.locator("#main-content").get_by_role("alert")).to_have_text("访问码不正确。")
     expect(access).to_have_value("")
-    assert not any(path == "/api/ai/providers" for _, path in calls)
+    assert all(path in {"/api/health", "/api/local-access/session"} for _, path in calls)
     access.fill(access_code)
     button(page, "解锁此浏览器").click()
     expect(page.get_by_role("heading", level=1)).to_have_text("AI 与通知")
@@ -840,6 +890,12 @@ def resume_import(browser, origin, pictures):
         assert session["authorized"], "private resume APIs must wait for local authorization"
         if path == "/api/resume-imports" and method == "GET":
             route.fulfill(status=200, json=[doc["source"]] if uploaded else [])
+        elif path == "/api/resume-imports/versions/recent" and method == "GET":
+            if calls.count((method, path)) == 1:
+                route.fulfill(status=503, json={"message": "本机目录暂时不可用"})
+            else:
+                route.fulfill(json=[{"sourceId": source_id, "versionId": v["id"], "label": v["label"],
+                                     "createdAt": v["createdAt"]} for v in doc["versions"]])
         elif path == "/api/resume-imports" and method == "POST":
             assert original in route.request.post_data_buffer
             if upload_error is not None:
@@ -875,6 +931,10 @@ def resume_import(browser, origin, pictures):
     page.goto(origin + "/#materials")
     expect(page.get_by_role("heading", level=1)).to_have_text("简历材料")
     assert calls == []
+    button(page, "同步本机核对版").click()
+    expect(dialog(page).get_by_label("本地访问码")).to_be_visible()
+    assert calls == [] and state(page) is None
+    close(page)
     page.get_by_role("link", name="导入 PDF／图片简历").click()
     expect(page.get_by_role("heading", level=1)).to_have_text("本地授权")
     expect(page.get_by_role("link", name="返回简历材料")).to_be_visible()
@@ -940,8 +1000,14 @@ def resume_import(browser, origin, pictures):
     expect(page.get_by_text("已保存待核稿", exact=False)).to_be_visible()
     assert state(page) is None and writes == []
     page.reload()
-    page.get_by_text("最近导入的原件（1）", exact=True).click()
-    button(page, "打开 示例简历.pdf").click()
+    summary = page.get_by_text("最近导入的原件（1）", exact=True)
+    reopen = button(page, "打开 示例简历.pdf")
+    expect(summary).to_be_visible()
+    expect(reopen).to_be_visible()
+    summary.click()
+    expect(reopen).to_be_hidden()
+    summary.click()
+    reopen.click()
     expect(target).to_have_value("人工核对目标")
     label = page.get_by_label("核对版本名称", exact=True)
     check = page.get_by_role("checkbox", name="我已对照原件核对", exact=False)
@@ -981,9 +1047,82 @@ def resume_import(browser, origin, pictures):
     expect(button(page, "编辑版本")).to_have_count(0)
     page.get_by_role("link", name="查看核对来源").click()
     expect(read_only).to_contain_text("人工已复核目标")
+    page.get_by_role("link", name="返回简历材料").click()
+    expect(page.get_by_role("heading", name="第一版合成简历")).to_be_visible()
+    catalog = ("GET", "/api/resume-imports/versions/recent")
+    assert catalog not in calls
+    start = len(calls)
+    button(page, "同步本机核对版").click()
+    panel = dialog(page)
+    expect(panel.get_by_role("alert")).to_contain_text("本机目录暂时不可用")
+    button(panel, "重新读取目录").click()
+    sync = button(panel, "同步「第二版合成简历」到工作台")
+    expect(sync).to_be_enabled()
+    expect(button(panel, "同步「第一版合成简历」到工作台")).to_have_count(0)
+    assert calls[start:] == [catalog, catalog] and state(page) == saved
+    assert_width(page)
+    doc["versions"][0]["label"] = "已变化的版本"
+    sync.click()
+    expect(panel.get_by_role("alert")).to_contain_text("核对版与目录不一致")
+    assert state(page) == saved
+    doc["versions"][0]["label"] = "第二版合成简历"
+    sync.click()
+    expect(panel).to_have_count(0)
+    synced = state(page)
+    assert calls[start:] == [catalog, catalog] + [("GET", "/api/resume-imports/" + source_id)] * 2
+    assert synced["resumes"][1:] == saved["resumes"] and synced["resumes"][0]["target"] == "第二版核对目标"
+    assert synced["resumes"][0]["id"] == f"rv_{source_id}_{version_ids[1]}"
+    assert "fixture@example.invalid" not in json.dumps(synced)
+    button(page, "同步本机核对版").click()
+    expect(panel.get_by_text("最近的核对版均已加入工作台。", exact=True)).to_be_visible()
+    close(page)
+    assert state(page) == synced and calls[start + 4:] == [catalog]
+    # A legacy snapshot is exactly 3,600 characters even when the immutable original is longer.
+    fields = doc["versions"][0]["fields"]
+    fields.update(evidence="项" * 2200, experience="工" * 1800 + "工作结尾", education="教育结尾")
+    full = f"项目：{fields['evidence']}\n\n工作：{fields['experience']}\n\n教育：教育结尾"
+    legacy = dict(synced["resumes"][0], evidence=full[:3600])
+    others = [dict(legacy, id=f"rv_{source_id}_abcdef01-0000-4000-8000-{i:012}", name=f"其他核对版{i}",
+                   evidence="合成项目") for i in range(10, 25)]
+    capped = dict(synced, resumes=[legacy, *others])
+    page.evaluate("([key, data]) => localStorage.setItem(key, JSON.stringify(data))", [KEY, capped])
+    page.reload()
+    card = page.get_by_role("article").filter(has=page.get_by_role("heading", name="第二版合成简历", exact=True))
+    expect(button(card, "移除快照")).to_be_visible()
+    button(page, "同步本机核对版").click()
+    button(panel, "同步「第一版合成简历」到工作台").click()
+    expect(panel.get_by_role("alert")).to_contain_text("已达上限")
+    assert state(page) == capped
+    button(panel, "核对并补全「第二版合成简历」").click()
+    expect(panel).to_have_count(0)
+    repaired = state(page)
+    assert len(repaired["resumes"]) == 16 and repaired["resumes"][0]["evidence"] == full
+    button(card, "预览简历").click()
+    expect(panel.locator(".ws-document")).to_contain_text("教育结尾")
+    assert full in page.locator("body > .ws-resume-print").text_content()
+    with page.expect_download() as download:
+        button(panel, "下载文本").click()
+    assert full in download.value.path().read_text(encoding="utf-8-sig")
+    assert_width(page)
+    close(page)
+    request_count = len(calls)
+    button(card, "移除快照").click()
+    expect(panel).to_contain_text("不删除本机原件")
+    button(panel, "保留快照").click()
+    assert state(page) == repaired
+    button(card, "移除快照").click()
+    button(panel, "确认移除快照").click()
+    expect(card).to_have_count(0)
+    assert len(calls) == request_count and state(page)["resumes"] == others
+    button(page, "同步本机核对版").click()
+    button(panel, "同步「第一版合成简历」到工作台").click()
+    expect(panel).to_have_count(0)
+    assert state(page)["resumes"] == [saved["resumes"][0], *others]
+    assert len(writes) == 2 and "fixture@example.invalid" not in json.dumps(state(page))
+    assert_width(page)
     assert not blocked and not errors, (blocked, errors)
     context.close()
-    print("✓ 简历导入：授权、解析器不可用可手工继续、坏 PDF 不误报、重试核对与手机布局", flush=True)
+    print("✓ 简历导入：授权、坏 PDF 处理、按需同步、目录重试、来源核对、隐私与手机布局", flush=True)
 
 
 def manual_actions(browser, origin, pictures):
@@ -2387,22 +2526,24 @@ def packaged_navigation(browser, origin):
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
         page.goto(origin)
-        unsupported = page.locator(
-            ",".join(f'main a[href^="{path}"]' for path in (
-                "/boss", "/liepin", "/51job", "/zhilian", "/ai-config", "/env-config"
-            ))
-        )
+        expect(page.get_by_role("tab")).to_have_text(PORTABLE_TABS)
+        expect_navigation(page.get_by_role("navigation", name="应用导航", exact=True), PORTABLE_TABS, {})
+        unsupported = page.locator(",".join(f'a[href^="{path}"]' for path in (
+            "/boss", "/liepin", "/51job", "/zhilian", "/candidates", "/assistant", "/env-config"
+        )))
         tab(page, "渠道与通知")
         expect(page.get_by_role("heading", name="渠道与通知", level=1, exact=True)).to_be_visible()
+        expect(page.get_by_role("link", name="AI 与通知", exact=True)).to_have_attribute("href", "/ai-config?from=channels")
         expect(unsupported).to_have_count(0, timeout=3000)
         button(page, "去岗位雷达").click()
         expect(button(page, "导入本机记录")).to_be_enabled()
         tab(page, "简历材料")
         expect(page.get_by_role("heading", name="简历材料", level=1, exact=True)).to_be_visible()
+        expect(page.get_by_role("link", name="AI 与通知", exact=True)).to_have_attribute("href", "/ai-config?from=materials")
         expect(unsupported).to_have_count(0)
         assert not errors, errors
         assert state(page) is None
-        print("✓ 桌面导出：不显示六个普通模式入口，保留岗位历史导入入口，零浏览器异常", flush=True)
+        print("✓ 便携版：五个工作台页签，保留 AI 与通知及历史导入，隐藏七个全功能版入口，零浏览器异常", flush=True)
     finally:
         page.close()
 

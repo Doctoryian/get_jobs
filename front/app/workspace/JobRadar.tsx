@@ -4,6 +4,7 @@ import { useMemo, useState, type FormEvent } from 'react'
 import { ArrowDownToLine, ArrowRight, Bookmark, BriefcaseBusiness, Building2, CircleHelp, GitCompareArrows, MapPin, Plus, Radar, Search, SlidersHorizontal, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { indexCrossSourceApplications, indexRejectedCompanyRoles } from '@/lib/cross-source'
+import { canSkipRejectedRole } from '@/lib/role-family'
 import {
   APPLICATION_SIGNALS, DEFAULT_FILTERS, JOB_STAGES, LIMITS, ORDER, SOURCES, WORKPLACES,
   filterJobs, isUnreviewedOpportunity, jobApplicationSignal, manualApplicationSignals, matchJob, setJobStage,
@@ -102,7 +103,7 @@ export function JobRadar({ desk, compare, onCompare, onCompareView, open, add, i
         <SelectField label="排序方式" options={ORDER} value={draft.order} onChange={e => set('order', e.target.value as Filters['order'])} />
         <Checkbox checked={draft.includeUnknownSalary} onChange={e => set('includeUnknownSalary', e.target.checked)}>筛薪时保留没有可比月薪的岗位</Checkbox>
       </div>}
-      {isFilter && <div className="ws-active-chips" aria-label="当前生效筛选">
+      {isFilter && <fieldset className="ws-active-chips min-w-0 border-0 p-0" aria-label="当前生效筛选">
         {data.filters.query.trim() && (
           <span className="ws-chip">
             关键词：{data.filters.query.trim()}
@@ -151,7 +152,7 @@ export function JobRadar({ desk, compare, onCompare, onCompareView, open, add, i
             <button type="button" className="ws-chip-x" aria-label="清除筛选：含未知月薪" onClick={() => apply({ ...data.filters, includeUnknownSalary: false })}><X size={12} aria-hidden="true" /></button>
           </span>
         )}
-      </div>}
+      </fieldset>}
       <div className="ws-actions ws-filter-actions">
         <Button type="button" variant="ghost" onClick={() => setExtra(!extra)} aria-expanded={extra} aria-controls="workspace-advanced-filters">
           <SlidersHorizontal aria-hidden="true" />{extra ? '收起高级筛选' : '更多筛选与排序'}
@@ -227,7 +228,9 @@ export function JobRadar({ desk, compare, onCompare, onCompareView, open, add, i
             <FitPill fit={matchJob(job, data.preferences)} />
             <span className={'ws-pill' + (job.stage === 'rejected' ? ' ws-pill-red' : '')}>{JOB_STAGES[job.stage]}</span>
             <ApplicationSignalPill signal={jobApplicationSignal(job, attempts.get(job.id))} />
-            {rejectedSiblings.length > 0 && <span className="ws-pill ws-pill-red">同司同类已被拒 · 建议跳过</span>}
+            {rejectedSiblings.length > 0 && (canSkipRejectedRole(job, data.manualActions)
+              ? <span className="ws-pill ws-pill-red">同司同类已被拒 · 建议跳过</span>
+              : <span className="ws-pill ws-pill-warm">同司其他岗位已被拒 · 保留跟进</span>)}
             {clues > 0 && <span className="ws-pill ws-pill-warm">其他来源有 {clues} 条投递线索</span>}
           </div>
           {job.description && <p className="ws-clamp ws-muted">{job.description}</p>}
