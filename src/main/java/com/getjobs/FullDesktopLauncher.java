@@ -3,6 +3,9 @@ package com.getjobs;
 import com.getjobs.application.service.AccountRiskService;
 import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.application.service.ScheduledDeliveryService;
+import com.getjobs.desktop.DesktopIcon;
+import com.getjobs.desktop.FullUpdateChecks;
+import com.getjobspreview.DesktopReleaseCheck;
 import com.getjobs.worker.common.DeliverySafetyGuard;
 import com.getjobs.worker.dto.JobProgressMessage;
 import com.getjobs.worker.manager.PlaywrightManager;
@@ -13,13 +16,13 @@ import com.getjobs.worker.service.ZhilianJobService;
 import org.springframework.boot.SpringApplication;
 import org.springframework.context.ConfigurableApplicationContext;
 
-import javax.swing.BorderFactory;
 import javax.swing.Box;
 import javax.swing.BoxLayout;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComponent;
 import javax.swing.JDialog;
+import javax.swing.ImageIcon;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JPanel;
@@ -31,8 +34,10 @@ import javax.swing.Timer;
 import javax.swing.UIManager;
 import javax.swing.WindowConstants;
 import javax.swing.border.EmptyBorder;
+import javax.swing.plaf.basic.BasicScrollBarUI;
 import java.awt.BasicStroke;
 import java.awt.BorderLayout;
+import java.awt.CardLayout;
 import java.awt.Color;
 import java.awt.Component;
 import java.awt.Cursor;
@@ -46,7 +51,9 @@ import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GraphicsEnvironment;
 import java.awt.GridLayout;
-import java.awt.Image;
+import java.awt.Insets;
+import java.awt.RadialGradientPaint;
+import java.awt.Rectangle;
 import java.awt.Point;
 import java.awt.RenderingHints;
 import java.awt.SystemTray;
@@ -61,12 +68,9 @@ import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.event.WindowFocusListener;
 import java.awt.geom.RoundRectangle2D;
-import java.awt.image.BufferedImage;
 import java.io.BufferedReader;
 import java.io.IOException;
-import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.io.OutputStream;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.io.RandomAccessFile;
@@ -87,7 +91,6 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.Properties;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -99,52 +102,16 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 
-/**
- * Get Job 全功能 Windows 桌面控制中心：
- * - 单窗口秒开（<0.5s 立即显示），重复双击静默唤起已有窗口（零干扰弹窗）；
- * - 零原生 JOptionPane：关闭/退出/报错/风控人工接管全部使用与深墨绿主界面统一的自绘圆角 FlatDialog + 柔和遮罩；
- * - 自定义现代扁平托盘右键菜单 + 三态色点动态托盘图标（青绿空闲 / 橙色运行 / 红色人工接管告警）；
- * - 四平台全对称「抓岗打分」+ 顶部「全平台抓岗」一键巡航；
- * - 风控健康度实时指标（本小时/今日配额 + 待投高分计数徽章）+ AI 门槛 ±5 + 3 档节奏 + 跨平台去重；
- * - 快捷入口直达「候选总池」「AI 求职助理」「简历核对」「AI 与通知」+ 可折叠深色实时日志抽屉。
- */
+import static com.getjobs.DesktopTone.*;
+
+/** Get Job 全功能 Windows 控制中心。工作台、确认弹窗和托盘共用主题，不共享浏览器偏好。 */
 public final class FullDesktopLauncher {
     private static final String APP_TITLE = "Get Job · 智能求职工作台";
     private static final int DEFAULT_PORT = 9527;
     private static final String WAKEUP_FILE = "desktop-wakeup.info";
-    private static final String PREFS_FILE = "desktop-prefs.properties";
-    private static final String PREF_CLOSE_ACTION = "closeAction"; // ask | tray | exit
-
-    // 现代扁平配色规范（Teal + Deep Slate + Soft Surface，均满足 WCAG 4.5:1 对比度）
-    private static final Color HEADER_START = new Color(11, 38, 35);
-    private static final Color HEADER_END = new Color(19, 78, 74);
-    private static final Color SURFACE_BG = new Color(244, 247, 248);
-    private static final Color CARD_BG = Color.WHITE;
-    private static final Color CARD_BORDER = new Color(226, 232, 240);
-    private static final Color SUBTLE_ROW_BG = new Color(248, 250, 252);
-    private static final Color TEXT_PRIMARY = new Color(15, 23, 42);
-    private static final Color TEXT_MUTED = new Color(71, 85, 105);
-    private static final Color TEAL_PRIMARY = new Color(15, 118, 100);
-    private static final Color TEAL_HOVER = new Color(11, 93, 81);
-    private static final Color TEAL_SOFT = new Color(240, 253, 250);
-    private static final Color TEAL_BORDER = new Color(153, 246, 228);
-    private static final Color ORANGE_ACCENT = new Color(234, 88, 12);
-    private static final Color ORANGE_HOVER = new Color(194, 65, 12);
-    private static final Color DANGER_RED = new Color(220, 38, 38);
-    private static final Color DANGER_HOVER = new Color(185, 28, 28);
-    private static final Color DANGER_SOFT = new Color(254, 242, 242);
-    private static final Color DANGER_BORDER = new Color(252, 165, 165);
-    private static final Color STATUS_GREEN_BG = new Color(220, 252, 231);
-    private static final Color STATUS_GREEN_FG = new Color(21, 128, 61);
-    private static final Color STATUS_ORANGE_BG = new Color(255, 237, 213);
-    private static final Color STATUS_ORANGE_FG = new Color(194, 65, 12);
-    private static final Color STATUS_BLUE_BG = new Color(224, 242, 254);
-    private static final Color STATUS_BLUE_FG = new Color(3, 105, 161);
-    private static final Color STATUS_GRAY_BG = new Color(241, 245, 249);
-    private static final Color STATUS_GRAY_FG = new Color(100, 116, 139);
-    private static final Color TERM_BG = new Color(15, 23, 42);
-    private static final Color TERM_HEADER_BG = new Color(30, 41, 59);
-    private static final Color TERM_FG = new Color(226, 232, 240);
+    private static final Color TRAY_IDLE = new Color(0x10b981);
+    private static final Color TRAY_RUNNING = new Color(0xef8a20);
+    private static final Color TRAY_ALERT = new Color(0xe32f51);
 
     private FullDesktopLauncher() {}
 
@@ -202,7 +169,7 @@ public final class FullDesktopLauncher {
             int port = resolvePort();
             String accessCode = resolveAccessCode(dataDir);
             URI homeUrl = URI.create("http://127.0.0.1:" + port + "/");
-            String version = System.getProperty("getjobs.desktop.version", "2.6.0");
+            String version = System.getProperty("getjobs.desktop.version", "2.6.2");
 
             AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
             AtomicReference<ControlWindow> windowRef = new AtomicReference<>();
@@ -496,101 +463,19 @@ public final class FullDesktopLauncher {
         }
     }
 
-    static Image createCloverIconWithDot(int size, Color dotColor) {
-        BufferedImage img = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
-        Graphics2D g = img.createGraphics();
-        try {
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g.setPaint(new GradientPaint(0, 0, new Color(20, 184, 166), size, size, new Color(13, 148, 136)));
-            g.fillRoundRect(0, 0, size, size, size / 3, size / 3);
-            g.setColor(Color.WHITE);
-            int r = Math.max(3, size / 4);
-            int c = size / 2;
-            g.fillOval(c - r - 1, c - r - 1, r + 1, r + 1);
-            g.fillOval(c, c - r - 1, r + 1, r + 1);
-            g.fillOval(c - r - 1, c, r + 1, r + 1);
-            g.fillOval(c, c, r + 1, r + 1);
-            if (dotColor != null) {
-                int dotD = Math.max(5, (int) Math.round(size * 0.36));
-                int dx = size - dotD;
-                int dy = size - dotD;
-                g.setColor(Color.WHITE);
-                g.fillOval(dx - 1, dy - 1, dotD + 2, dotD + 2);
-                g.setColor(dotColor);
-                g.fillOval(dx, dy, dotD, dotD);
-            }
-        } finally {
-            g.dispose();
-        }
-        return img;
-    }
-
-    private static Image createCloverIcon(int size) {
-        return createCloverIconWithDot(size, null);
-    }
-
-    private static Image createAlertIcon(int size, boolean danger) {
-        BufferedImage img = new BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB);
-        Graphics2D g = img.createGraphics();
-        try {
-            g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g.setColor(danger ? new Color(254, 226, 226) : new Color(204, 251, 241));
-            g.fillOval(0, 0, size, size);
-            g.setColor(danger ? DANGER_RED : TEAL_PRIMARY);
-            g.setStroke(new BasicStroke(Math.max(2f, size / 11f), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
-            int cx = size / 2;
-            if (danger) {
-                g.drawLine(cx, (int) (size * 0.28), cx, (int) (size * 0.56));
-                g.fillOval(cx - 2, (int) (size * 0.67), 4, 4);
-            } else {
-                // 优雅的最小化/托盘电源环图标
-                int r = (int) (size * 0.22);
-                g.drawArc(cx - r, cx - r, r * 2, r * 2, 130, 280);
-                g.drawLine(cx, (int) (size * 0.24), cx, cx);
-            }
-        } finally {
-            g.dispose();
-        }
-        return img;
-    }
-
-    private static String readClosePreference(Path dataDir) {
-        Path file = dataDir.resolve(PREFS_FILE);
-        if (!Files.isRegularFile(file)) return "ask";
-        Properties p = new Properties();
-        try (InputStream in = Files.newInputStream(file)) {
-            p.load(in);
-            String val = p.getProperty(PREF_CLOSE_ACTION, "ask").trim().toLowerCase();
-            return ("tray".equals(val) || "exit".equals(val)) ? val : "ask";
-        } catch (Exception ignored) {
-            return "ask";
-        }
-    }
-
-    private static void saveClosePreference(Path dataDir, String action) {
-        Path file = dataDir.resolve(PREFS_FILE);
-        Properties p = new Properties();
-        if (Files.isRegularFile(file)) {
-            try (InputStream in = Files.newInputStream(file)) { p.load(in); } catch (Exception ignored) {}
-        }
-        String safe = ("tray".equals(action) || "exit".equals(action)) ? action : "ask";
-        p.setProperty(PREF_CLOSE_ACTION, safe);
-        try (OutputStream out = Files.newOutputStream(file)) {
-            p.store(out, "Get Job Desktop Preferences");
-        } catch (Exception ignored) {}
-    }
-
     static JLabel versionBadge(String version) {
-        String caption = "全功能版 v" + version + " · GitHub 手动更新";
+        String caption = "全功能版 v" + version;
         StatusPill badge = new StatusPill(caption);
-        badge.setTone(caption, new Color(255, 255, 255, 28), new Color(204, 251, 241));
+        badge.setAlignmentX(0f);
+        badge.setBorder(new EmptyBorder(1, 0, 1, 0));
+        badge.setTone(caption, CARD, MUTED);
         return badge;
     }
 
     static List<JButton> workspaceShortcuts(Consumer<String> open) {
         List<JButton> shortcuts = new ArrayList<>();
         for (String[] target : new String[][]{
-                {"查看本轮结果", "/candidates?radar=ROUND"}, {"打开待核实", "/#verify"}, {"回到今天", "/#today"}}) {
+                {"查看本轮结果", "/candidates?radar=ROUND"}, {"打开待核实", "/#verify"}}) {
             var shortcut = new FlatButton(target[0], ButtonStyle.SECONDARY, 7, true);
             shortcut.setEnabled(false);
             shortcut.addActionListener(event -> open.accept(target[1]));
@@ -723,20 +608,23 @@ public final class FullDesktopLauncher {
     // ==================== 自定义现代扁平圆角组件 ====================
 
     private enum ButtonStyle {
-        PRIMARY, SECONDARY, ORANGE, DANGER, DANGER_OUTLINE, HEADER_PRIMARY, HEADER_GHOST, HEADER_ORANGE, PILL_ACTIVE, PILL_IDLE
+        PRIMARY, SECONDARY, TINT, ORANGE, DANGER, DANGER_OUTLINE, PILL_ACTIVE, PILL_IDLE, NAV, GHOST, PLATFORM
     }
 
     private static final class FlatButton extends JButton {
         @java.io.Serial
         private static final long serialVersionUID = -1810201987759643686L;
         private ButtonStyle style;
-        private boolean hovered = false;
-        private boolean pressed = false;
         private final int radius;
         private final boolean compact;
 
         FlatButton(String text, ButtonStyle style) {
-            this(text, style, 9, false);
+            this(text, style, 10, false);
+        }
+
+        FlatButton(String text, ButtonStyle style, DesktopGlyph glyph) {
+            this(text, style);
+            setIcon(glyph);
         }
 
         FlatButton(String text, ButtonStyle style, int radius) {
@@ -745,169 +633,204 @@ public final class FullDesktopLauncher {
 
         FlatButton(String text, ButtonStyle style, int radius, boolean compact) {
             super(text);
-            this.style = style;
             this.radius = radius;
             this.compact = compact;
-            applyFont(style);
+            setButtonStyle(style);
             setFocusPainted(false);
             setBorderPainted(false);
             setContentAreaFilled(false);
+            setRolloverEnabled(true);
             setOpaque(false);
             setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-            addMouseListener(new MouseAdapter() {
-                @Override public void mouseEntered(MouseEvent e) { hovered = true; repaint(); }
-                @Override public void mouseExited(MouseEvent e) { hovered = false; pressed = false; repaint(); }
-                @Override public void mousePressed(MouseEvent e) { pressed = true; repaint(); }
-                @Override public void mouseReleased(MouseEvent e) { pressed = false; repaint(); }
-            });
-        }
-
-        private void applyFont(ButtonStyle s) {
-            boolean bold = s == ButtonStyle.PRIMARY || s == ButtonStyle.HEADER_PRIMARY || s == ButtonStyle.HEADER_ORANGE
-                    || s == ButtonStyle.DANGER || s == ButtonStyle.ORANGE || s == ButtonStyle.PILL_ACTIVE;
-            setFont(new Font("Microsoft YaHei UI", bold ? Font.BOLD : Font.PLAIN, compact ? 11 : 12));
         }
 
         void setButtonStyle(ButtonStyle next) {
-            if (this.style != next) {
-                this.style = next;
-                applyFont(next);
-                repaint();
-            }
+            if (style == next) return;
+            style = next;
+            boolean bold = switch (next) {
+                case PRIMARY, DANGER, TINT, ORANGE, PILL_ACTIVE -> true;
+                default -> false;
+            };
+            setFont(new Font("Microsoft YaHei UI", bold ? Font.BOLD : Font.PLAIN, compact ? 12 : 13));
+            repaint();
         }
 
         @Override
-        public void setEnabled(boolean b) {
-            super.setEnabled(b);
-            setCursor(Cursor.getPredefinedCursor(b ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
-            if (!b) {
-                hovered = false;
-                pressed = false;
-            }
-            repaint();
+        public void setEnabled(boolean enabled) {
+            super.setEnabled(enabled);
+            setCursor(Cursor.getPredefinedCursor(enabled ? Cursor.HAND_CURSOR : Cursor.DEFAULT_CURSOR));
+        }
+
+        private int glyphWidth() {
+            return getIcon() == null ? 0 : getIcon().getIconWidth() + (getText().isEmpty() ? 0 : 5);
         }
 
         @Override
         public Dimension getPreferredSize() {
             FontMetrics fm = getFontMetrics(getFont());
-            int padX = compact ? 16 : 24;
-            int minH = compact ? 25 : 31;
-            int w = fm.stringWidth(getText()) + padX;
-            int h = Math.max(minH, fm.getHeight() + (compact ? 8 : 13));
-            return new Dimension(w, h);
+            if (style == ButtonStyle.NAV) return new Dimension(150, 42);
+            if (style == ButtonStyle.PLATFORM) return new Dimension(120, 45);
+            int w = fm.stringWidth(getText()) + glyphWidth() + (compact ? 16 : 23);
+            return new Dimension(w, Math.max(compact ? 27 : 34, fm.getHeight() + (compact ? 8 : 13)));
         }
 
-        @Override
-        public Dimension getMaximumSize() {
-            return getPreferredSize();
+        @Override public Dimension getMinimumSize() { return getPreferredSize(); }
+        @Override public Dimension getMaximumSize() {
+            return style == ButtonStyle.NAV ? new Dimension(Integer.MAX_VALUE, 42) : getPreferredSize();
         }
 
         @Override
         protected void paintComponent(Graphics g) {
-            Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setRenderingHint(RenderingHints.KEY_TEXT_ANTIALIASING, RenderingHints.VALUE_TEXT_ANTIALIAS_LCD_HRGB);
-
-            Color bg;
-            Color fg;
-            Color border = null;
-            if (!isEnabled()) {
-                if (style == ButtonStyle.HEADER_PRIMARY || style == ButtonStyle.HEADER_GHOST || style == ButtonStyle.HEADER_ORANGE) {
-                    bg = new Color(255, 255, 255, 16);
-                    fg = new Color(153, 246, 228, 145);
-                    border = new Color(255, 255, 255, 28);
+            Graphics2D pen = (Graphics2D) g.create();
+            try {
+                pen.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                boolean pressed = getModel().isPressed() && getModel().isArmed();
+                boolean hover = getModel().isRollover();
+                Color fg = INK.on(this);
+                Color bg = CARD.on(this);
+                Color border = CONTROL_LINE.on(this);
+                boolean gradient = false;
+                if (!isEnabled()) {
+                    fg = DISABLED.on(this);
+                    bg = SUBTLE.on(this);
+                    border = LINE.on(this);
                 } else {
-                    bg = new Color(241, 245, 249);
-                    fg = new Color(148, 163, 184);
-                    border = new Color(226, 232, 240);
-                }
-            } else {
-                switch (style) {
-                    case PRIMARY -> {
-                        bg = pressed ? new Color(17, 94, 89) : (hovered ? TEAL_HOVER : TEAL_PRIMARY);
-                        fg = Color.WHITE;
-                    }
-                    case HEADER_PRIMARY -> {
-                        bg = pressed ? new Color(15, 118, 110) : (hovered ? new Color(45, 212, 191) : new Color(20, 184, 166));
-                        fg = new Color(6, 29, 27);
-                    }
-                    case HEADER_ORANGE -> {
-                        bg = pressed ? new Color(154, 52, 18) : (hovered ? new Color(251, 146, 60) : ORANGE_ACCENT);
-                        fg = Color.WHITE;
-                    }
-                    case HEADER_GHOST -> {
-                        bg = hovered ? new Color(255, 255, 255, 34) : new Color(255, 255, 255, 18);
-                        fg = new Color(240, 253, 250);
-                        border = new Color(255, 255, 255, 45);
-                    }
-                    case ORANGE -> {
-                        bg = pressed ? new Color(154, 52, 18) : (hovered ? ORANGE_HOVER : ORANGE_ACCENT);
-                        fg = Color.WHITE;
-                    }
-                    case DANGER -> {
-                        bg = pressed ? new Color(153, 27, 27) : (hovered ? DANGER_HOVER : DANGER_RED);
-                        fg = Color.WHITE;
-                    }
-                    case DANGER_OUTLINE -> {
-                        bg = hovered ? new Color(254, 226, 226) : DANGER_SOFT;
-                        fg = DANGER_RED;
-                        border = DANGER_BORDER;
-                    }
-                    case PILL_ACTIVE -> {
-                        bg = hovered ? TEAL_HOVER : TEAL_PRIMARY;
-                        fg = Color.WHITE;
-                    }
-                    case PILL_IDLE -> {
-                        bg = hovered ? new Color(226, 232, 240) : Color.WHITE;
-                        fg = TEXT_MUTED;
-                        border = new Color(203, 213, 225);
-                    }
-                    default -> {
-                        bg = pressed ? new Color(226, 232, 240) : (hovered ? new Color(241, 245, 249) : Color.WHITE);
-                        fg = TEXT_PRIMARY;
-                        border = new Color(203, 213, 225);
+                    switch (style) {
+                        case PRIMARY, PILL_ACTIVE -> {
+                            gradient = true;
+                            fg = Color.WHITE;
+                            border = null;
+                        }
+                        case ORANGE, DANGER -> {
+                            bg = style == ButtonStyle.DANGER ? new Color(0xc92a50) : new Color(0xb4510b);
+                            if (hover || pressed) bg = bg.darker();
+                            fg = Color.WHITE;
+                            border = null;
+                        }
+                        case DANGER_OUTLINE -> {
+                            fg = DANGER_INK.on(this);
+                            bg = (pressed || hover ? DANGER_BG : CARD).on(this);
+                            border = DANGER_LINE.on(this);
+                        }
+                        case TINT -> {
+                            fg = ACCENT_INK.on(this);
+                            bg = (pressed || hover ? ACCENT_LINE : ACCENT_BG).on(this);
+                            border = ACCENT_LINE.on(this);
+                        }
+                        case NAV, GHOST, PLATFORM -> {
+                            boolean tab = style == ButtonStyle.PLATFORM;
+                            fg = isSelected() || pressed || hover ? ACCENT_INK.on(this) : MUTED.on(this);
+                            bg = isSelected() ? ACCENT_BG.on(this) : (pressed || hover ? SUBTLE.on(this)
+                                    : (tab ? CARD.on(this) : new Color(0, true)));
+                            border = tab ? (isSelected() ? ACCENT.on(this) : LINE.on(this)) : null;
+                        }
+                        case PILL_IDLE, SECONDARY -> {
+                            if (style == ButtonStyle.PILL_IDLE) fg = MUTED.on(this);
+                            if (hover || pressed) {
+                                bg = (pressed ? ACCENT_LINE : ACCENT_BG).on(this);
+                                border = ACCENT_LINE.on(this);
+                                fg = ACCENT_INK.on(this);
+                            }
+                        }
                     }
                 }
+                int w = getWidth();
+                int h = getHeight();
+                int arc = radius * 2;
+                if (gradient) {
+                    Color start = new Color(pressed ? 0x6033be : hover ? 0x7140ce : 0x8050dc);
+                    Color end = new Color(pressed ? 0x4821a2 : hover ? 0x5530bd : 0x673bd4);
+                    pen.setPaint(new GradientPaint(0, 0, start, w, h, end));
+                } else {
+                    pen.setColor(bg);
+                }
+                pen.fillRoundRect(0, 0, w, h, arc, arc);
+                if (border != null) {
+                    pen.setColor(border);
+                    pen.draw(new RoundRectangle2D.Double(.5, .5, w - 1, h - 1, arc, arc));
+                }
+                pen.setFont(getFont());
+                pen.setColor(fg);
+                FontMetrics fm = pen.getFontMetrics();
+                int x = style == ButtonStyle.NAV ? 13 : (w - fm.stringWidth(getText()) - glyphWidth()) / 2;
+                if (getIcon() != null) getIcon().paintIcon(this, pen, x, (h - getIcon().getIconHeight()) / 2);
+                pen.drawString(getText(), x + glyphWidth() + (style == ButtonStyle.NAV ? 6 : 0), (h - fm.getHeight()) / 2 + fm.getAscent());
+                if (hasFocus() && isEnabled()) {
+                    pen.setColor(fg.equals(Color.WHITE) ? new Color(255, 255, 255, 210) : FOCUS.on(this));
+                    pen.setStroke(new BasicStroke(1.5f));
+                    pen.drawRoundRect(3, 3, w - 7, h - 7, arc - 5, arc - 5);
+                }
+            } finally {
+                pen.dispose();
             }
-
-            g2.setColor(bg);
-            g2.fill(new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), radius, radius));
-            if (border != null) {
-                g2.setColor(border);
-                g2.setStroke(new BasicStroke(1f));
-                g2.draw(new RoundRectangle2D.Double(0.5, 0.5, getWidth() - 1, getHeight() - 1, radius, radius));
-            }
-
-            g2.setFont(getFont());
-            g2.setColor(fg);
-            FontMetrics fm = g2.getFontMetrics();
-            int tx = (getWidth() - fm.stringWidth(getText())) / 2;
-            int ty = (getHeight() - fm.getHeight()) / 2 + fm.getAscent();
-            g2.drawString(getText(), tx, ty);
-            if (hasFocus() && isEnabled()) {
-                g2.setColor(fg);
-                g2.setStroke(new BasicStroke(1.5f));
-                g2.drawRoundRect(3, 3, getWidth() - 7, getHeight() - 7, radius, radius);
-            }
-            g2.dispose();
         }
+    }
+
+    private static JCheckBox checkbox(String text) {
+        JCheckBox box = new JCheckBox(text);
+        box.setOpaque(false);
+        box.setIcon(new javax.swing.Icon() {
+            @Override public int getIconWidth() { return 16; }
+            @Override public int getIconHeight() { return 16; }
+            @Override public void paintIcon(Component c, Graphics g, int x, int y) {
+                Graphics2D pen = (Graphics2D) g.create();
+                try {
+                    pen.translate(x, y);
+                    pen.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                    pen.setColor(box.isSelected() ? new Color(0x7040d9) : SUBTLE.on(c));
+                    pen.fillRoundRect(1, 1, 14, 14, 7, 7);
+                    pen.setColor((box.isSelected() || box.hasFocus() ? ACCENT : DISABLED).on(c));
+                    pen.drawRoundRect(1, 1, 14, 14, 7, 7);
+                    if (box.isSelected()) {
+                        pen.setColor(Color.WHITE);
+                        pen.setStroke(new BasicStroke(1.7f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        pen.drawPolyline(new int[]{4, 7, 12}, new int[]{8, 11, 5}, 3);
+                    }
+                } finally {
+                    pen.dispose();
+                }
+            }
+        });
+        return box;
+    }
+
+    private static void styleScrollBar(javax.swing.JScrollBar bar) {
+        bar.setUI(new BasicScrollBarUI() {
+            @Override protected JButton createDecreaseButton(int direction) {
+                JButton spacer = new JButton();
+                spacer.setPreferredSize(new Dimension());
+                return spacer;
+            }
+            @Override protected JButton createIncreaseButton(int direction) {
+                return createDecreaseButton(direction);
+            }
+            @Override protected void paintTrack(Graphics g, JComponent c, Rectangle bounds) {
+                g.setColor(SUBTLE.on(c));
+                g.fillRect(bounds.x, bounds.y, bounds.width, bounds.height);
+            }
+            @Override protected void paintThumb(Graphics g, JComponent c, Rectangle bounds) {
+                g.setColor((isThumbRollover() ? ACCENT : DISABLED).on(c));
+                g.fillRoundRect(bounds.x + 3, bounds.y + 3, bounds.width - 6, bounds.height - 6, 7, 7);
+            }
+        });
+        bar.setPreferredSize(new Dimension(12, 12));
     }
 
     private static class RoundedCard extends JPanel {
         @java.io.Serial
         private static final long serialVersionUID = 5192295343059572719L;
-        private Color fill;
-        private Color stroke;
+        private DesktopTone fill;
+        private DesktopTone stroke;
         private final int radius;
 
-        RoundedCard(Color fill, Color stroke, int radius) {
+        RoundedCard(DesktopTone fill, DesktopTone stroke, int radius) {
             this.fill = fill;
             this.stroke = stroke;
             this.radius = radius;
             setOpaque(false);
         }
 
-        void setColors(Color fill, Color stroke) {
+        void setColors(DesktopTone fill, DesktopTone stroke) {
             this.fill = fill;
             this.stroke = stroke;
             repaint();
@@ -917,12 +840,12 @@ public final class FullDesktopLauncher {
         protected void paintComponent(Graphics g) {
             Graphics2D g2 = (Graphics2D) g.create();
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setColor(fill);
-            g2.fill(new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), radius, radius));
+            g2.setColor(fill.on(this));
+            g2.fill(new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), radius * 2, radius * 2));
             if (stroke != null) {
-                g2.setColor(stroke);
+                g2.setColor(stroke.on(this));
                 g2.setStroke(new BasicStroke(1f));
-                g2.draw(new RoundRectangle2D.Double(0.5, 0.5, getWidth() - 1, getHeight() - 1, radius, radius));
+                g2.draw(new RoundRectangle2D.Double(0.5, 0.5, getWidth() - 1, getHeight() - 1, radius * 2, radius * 2));
             }
             g2.dispose();
             super.paintComponent(g);
@@ -935,8 +858,8 @@ public final class FullDesktopLauncher {
         private boolean indeterminate = true;
         private int value = 0;
         private float slidePhase = 0f;
-        private Color trackColor = new Color(186, 230, 253);
-        private Color fillColor = TEAL_PRIMARY;
+        private DesktopTone trackColor = ACCENT_LINE;
+        private DesktopTone fillColor = ACCENT;
         private final Timer animTimer;
 
         FlatProgressBar() {
@@ -952,7 +875,7 @@ public final class FullDesktopLauncher {
             animTimer.start();
         }
 
-        void setColors(Color track, Color fill) {
+        void setColors(DesktopTone track, DesktopTone fill) {
             this.trackColor = track;
             this.fillColor = fill;
             repaint();
@@ -978,10 +901,10 @@ public final class FullDesktopLauncher {
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
             int w = getWidth();
             int h = getHeight();
-            g2.setColor(trackColor);
+            g2.setColor(trackColor.on(this));
             g2.fill(new RoundRectangle2D.Double(0, 0, w, h, h, h));
 
-            g2.setColor(fillColor);
+            g2.setColor(fillColor.on(this));
             if (indeterminate) {
                 double barW = Math.max(60, w * 0.28);
                 double x = (slidePhase - 0.28) * w;
@@ -1001,8 +924,7 @@ public final class FullDesktopLauncher {
     private static final class StatusPill extends JLabel {
         @java.io.Serial
         private static final long serialVersionUID = -1457710644842686371L;
-        private Color bgColor = STATUS_GRAY_BG;
-        private Color fgColor = STATUS_GRAY_FG;
+        private DesktopTone bgColor = SUBTLE;
 
         StatusPill(String text) {
             super(text);
@@ -1011,11 +933,10 @@ public final class FullDesktopLauncher {
             setOpaque(false);
         }
 
-        void setTone(String text, Color bg, Color fg) {
+        void setTone(String text, DesktopTone bg, DesktopTone fg) {
             setText(text);
             this.bgColor = bg;
-            this.fgColor = fg;
-            setForeground(fg);
+            fg.foreground(this);
             repaint();
         }
 
@@ -1023,15 +944,14 @@ public final class FullDesktopLauncher {
         protected void paintComponent(Graphics g) {
             Graphics2D g2 = (Graphics2D) g.create();
             g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setColor(bgColor);
+            g2.setColor(bgColor.on(this));
             g2.fill(new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), getHeight(), getHeight()));
             g2.dispose();
-            setForeground(fgColor);
             super.paintComponent(g);
         }
     }
 
-    // ==================== 自定义深墨绿圆角模态弹窗（彻底替代原生丑陋 JOptionPane） ====================
+    // ==================== 桌面确认弹窗 ====================
 
     record DialogResult(int buttonIndex, boolean checked) {}
 
@@ -1058,48 +978,37 @@ public final class FullDesktopLauncher {
                     int h = getHeight();
                     for (int i = shadowPad; i >= 1; i--) {
                         int alpha = (int) (18.0 * (shadowPad - i + 1) / shadowPad);
-                        g2.setColor(new Color(15, 23, 42, alpha));
+                        g2.setColor(new Color(24, 11, 57, alpha));
                         g2.fill(new RoundRectangle2D.Double(
                                 shadowPad - i + 1, shadowPad - i + 2,
                                 w - (shadowPad - i + 1) * 2, h - (shadowPad - i + 1) * 2,
                                 18 + i / 2.0, 18 + i / 2.0));
                     }
-                    g2.setColor(Color.WHITE);
-                    g2.fill(new RoundRectangle2D.Double(shadowPad, shadowPad, w - shadowPad * 2, h - shadowPad * 2, 16, 16));
-                    g2.setColor(dangerTone ? DANGER_BORDER : new Color(203, 213, 225));
+                    g2.setColor(CARD.on(this));
+                    g2.fill(new RoundRectangle2D.Double(shadowPad, shadowPad, w - shadowPad * 2, h - shadowPad * 2, 32, 32));
+                    g2.setColor(LINE.on(this));
                     g2.setStroke(new BasicStroke(1f));
-                    g2.draw(new RoundRectangle2D.Double(shadowPad + 0.5, shadowPad + 0.5, w - shadowPad * 2 - 1, h - shadowPad * 2 - 1, 16, 16));
+                    g2.draw(new RoundRectangle2D.Double(shadowPad + 0.5, shadowPad + 0.5, w - shadowPad * 2 - 1, h - shadowPad * 2 - 1, 32, 32));
                     g2.dispose();
                 }
             };
             shell.setOpaque(false);
             shell.setBorder(new EmptyBorder(shadowPad, shadowPad, shadowPad, shadowPad));
 
-            // 顶部品牌细条
-            JPanel topBar = new JPanel(new BorderLayout()) {
-                @Override
-                protected void paintComponent(Graphics g) {
-                    Graphics2D g2 = (Graphics2D) g.create();
-                    g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                    Color c1 = dangerTone ? new Color(153, 27, 27) : HEADER_START;
-                    Color c2 = dangerTone ? DANGER_RED : HEADER_END;
-                    g2.setPaint(new GradientPaint(0, 0, c1, getWidth(), 0, c2));
-                    g2.fill(new RoundRectangle2D.Double(0, 0, getWidth(), getHeight() + 14, 15, 15));
-                    g2.dispose();
-                }
-            };
+            // Keep the brand strip quiet. Only the warning symbol and final destructive action are red.
+            JPanel topBar = new JPanel(new BorderLayout());
             topBar.setOpaque(false);
-            topBar.setBorder(new EmptyBorder(10, 16, 10, 12));
+            topBar.setBorder(new EmptyBorder(16, 16, 0, 20));
 
             JPanel brand = new JPanel(new FlowLayout(FlowLayout.LEFT, 8, 0));
             brand.setOpaque(false);
-            brand.add(new JLabel(new javax.swing.ImageIcon(createCloverIcon(18))));
+            brand.add(new JLabel(new ImageIcon(DesktopIcon.scaled(23, null))));
             JLabel brandTitle = new JLabel(APP_TITLE);
             brandTitle.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 12));
-            brandTitle.setForeground(new Color(240, 253, 250));
+            MUTED.foreground(brandTitle);
             brand.add(brandTitle);
 
-            FlatButton closeX = new FlatButton("×", ButtonStyle.HEADER_GHOST, 7, true);
+            FlatButton closeX = new FlatButton("×", ButtonStyle.SECONDARY, 7, true);
             closeX.setToolTipText("取消 (Esc)");
             closeX.addActionListener(e -> {
                 selectedOut.set(-1);
@@ -1124,9 +1033,23 @@ public final class FullDesktopLauncher {
             // 中间内容区
             JPanel center = new JPanel(new BorderLayout(14, 0));
             center.setOpaque(false);
-            center.setBorder(new EmptyBorder(20, 22, 14, 22));
+            center.setBorder(new EmptyBorder(21, 24, 22, 28));
 
-            JLabel iconLbl = new JLabel(new javax.swing.ImageIcon(createAlertIcon(40, dangerTone)));
+            JLabel iconLbl = new JLabel() {
+                @Override public Dimension getPreferredSize() { return new Dimension(44, 44); }
+                @Override protected void paintComponent(Graphics g) {
+                    var pen = (Graphics2D) g.create();
+                    try {
+                        pen.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        pen.setColor((dangerTone ? DANGER_BG : ACCENT_BG).on(this));
+                        pen.fillRoundRect(0, 0, 44, 44, 26, 26);
+                        pen.setColor((dangerTone ? DANGER_INK : ACCENT).on(this));
+                        (dangerTone ? DesktopGlyph.ALERT : DesktopGlyph.POWER).draw(pen, 9, 9, 26);
+                    } finally {
+                        pen.dispose();
+                    }
+                }
+            };
             iconLbl.setVerticalAlignment(JLabel.TOP);
             center.add(iconLbl, BorderLayout.WEST);
 
@@ -1135,8 +1058,8 @@ public final class FullDesktopLauncher {
             textCol.setLayout(new BoxLayout(textCol, BoxLayout.Y_AXIS));
 
             JLabel headLbl = new JLabel(heading);
-            headLbl.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 15));
-            headLbl.setForeground(TEXT_PRIMARY);
+            headLbl.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 17));
+            INK.foreground(headLbl);
             headLbl.setAlignmentX(0f);
             textCol.add(headLbl);
             textCol.add(Box.createVerticalStrut(7));
@@ -1145,17 +1068,16 @@ public final class FullDesktopLauncher {
                     + escapeHtml(bodyText).replace("\n", "<br/>")
                     + "</div></html>";
             JLabel bodyLbl = new JLabel(htmlBody);
-            bodyLbl.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
-            bodyLbl.setForeground(TEXT_MUTED);
+            bodyLbl.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 13));
+            MUTED.foreground(bodyLbl);
             bodyLbl.setAlignmentX(0f);
             textCol.add(bodyLbl);
 
             if (checkboxText != null && !checkboxText.isBlank()) {
                 textCol.add(Box.createVerticalStrut(12));
-                JCheckBox remember = new JCheckBox(checkboxText);
-                remember.setOpaque(false);
+                JCheckBox remember = checkbox(checkboxText);
                 remember.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
-                remember.setForeground(new Color(51, 65, 85));
+                INK.foreground(remember);
                 remember.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
                 remember.setAlignmentX(0f);
                 remember.addActionListener(e -> checkedOut.set(remember.isSelected()));
@@ -1167,10 +1089,7 @@ public final class FullDesktopLauncher {
             // 底部按钮行
             JPanel btnRow = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
             btnRow.setOpaque(false);
-            btnRow.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createMatteBorder(1, 0, 0, 0, new Color(241, 245, 249)),
-                    new EmptyBorder(12, 20, 14, 20)
-            ));
+            btnRow.setBorder(new EmptyBorder(0, 20, 20, 16));
             for (int i = 0; i < buttonLabels.length; i++) {
                 final int idx = i;
                 FlatButton b = new FlatButton(buttonLabels[i], buttonStyles[i], 9);
@@ -1200,6 +1119,8 @@ public final class FullDesktopLauncher {
             AtomicBoolean checked = new AtomicBoolean(false);
             JDialog dialog = new JDialog(owner, heading, true);
             dialog.setUndecorated(true);
+            dialog.setDefaultCloseOperation(WindowConstants.DISPOSE_ON_CLOSE);
+            dialog.setIconImages(owner == null ? DesktopIcon.windowImages() : owner.getIconImages());
             dialog.setBackground(new Color(0, 0, 0, 0));
 
             JPanel panel = buildContentPanel(
@@ -1207,6 +1128,7 @@ public final class FullDesktopLauncher {
                     buttonLabels, buttonStyles, selected, checked, dialog::dispose, dialog
             );
             dialog.setContentPane(panel);
+            DesktopTone.apply(dialog.getRootPane(), owner != null && isDark(owner));
             dialog.getRootPane().registerKeyboardAction(
                     e -> { selected.set(-1); dialog.dispose(); },
                     KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
@@ -1223,7 +1145,7 @@ public final class FullDesktopLauncher {
                 JPanel dimmer = new JPanel() {
                     @Override
                     protected void paintComponent(Graphics g) {
-                        g.setColor(new Color(15, 23, 42, 82));
+                        g.setColor(new Color(21, 13, 47, isDark(owner) ? 150 : 85));
                         g.fillRect(0, 0, getWidth(), getHeight());
                     }
                 };
@@ -1261,7 +1183,7 @@ public final class FullDesktopLauncher {
             setAlwaysOnTop(true);
             setBackground(new Color(0, 0, 0, 0));
 
-            RoundedCard card = new RoundedCard(Color.WHITE, new Color(203, 213, 225), 12);
+            RoundedCard card = new RoundedCard(CARD, CONTROL_LINE, 14);
             card.setLayout(new BorderLayout());
             card.setBorder(new EmptyBorder(6, 6, 6, 6));
 
@@ -1270,6 +1192,8 @@ public final class FullDesktopLauncher {
             listPanel.setLayout(new BoxLayout(listPanel, BoxLayout.Y_AXIS));
             card.add(listPanel, BorderLayout.CENTER);
             setContentPane(card);
+            getRootPane().registerKeyboardAction(e -> setVisible(false), KeyStroke.getKeyStroke(KeyEvent.VK_ESCAPE, 0),
+                    JComponent.WHEN_IN_FOCUSED_WINDOW);
 
             addWindowFocusListener(new WindowFocusListener() {
                 @Override public void windowGainedFocus(WindowEvent e) {}
@@ -1286,21 +1210,21 @@ public final class FullDesktopLauncher {
                     setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
                     JLabel lbl = new JLabel(label);
                     lbl.setFont(new Font("Microsoft YaHei UI", bold ? Font.BOLD : Font.PLAIN, 12));
-                    lbl.setForeground(danger ? DANGER_RED : TEXT_PRIMARY);
+                    (danger ? DANGER_INK : INK).foreground(lbl);
                     add(lbl, BorderLayout.WEST);
                     addMouseListener(new MouseAdapter() {
                         @Override public void mouseEntered(MouseEvent e) {
                             hover = true;
-                            lbl.setForeground(danger ? DANGER_HOVER : TEAL_HOVER);
+                            (danger ? DANGER_INK : ACCENT_INK).foreground(lbl);
                             repaint();
                         }
                         @Override public void mouseExited(MouseEvent e) {
                             hover = false;
-                            lbl.setForeground(danger ? DANGER_RED : TEXT_PRIMARY);
+                            (danger ? DANGER_INK : INK).foreground(lbl);
                             repaint();
                         }
                         @Override public void mousePressed(MouseEvent e) {
-                            setVisible(false);
+                            FlatTrayMenu.this.setVisible(false);
                             action.run();
                         }
                     });
@@ -1310,7 +1234,7 @@ public final class FullDesktopLauncher {
                     if (hover) {
                         Graphics2D g2 = (Graphics2D) g.create();
                         g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                        g2.setColor(danger ? DANGER_SOFT : TEAL_SOFT);
+                        g2.setColor((danger ? DANGER_BG : ACCENT_BG).on(this));
                         g2.fill(new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), 8, 8));
                         g2.dispose();
                     }
@@ -1329,7 +1253,7 @@ public final class FullDesktopLauncher {
             wrap.setOpaque(false);
             wrap.setBorder(new EmptyBorder(4, 8, 4, 8));
             JPanel line = new JPanel();
-            line.setBackground(new Color(226, 232, 240));
+            LINE.background(line);
             line.setPreferredSize(new Dimension(170, 1));
             wrap.add(line, BorderLayout.CENTER);
             wrap.setMaximumSize(new Dimension(Integer.MAX_VALUE, 9));
@@ -1341,9 +1265,13 @@ public final class FullDesktopLauncher {
             int w = Math.max(196, getWidth());
             int h = getHeight();
             setSize(w, h);
-            Dimension scr = Toolkit.getDefaultToolkit().getScreenSize();
-            int px = Math.min(Math.max(8, x), scr.width - w - 12);
-            int py = (y - h > 8) ? (y - h) : Math.min(y, scr.height - h - 48);
+            var screen = java.util.Arrays.stream(GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices())
+                    .map(device -> device.getDefaultConfiguration())
+                    .filter(config -> config.getBounds().contains(x, y)).findFirst().orElse(getGraphicsConfiguration());
+            Rectangle bounds = screen.getBounds();
+            Insets insets = Toolkit.getDefaultToolkit().getScreenInsets(screen);
+            int px = Math.max(bounds.x + insets.left, Math.min(x, bounds.x + bounds.width - insets.right - w));
+            int py = Math.max(bounds.y + insets.top, Math.min(y, bounds.y + bounds.height - insets.bottom) - h);
             setLocation(px, py);
             setVisible(true);
             toFront();
@@ -1377,7 +1305,7 @@ public final class FullDesktopLauncher {
         }
     }
 
-    // ==================== 现代桌面控制中心主窗口（v2.3.0） ====================
+    // ==================== 桌面控制中心主窗口 ====================
 
     private static final class ControlWindow {
         private final JFrame frame;
@@ -1386,8 +1314,31 @@ public final class FullDesktopLauncher {
         private final Path dataDir;
         private final Path installDir;
         private final Consumer<ProcessBuilder> shutdown;
-        private final int baseWindowWidth;
-        private final int baseWindowHeight;
+        private final JScrollPane bodyScroll;
+        private final FlatButton themeBtn;
+        private final java.util.EnumMap<Section, FlatButton> navigation = new java.util.EnumMap<>(Section.class);
+        private final JLabel pageTitle = label("概览", 23, true, INK);
+        private final JLabel scheduleDetail;
+        private final FullUpdateChecks updateChecks;
+        private final JCheckBox autoCheckBox = checkbox("自动检查更新");
+        private final JLabel updateStatus = label("尚未检查 · 仅查询 GitHub 正式版", 12, false, MUTED);
+        private final FlatButton checkUpdatesBtn = new FlatButton("检查更新", ButtonStyle.PRIMARY, DesktopGlyph.REFRESH);
+        private final FlatButton updateHint = new FlatButton("有新版本", ButtonStyle.TINT, 7, true);
+        private final FlatButton releaseAction = new FlatButton("查看说明与下载 ↗", ButtonStyle.TINT);
+        private DesktopReleaseCheck.FullRelease availableRelease;
+        private final JPanel pages = new JPanel(new CardLayout()) {
+            @Override public Dimension getPreferredSize() {
+                for (var child : getComponents()) {
+                    if (child.isVisible()) {
+                        var insets = getInsets();
+                        return new Dimension(0, child.getPreferredSize().height + insets.top + insets.bottom);
+                    }
+                }
+                return super.getPreferredSize();
+            }
+        };
+        private final List<PlatformCard> platforms;
+        private final JPanel platformDeck = new JPanel(new CardLayout());
         private static final int LOG_DRAWER_HEIGHT = 178;
 
         private volatile ConfigurableApplicationContext context;
@@ -1442,8 +1393,7 @@ public final class FullDesktopLauncher {
         // 可折叠内嵌实时日志抽屉
         private final RoundedCard logDrawer;
         private final JTextArea logTextArea;
-        private final Component logDrawerSpacer;
-        private boolean logDrawerOpen = false;
+        private volatile boolean logDrawerOpen = false;
 
         private final JCheckBox autoStartBox;
         private final FlatButton closePrefCycleBtn;
@@ -1476,187 +1426,232 @@ public final class FullDesktopLauncher {
             this.dataDir = dataDir;
             this.installDir = installDir;
             this.shutdown = shutdown;
-            this.closePref = readClosePreference(dataDir);
+            ControlPreferences prefs;
+            boolean settingsError = false;
+            try {
+                prefs = ControlPreferences.read(dataDir);
+            } catch (IOException unreadable) {
+                prefs = ControlPreferences.DEFAULT;
+                settingsError = true;
+            }
+            this.closePref = prefs.closeAction();
 
             try {
                 UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
-            } catch (Exception ignored) {}
+            } catch (ReflectiveOperationException | javax.swing.UnsupportedLookAndFeelException unavailable) {
+                System.err.println("Windows 风格不可用，使用 Swing 默认控件。");
+            }
 
             frame = new JFrame(APP_TITLE + "  v" + version);
-            frame.setIconImage(createCloverIcon(32));
+            frame.setIconImages(DesktopIcon.windowImages());
             frame.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
-            frame.setResizable(false);
 
-            JPanel container = new JPanel(new BorderLayout());
-            container.setBackground(SURFACE_BG);
-
-            // ---------- 1. 顶部深墨绿品牌状态栏 ----------
-            JPanel header = new JPanel(new BorderLayout(16, 0)) {
-                @Override
-                protected void paintComponent(Graphics g) {
-                    Graphics2D g2 = (Graphics2D) g.create();
-                    g2.setPaint(new GradientPaint(0, 0, HEADER_START, getWidth(), 0, HEADER_END));
-                    g2.fillRect(0, 0, getWidth(), getHeight());
-                    g2.dispose();
+            JPanel container = new JPanel(new BorderLayout()) {
+                @Override protected void paintComponent(Graphics g) {
+                    Graphics2D pen = (Graphics2D) g.create();
+                    try {
+                        Color canvas = CANVAS.on(this);
+                        pen.setPaint(new RadialGradientPaint(getWidth() * .37f, 35f, Math.max(1f, getWidth() * .79f),
+                                new float[]{0, 1}, new Color[]{HAZE.on(this), canvas}));
+                        pen.fillRect(0, 0, getWidth(), getHeight());
+                    } finally {
+                        pen.dispose();
+                    }
                 }
             };
-            header.setBorder(new EmptyBorder(15, 22, 15, 22));
 
-            JPanel brandLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 12, 0));
-            brandLeft.setOpaque(false);
-            brandLeft.add(new JLabel(new javax.swing.ImageIcon(createCloverIcon(40))));
+            JPanel rail = new JPanel(new BorderLayout()) {
+                @Override protected void paintComponent(Graphics g) {
+                    super.paintComponent(g);
+                    g.setColor(LINE.on(this));
+                    g.drawLine(getWidth() - 1, 0, getWidth() - 1, getHeight());
+                }
+            };
+            CARD.background(rail);
+            rail.setBorder(new EmptyBorder(24, 14, 16, 14));
+            rail.setPreferredSize(new Dimension(184, 0));
+            JPanel top = stack();
+            JPanel brand = row(10);
+            brand.setBorder(new EmptyBorder(0, 5, 0, 0));
+            brand.add(new JLabel(new ImageIcon(DesktopIcon.scaled(40, null))), BorderLayout.WEST);
+            JPanel brandText = stack();
+            brandText.add(label("Get Job", 19, true, INK));
+            brandText.add(Box.createVerticalStrut(2));
+            brandText.add(versionBadge(version));
+            brand.add(brandText);
+            append(top, brand, 32);
 
-            JPanel brandText = new JPanel();
-            brandText.setOpaque(false);
-            brandText.setLayout(new BoxLayout(brandText, BoxLayout.Y_AXIS));
+            for (Section page : Section.values()) {
+                FlatButton item = new FlatButton(page.title, ButtonStyle.NAV, page.glyph);
+                item.addActionListener(e -> showSection(page));
+                item.setMnemonic(KeyEvent.VK_1 + page.ordinal());
+                item.setToolTipText(page.title + "  (Alt+" + (page.ordinal() + 1) + ")");
+                navigation.put(page, item);
+                append(top, item, 6);
+            }
+            rail.add(top, BorderLayout.NORTH);
+            JPanel windowActions = stack();
+            trayBtn = new FlatButton("最小化到托盘", ButtonStyle.NAV, DesktopGlyph.TRAY);
+            trayBtn.setToolTipText("隐藏窗口，保留本机服务和定时任务");
+            trayBtn.addActionListener(e -> minimizeToTray());
+            quitBtn = new FlatButton("安全退出 Get Job", ButtonStyle.NAV, DesktopGlyph.POWER);
+            quitBtn.addActionListener(e -> confirmAndExit());
+            append(windowActions, trayBtn, 2);
+            append(windowActions, quitBtn, 0);
+            rail.add(windowActions, BorderLayout.SOUTH);
+            container.add(rail, BorderLayout.WEST);
 
-            JPanel titleLine = new JPanel();
-            titleLine.setOpaque(false);
-            titleLine.setLayout(new BoxLayout(titleLine, BoxLayout.X_AXIS));
-            titleLine.setAlignmentX(0f);
-            JLabel appTitle = new JLabel("Get Job");
-            appTitle.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 20));
-            appTitle.setForeground(Color.WHITE);
+            JPanel main = row(0);
+            JPanel header = row(12);
+            header.setBorder(new EmptyBorder(22, 28, 18, 24));
+            header.add(pageTitle, BorderLayout.CENTER);
+            JPanel health = actions();
+            headerLiveLabel = label("● 本机服务启动中", 12, false, MUTED);
+            stopAllBtn = new FlatButton("全部停止", ButtonStyle.DANGER, 9);
+            stopAllBtn.setVisible(false);
+            stopAllBtn.setEnabled(false);
+            stopAllBtn.addActionListener(e -> stopAllNow());
+            updateHint.setVisible(false);
+            updateHint.addActionListener(e -> showSection(Section.ABOUT));
+            health.add(updateHint);
+            health.add(Box.createHorizontalStrut(10));
+            health.add(headerLiveLabel);
+            health.add(Box.createHorizontalStrut(12));
+            health.add(stopAllBtn);
+            header.add(health, BorderLayout.EAST);
+            main.add(header, BorderLayout.NORTH);
 
-            titleLine.add(appTitle);
-            titleLine.add(Box.createHorizontalStrut(8));
-            titleLine.add(versionBadge(version));
-
-            headerLiveLabel = new JLabel("● 正在启动本地服务与数据库（约 5 秒），请稍候…");
-            headerLiveLabel.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
-            headerLiveLabel.setForeground(new Color(153, 246, 228));
-            headerLiveLabel.setBorder(new EmptyBorder(4, 0, 0, 0));
-            headerLiveLabel.setAlignmentX(0f);
-
-            brandText.add(titleLine);
-            brandText.add(headerLiveLabel);
-            brandLeft.add(brandText);
-
-            JPanel headerActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 4));
-            headerActions.setOpaque(false);
-            scanAllHeaderBtn = new FlatButton("全平台预览", ButtonStyle.HEADER_GHOST, 10);
-            scanAllHeaderBtn.setEnabled(false);
-            scanAllHeaderBtn.setToolTipText("依次查看已登录平台的岗位并评分，不向招聘方发送消息");
-            scanAllHeaderBtn.addActionListener(e -> startAllPlatformsScan());
-            openMainBtn = new FlatButton("启动中…", ButtonStyle.HEADER_PRIMARY, 10);
-            openMainBtn.setEnabled(false);
-            openMainBtn.addActionListener(e -> openRoute("/", true));
-            FlatButton headerTrayBtn = new FlatButton("收进托盘", ButtonStyle.HEADER_GHOST, 10);
-            headerTrayBtn.addActionListener(e -> minimizeToTray());
-            headerActions.add(scanAllHeaderBtn);
-            headerActions.add(openMainBtn);
-            headerActions.add(headerTrayBtn);
-
-            header.add(brandLeft, BorderLayout.WEST);
-            header.add(headerActions, BorderLayout.EAST);
-            container.add(header, BorderLayout.NORTH);
-
-            // ---------- 2. 主体内容区 ----------
-            JPanel body = new JPanel();
-            body.setBackground(SURFACE_BG);
-            body.setLayout(new BoxLayout(body, BoxLayout.Y_AXIS));
-            body.setBorder(new EmptyBorder(13, 20, 12, 20));
-
-            // 2.0 实时进度引导条
-            progressBanner = new RoundedCard(STATUS_BLUE_BG, new Color(125, 211, 252), 10);
-            progressBanner.setLayout(new BorderLayout(0, 6));
-            progressBanner.setBorder(new EmptyBorder(8, 14, 8, 14));
-            progressBanner.setAlignmentX(0f);
-
-            progressTextLabel = new JLabel("步骤 1/2：正在启动本地服务与简历数据库，请稍候约 5 秒（无需重复双击）…");
-            progressTextLabel.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 12));
-            progressTextLabel.setForeground(STATUS_BLUE_FG);
-
+            // One workbench entry; the other actions live with the task they affect.
+            JPanel overview = stack();
+            progressBanner = new RoundedCard(ACCENT_BG, ACCENT_LINE, 19) {
+                @Override protected void paintComponent(Graphics g) {
+                    super.paintComponent(g);
+                    if (progressTextLabel.getIcon() == DesktopGlyph.SPARK && getWidth() - progressTextLabel.getPreferredSize().width > 258) {
+                        drawOrbit((Graphics2D) g, this);
+                    }
+                }
+            };
+            progressBanner.setLayout(new BorderLayout(0, 13));
+            progressBanner.setBorder(new EmptyBorder(20, 23, 20, 22));
+            JPanel lead = stack();
+            lead.add(label("我的求职工作台", 21, true, INK));
+            lead.add(Box.createVerticalStrut(8));
+            progressTextLabel = label("正在启动本机服务和简历数据库…", 13, false, ACCENT_INK);
+            progressTextLabel.setIcon(DesktopGlyph.SCAN);
+            progressTextLabel.setIconTextGap(7);
+            progressTextLabel.setMinimumSize(new Dimension(0, 22));
+            progressTextLabel.setMaximumSize(new Dimension(Integer.MAX_VALUE, 24));
+            lead.add(progressTextLabel);
+            progressBanner.add(lead, BorderLayout.NORTH);
             progressBar = new FlatProgressBar();
             progressBar.setIndeterminate(true);
-            progressBar.setColors(new Color(186, 230, 253), TEAL_PRIMARY);
+            progressBar.setColors(ACCENT_LINE, ACCENT);
+            progressBanner.add(progressBar, BorderLayout.CENTER);
+            JPanel launch = actions();
+            openMainBtn = new FlatButton("启动中…", ButtonStyle.PRIMARY, 10);
+            openMainBtn.setEnabled(false);
+            openMainBtn.addActionListener(e -> openRoute("/#today", true));
+            copyBtn = new FlatButton("复制访问码", ButtonStyle.GHOST, DesktopGlyph.COPY);
+            copyBtn.setToolTipText("打开工作台时会自动复制。需要重新解锁时，复制后按 Ctrl+V。");
+            copyBtn.addActionListener(e -> copyToClipboard(accessCode, "已复制本机访问码，在浏览器解锁框按 Ctrl+V 即可。"));
+            launch.add(openMainBtn);
+            launch.add(Box.createHorizontalStrut(10));
+            launch.add(copyBtn);
+            progressBanner.add(launch, BorderLayout.SOUTH);
+            append(overview, progressBanner, 16);
 
-            progressBanner.add(progressTextLabel, BorderLayout.CENTER);
-            progressBanner.add(progressBar, BorderLayout.SOUTH);
-            clampHeight(progressBanner);
-            body.add(progressBanner);
-            body.add(Box.createVerticalStrut(11));
-
-            // 2.1 四大招聘平台实时状态与操作卡片（2x2 全对称，4 个平台均支持「抓岗打分」）
-            JLabel secPlatforms = sectionHeading("招聘平台     预览只评分，不发消息。自动投递按已保存的条件启动；只想联系指定岗位，请选「勾选投递」。");
-            body.add(secPlatforms);
-            body.add(Box.createVerticalStrut(7));
-
-            JPanel platformGrid = new JPanel(new GridLayout(2, 2, 12, 11));
-            platformGrid.setOpaque(false);
-            platformGrid.setAlignmentX(0f);
-
-            bossCard = new PlatformCard("BOSS 直聘", "boss", "/boss");
-            liepinCard = new PlatformCard("猎聘", "liepin", "/liepin");
-            job51Card = new PlatformCard("前程无忧 (51job)", "51job", "/51job");
-            zhilianCard = new PlatformCard("智联招聘", "zhilian", "/zhilian");
-
-            platformGrid.add(bossCard);
-            platformGrid.add(liepinCard);
-            platformGrid.add(job51Card);
-            platformGrid.add(zhilianCard);
-            clampHeight(platformGrid);
-            body.add(platformGrid);
-            body.add(Box.createVerticalStrut(11));
-
-            // 2.2 简历匹配 + 定时定量 + 紧急停止 + 快捷策略微调一体卡片
-            RoundedCard statusCard = new RoundedCard(CARD_BG, CARD_BORDER, 12);
-            statusCard.setLayout(new BorderLayout(0, 10));
-            statusCard.setBorder(new EmptyBorder(12, 16, 11, 16));
-            statusCard.setAlignmentX(0f);
-
-            JPanel topMetricsRow = new JPanel(new BorderLayout(16, 0));
-            topMetricsRow.setOpaque(false);
-
-            JPanel metricsGrid = new JPanel(new GridLayout(1, 3, 14, 0));
-            metricsGrid.setOpaque(false);
             resumeMetricValue = new JLabel("加载中…");
             scheduleMetricValue = new JLabel("加载中…");
             quotaMetricValue = new JLabel("加载中…");
-            metricsGrid.add(metricBlock("使用的简历", resumeMetricValue));
-            metricsGrid.add(metricBlock("定时计划", scheduleMetricValue));
-            metricsGrid.add(metricBlock("投递用量 · 近一小时 / 今天", quotaMetricValue));
+            var metrics = card(new GridLayout(1, 3, 14, 0));
+            metrics.add(metricBlock("使用的简历", resumeMetricValue, DesktopGlyph.FILE));
+            metrics.add(metricBlock("定时计划", scheduleMetricValue, DesktopGlyph.CALENDAR));
+            metrics.add(metricBlock("投递 · 近1小时 / 今日", quotaMetricValue, DesktopGlyph.METER));
+            append(overview, metrics, 23);
 
-            JPanel emergencyRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 3));
-            emergencyRight.setOpaque(false);
-            toggleScheduleBtn = new FlatButton("开启定时", ButtonStyle.PRIMARY, 9);
+            bossCard = new PlatformCard("BOSS 直聘", "boss", "/boss");
+            liepinCard = new PlatformCard("猎聘", "liepin", "/liepin");
+            job51Card = new PlatformCard("前程无忧", "51job", "/51job");
+            zhilianCard = new PlatformCard("智联招聘", "zhilian", "/zhilian");
+            platforms = List.of(bossCard, liepinCard, job51Card, zhilianCard);
+            append(overview, label("平台状态", 16, true, INK), 10);
+            var statuses = card(new GridLayout(1, 4, 10, 0));
+            for (var platform : platforms) statuses.add(platform.summary());
+            append(overview, statuses, 22);
+
+            poolBtn = new FlatButton("候选岗位 ↗", ButtonStyle.SECONDARY, DesktopGlyph.BRIEFCASE);
+            poolBtn.setEnabled(false);
+            poolBtn.setToolTipText("查看招聘方活跃记录、用工风险和筛选原因，按需复评");
+            poolBtn.addActionListener(e -> openRoute("/candidates", true));
+            assistantBtn = new FlatButton("AI 求职助理 ↗", ButtonStyle.SECONDARY, DesktopGlyph.SPARK);
+            assistantBtn.setEnabled(false);
+            assistantBtn.addActionListener(e -> openRoute("/assistant", true));
+            resumeBtn = new FlatButton("简历核对 ↗", ButtonStyle.SECONDARY, DesktopGlyph.FILE);
+            resumeBtn.setEnabled(false);
+            resumeBtn.addActionListener(e -> openRoute("/resume-import", true));
+            append(overview, label("常用入口", 16, true, INK), 10);
+            JPanel quick = new JPanel(new GridLayout(1, 3, 12, 0));
+            quick.setOpaque(false);
+            quick.add(resumeBtn);
+            quick.add(poolBtn);
+            quick.add(assistantBtn);
+            quick.setPreferredSize(new Dimension(0, 46));
+            append(overview, quick, 0);
+            pages.add(overview, Section.OVERVIEW.name());
+
+            JPanel jobs = stack();
+            JPanel tabs = new JPanel(new GridLayout(1, 4, 8, 0));
+            tabs.setOpaque(false);
+            tabs.setPreferredSize(new Dimension(0, 48));
+            for (PlatformCard platform : platforms) {
+                tabs.add(platform.selector);
+                platformDeck.add(platform, platform.key);
+            }
+            platformDeck.setOpaque(false);
+            selectPlatform(bossCard);
+            append(jobs, tabs, 12);
+            append(jobs, platformDeck, 16);
+
+            scanAllHeaderBtn = new FlatButton("全平台预览", ButtonStyle.SECONDARY, DesktopGlyph.SCAN);
+            scanAllHeaderBtn.setEnabled(false);
+            scanAllHeaderBtn.addActionListener(e -> startAllPlatformsScan());
+            shortcuts = workspaceShortcuts(path -> openRoute(path, false));
+            var queue = card(new BorderLayout(0, 14));
+            queue.add(setting("跨平台预览", "依次查看已登录平台的岗位并评分，不联系招聘方。", scanAllHeaderBtn), BorderLayout.NORTH);
+            JPanel results = actions();
+            for (var shortcut : shortcuts) {
+                results.add(Box.createHorizontalStrut(8));
+                results.add(shortcut);
+            }
+            queue.add(setting("核对结果", "回顾最近一轮，或核实已发出的操作。", results), BorderLayout.CENTER);
+            toggleScheduleBtn = new FlatButton("开启定时", ButtonStyle.TINT, 10);
             toggleScheduleBtn.setEnabled(false);
             toggleScheduleBtn.addActionListener(e -> toggleScheduleEnabled());
-            stopAllBtn = new FlatButton("全部停止", ButtonStyle.DANGER, 9);
-            stopAllBtn.setEnabled(false);
-            stopAllBtn.addActionListener(e -> stopAllNow());
-            emergencyRight.add(toggleScheduleBtn);
-            emergencyRight.add(stopAllBtn);
+            scheduleDetail = label("正在读取定时计划…", 12, false, MUTED);
+            queue.add(setting("定时任务", scheduleDetail, toggleScheduleBtn), BorderLayout.SOUTH);
+            append(jobs, queue, 16);
 
-            topMetricsRow.add(metricsGrid, BorderLayout.CENTER);
-            topMetricsRow.add(emergencyRight, BorderLayout.EAST);
-
-            // 策略微调细条（AI 门槛 ±5 + 风控节奏 3 档 + 跨平台去重开关）
-            RoundedCard strategyRow = new RoundedCard(SUBTLE_ROW_BG, new Color(226, 232, 240), 9);
-            strategyRow.setLayout(new BoxLayout(strategyRow, BoxLayout.X_AXIS));
-            strategyRow.setBorder(new EmptyBorder(6, 12, 6, 12));
-
-            JLabel scoreLbl = new JLabel("AI 门槛:");
-            scoreLbl.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 11));
-            scoreLbl.setForeground(TEXT_MUTED);
+            JPanel policy = stack();
+            var policyToggle = new FlatButton("展开投递策略", ButtonStyle.GHOST, DesktopGlyph.SLIDERS);
+            policyToggle.addActionListener(e -> {
+                boolean expand = !policy.isVisible();
+                policy.setVisible(expand);
+                policyToggle.setText(expand ? "收起投递策略" : "展开投递策略");
+                if (expand) reveal(policy);
+            });
+            append(jobs, policyToggle, 8);
+            policy.setVisible(false);
             scoreMinusBtn = new FlatButton("-5", ButtonStyle.PILL_IDLE, 7, true);
             scoreMinusBtn.setEnabled(false);
             scoreMinusBtn.addActionListener(e -> adjustMinScore(-5));
             scoreValuePill = new JLabel("70 分");
             scoreValuePill.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 12));
-            scoreValuePill.setForeground(TEAL_HOVER);
+            ACCENT_INK.foreground(scoreValuePill);
             scoreValuePill.setBorder(new EmptyBorder(0, 6, 0, 6));
             scorePlusBtn = new FlatButton("+5", ButtonStyle.PILL_IDLE, 7, true);
             scorePlusBtn.setEnabled(false);
             scorePlusBtn.addActionListener(e -> adjustMinScore(5));
 
-            JLabel sep1 = new JLabel("|");
-            sep1.setForeground(new Color(203, 213, 225));
-            sep1.setBorder(new EmptyBorder(0, 12, 0, 12));
-
-            JLabel paceLbl = new JLabel("风控节奏:");
-            paceLbl.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 11));
-            paceLbl.setForeground(TEXT_MUTED);
             paceRecoveryBtn = new FlatButton("养号恢复期", ButtonStyle.PILL_IDLE, 7, true);
             paceRecoveryBtn.setToolTipText("25–55秒慢节奏 · 每小时详情点击≤25 · 每日≤6投 · 暂停首句发图");
             paceRecoveryBtn.setEnabled(false);
@@ -1679,202 +1674,143 @@ public final class FullDesktopLauncher {
             dedupToggleBtn.setEnabled(false);
             dedupToggleBtn.addActionListener(e -> toggleCrossPlatformDedup());
 
-            strategyRow.add(scoreLbl);
-            strategyRow.add(Box.createHorizontalStrut(6));
-            strategyRow.add(scoreMinusBtn);
-            strategyRow.add(scoreValuePill);
-            strategyRow.add(scorePlusBtn);
-            strategyRow.add(sep1);
-            strategyRow.add(paceLbl);
-            strategyRow.add(Box.createHorizontalStrut(6));
-            strategyRow.add(paceRecoveryBtn);
-            strategyRow.add(Box.createHorizontalStrut(5));
-            strategyRow.add(paceConservativeBtn);
-            strategyRow.add(Box.createHorizontalStrut(5));
-            strategyRow.add(paceBalancedBtn);
-            strategyRow.add(Box.createHorizontalStrut(5));
-            strategyRow.add(paceFastBtn);
-            strategyRow.add(Box.createHorizontalGlue());
-            strategyRow.add(dedupToggleBtn);
-
-            statusCard.add(topMetricsRow, BorderLayout.NORTH);
-            statusCard.add(strategyRow, BorderLayout.SOUTH);
-            clampHeight(statusCard);
-            body.add(statusCard);
-            body.add(Box.createVerticalStrut(11));
-
-            // 2.3 常用快捷功能栏
-            JPanel secQuick = new JPanel();
-            secQuick.setOpaque(false);
-            secQuick.setAlignmentX(0f);
-            secQuick.setLayout(new BoxLayout(secQuick, BoxLayout.X_AXIS));
-            secQuick.add(sectionHeading("常用工具     需要解锁时，点「复制访问码」后按 Ctrl+V"));
-            secQuick.add(Box.createHorizontalGlue());
-            shortcuts = workspaceShortcuts(path -> openRoute(path, false));
-            for (var shortcut : shortcuts) {
-                secQuick.add(Box.createHorizontalStrut(6));
-                secQuick.add(shortcut);
+            var strategy = card(new BorderLayout(0, 14));
+            JPanel score = actions();
+            score.add(scoreMinusBtn);
+            score.add(scoreValuePill);
+            score.add(scorePlusBtn);
+            strategy.add(setting("AI 最低匹配分", "对启用 AI 评分的平台生效。", score), BorderLayout.NORTH);
+            JPanel pace = actions();
+            for (var choice : List.of(paceRecoveryBtn, paceConservativeBtn, paceBalancedBtn, paceFastBtn)) {
+                pace.add(Box.createHorizontalStrut(5));
+                pace.add(choice);
             }
-            clampHeight(secQuick);
-            body.add(secQuick);
-            body.add(Box.createVerticalStrut(7));
+            strategy.add(setting("执行节奏", "调整任务间隔和限额。", pace), BorderLayout.CENTER);
+            strategy.add(setting("重复投递", "跳过其他平台已投过的同公司同类岗位。", dedupToggleBtn), BorderLayout.SOUTH);
+            append(policy, strategy, 0);
+            jobs.add(policy);
+            pages.add(jobs, Section.PLATFORMS.name());
 
-            RoundedCard quickCard = new RoundedCard(CARD_BG, CARD_BORDER, 12);
-            quickCard.setLayout(new BoxLayout(quickCard, BoxLayout.X_AXIS));
-            quickCard.setBorder(new EmptyBorder(9, 14, 9, 14));
-            quickCard.setAlignmentX(0f);
+            JPanel settings = stack();
+            themeBtn = new FlatButton("深色", ButtonStyle.SECONDARY, DesktopGlyph.MOON);
+            themeBtn.addActionListener(e -> toggleTheme());
+            closePrefCycleBtn = new FlatButton(closePrefLabel(closePref), ButtonStyle.SECONDARY, 9);
+            closePrefCycleBtn.addActionListener(e -> chooseClosePreference());
+            autoStartBox = checkbox("开机自启并驻留托盘");
+            autoStartBox.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 13));
+            INK.foreground(autoStartBox);
+            autoStartBox.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            boolean installedExeAvailable = Files.isRegularFile(installDir.resolve("GetJob.exe"));
+            autoStartBox.setEnabled(false);
+            var preferences = card(new BorderLayout(0, 17));
+            preferences.add(setting("桌面外观", "仅更改控制中心、对话框和托盘菜单。", themeBtn), BorderLayout.NORTH);
+            preferences.add(setting("关闭窗口时", "选择点窗口右上角 × 后的操作。", closePrefCycleBtn), BorderLayout.CENTER);
+            preferences.add(setting("随 Windows 启动", "仅对当前 Windows 账户生效。", autoStartBox), BorderLayout.SOUTH);
+            append(settings, preferences, 17);
 
-            poolBtn = new FlatButton("候选岗位 ↗", ButtonStyle.PRIMARY);
-            poolBtn.setEnabled(false);
-            poolBtn.setToolTipText("查看 HR 活跃记录、用工风险和筛选原因；可选 Jev 单岗复评");
-            poolBtn.addActionListener(e -> openRoute("/candidates", true));
-            assistantBtn = new FlatButton("AI 求职助理 ↗", ButtonStyle.SECONDARY);
-            assistantBtn.setEnabled(false);
-            assistantBtn.setToolTipText("单岗零编造改简历、HR 高情商 3 风格回复器、AI 模拟面试官");
-            assistantBtn.addActionListener(e -> openRoute("/assistant", true));
-            resumeBtn = new FlatButton("简历核对", ButtonStyle.SECONDARY);
-            resumeBtn.setEnabled(false);
-            resumeBtn.addActionListener(e -> openRoute("/resume-import", true));
-            aiBtn = new FlatButton("AI 与通知", ButtonStyle.SECONDARY);
+            aiBtn = new FlatButton("AI 与通知 ↗", ButtonStyle.SECONDARY, DesktopGlyph.SLIDERS);
             aiBtn.setEnabled(false);
             aiBtn.addActionListener(e -> openRoute("/ai-config", true));
-            copyBtn = new FlatButton("复制访问码", ButtonStyle.SECONDARY);
-            copyBtn.addActionListener(e -> copyToClipboard(accessCode, "已复制本地访问码，在浏览器解锁框按 Ctrl+V 即可解锁（有效 12 小时）。"));
-            logToggleBtn = new FlatButton("实时日志", ButtonStyle.SECONDARY);
-            logToggleBtn.setToolTipText("在窗口内展开/收起实时运行日志");
-            logToggleBtn.addActionListener(e -> toggleLogDrawer());
-            dirBtn = new FlatButton("资料目录", ButtonStyle.SECONDARY);
+            dirBtn = new FlatButton("资料目录", ButtonStyle.SECONDARY, DesktopGlyph.FOLDER);
             dirBtn.setToolTipText("本机资料：" + dataDir + "；个人进度和消息分类保存在原浏览器");
             dirBtn.addActionListener(e -> openDataDir());
-
-            quickCard.add(poolBtn);
-            quickCard.add(Box.createHorizontalStrut(7));
-            quickCard.add(assistantBtn);
-            quickCard.add(Box.createHorizontalStrut(7));
-            quickCard.add(resumeBtn);
-            quickCard.add(Box.createHorizontalStrut(7));
-            quickCard.add(aiBtn);
-            quickCard.add(Box.createHorizontalStrut(7));
-            quickCard.add(copyBtn);
-            quickCard.add(Box.createHorizontalStrut(7));
-            quickCard.add(logToggleBtn);
-            quickCard.add(Box.createHorizontalStrut(7));
-            quickCard.add(dirBtn);
-            quickCard.add(Box.createHorizontalGlue());
-            clampHeight(quickCard);
-            body.add(quickCard);
-
-            // 2.35 可折叠内嵌深色实时日志抽屉（默认收起）
-            logDrawerSpacer = Box.createVerticalStrut(10);
-            logDrawerSpacer.setVisible(false);
-            body.add(logDrawerSpacer);
-
-            logDrawer = new RoundedCard(TERM_BG, new Color(51, 65, 85), 11);
+            logToggleBtn = new FlatButton("实时日志", ButtonStyle.SECONDARY, DesktopGlyph.LOG);
+            logToggleBtn.addActionListener(e -> toggleLogDrawer());
+            var tools = card(new BorderLayout(0, 17));
+            tools.add(setting("模型与消息", "在工作台设置 AI 服务和通知渠道。", aiBtn), BorderLayout.NORTH);
+            tools.add(setting("个人资料", dataDir.toString(), dirBtn), BorderLayout.CENTER);
+            tools.add(setting("运行诊断", "查看最近 120 行日志，或打开完整文件。", logToggleBtn), BorderLayout.SOUTH);
+            append(settings, tools, 14);
+            logDrawer = new RoundedCard(LOG_BG, LINE, 14);
             logDrawer.setLayout(new BorderLayout());
             logDrawer.setAlignmentX(0f);
-            logDrawer.setPreferredSize(new Dimension(840, LOG_DRAWER_HEIGHT));
+            logDrawer.setMinimumSize(new Dimension(0, LOG_DRAWER_HEIGHT));
+            logDrawer.setPreferredSize(new Dimension(0, LOG_DRAWER_HEIGHT));
             logDrawer.setMaximumSize(new Dimension(Integer.MAX_VALUE, LOG_DRAWER_HEIGHT));
             logDrawer.setVisible(false);
 
             JPanel drawerHead = new JPanel(new BorderLayout());
-            drawerHead.setBackground(TERM_HEADER_BG);
+            drawerHead.setOpaque(false);
             drawerHead.setBorder(new EmptyBorder(6, 12, 6, 10));
-            JLabel drawerTitle = new JLabel("● 实时运行日志（最近 120 行 · 自动刷新）");
-            drawerTitle.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 11));
-            drawerTitle.setForeground(new Color(153, 246, 228));
+            JLabel drawerTitle = new JLabel("实时运行日志    最近 120 行 · 自动刷新", DesktopGlyph.LOG, JLabel.LEFT);
+            drawerTitle.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 12));
+            ACCENT_INK.foreground(drawerTitle);
             JPanel drawerBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 0));
             drawerBtns.setOpaque(false);
-            FlatButton openExtLogBtn = new FlatButton("打开完整文件", ButtonStyle.HEADER_GHOST, 6, true);
+            FlatButton openExtLogBtn = new FlatButton("打开完整文件", ButtonStyle.SECONDARY, 6, true);
             openExtLogBtn.addActionListener(e -> openLogFileExternal());
-            FlatButton collapseLogBtn = new FlatButton("收起", ButtonStyle.HEADER_GHOST, 6, true);
-            collapseLogBtn.addActionListener(e -> toggleLogDrawer());
             drawerBtns.add(openExtLogBtn);
-            drawerBtns.add(collapseLogBtn);
             drawerHead.add(drawerTitle, BorderLayout.WEST);
             drawerHead.add(drawerBtns, BorderLayout.EAST);
 
             logTextArea = new JTextArea();
             logTextArea.setEditable(false);
-            logTextArea.setBackground(TERM_BG);
-            logTextArea.setForeground(TERM_FG);
-            logTextArea.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 11));
+            LOG_BG.background(logTextArea);
+            LOG_INK.foreground(logTextArea);
+            logTextArea.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
             logTextArea.setLineWrap(true);
             logTextArea.setWrapStyleWord(false);
             logTextArea.setBorder(new EmptyBorder(6, 10, 6, 10));
             JScrollPane logScroll = new JScrollPane(logTextArea);
-            logScroll.setBorder(BorderFactory.createEmptyBorder());
+            styleScrollBar(logScroll.getVerticalScrollBar());
             logScroll.setOpaque(false);
-            logScroll.getViewport().setBackground(TERM_BG);
+            LOG_BG.background(logScroll.getViewport());
+            logScroll.setBorder(new EmptyBorder(0, 5, 7, 5));
 
             logDrawer.add(drawerHead, BorderLayout.NORTH);
             logDrawer.add(logScroll, BorderLayout.CENTER);
-            body.add(logDrawer);
+            settings.add(logDrawer);
+            settings.add(Box.createVerticalStrut(2));
 
-            body.add(Box.createVerticalStrut(10));
-
-            // 2.4 实时提示条
-            RoundedCard tipBar = new RoundedCard(TEAL_SOFT, TEAL_BORDER, 10);
-            tipBar.setLayout(new BorderLayout());
-            tipBar.setBorder(new EmptyBorder(8, 13, 8, 13));
-            tipBar.setAlignmentX(0f);
-            feedbackLabel = new JLabel("个人资料保存在本机。点击「资料目录」查看文件；向平台发起沟通后，请核实简历是否送达。");
-            feedbackLabel.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
-            feedbackLabel.setForeground(new Color(17, 94, 89));
-            tipBar.add(feedbackLabel, BorderLayout.CENTER);
-            clampHeight(tipBar);
-            body.add(tipBar);
-
-            container.add(body, BorderLayout.CENTER);
-
-            // ---------- 3. 底部栏（开机自启 + 关闭动作偏好 + 托盘 + 安全退出） ----------
-            JPanel footer = new JPanel(new BorderLayout(12, 0));
-            footer.setBackground(Color.WHITE);
-            footer.setBorder(BorderFactory.createCompoundBorder(
-                    BorderFactory.createMatteBorder(1, 0, 0, 0, CARD_BORDER),
-                    new EmptyBorder(9, 20, 9, 20)
-            ));
-
-            JPanel footerLeft = new JPanel(new FlowLayout(FlowLayout.LEFT, 10, 0));
-            footerLeft.setOpaque(false);
-            autoStartBox = new JCheckBox("开机自启并驻留托盘");
-            autoStartBox.setOpaque(false);
-            autoStartBox.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
-            autoStartBox.setForeground(TEXT_MUTED);
-            autoStartBox.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
-            boolean installedExeAvailable = Files.isRegularFile(installDir.resolve("GetJob.exe"));
-            autoStartBox.setEnabled(installedExeAvailable);
-
-            closePrefCycleBtn = new FlatButton(closePrefLabel(closePref), ButtonStyle.PILL_IDLE, 7, true);
-            closePrefCycleBtn.setToolTipText("点击切换点右上角 X 时的默认行为（每次询问 / 最小化到托盘 / 直接退出）");
-            closePrefCycleBtn.addActionListener(e -> cycleClosePreference());
-            footerLeft.add(autoStartBox);
-            footerLeft.add(closePrefCycleBtn);
-
-            JPanel footerBtns = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 0));
-            footerBtns.setOpaque(false);
-            uninstallBtn = new FlatButton("安全卸载", ButtonStyle.SECONDARY, 9);
+            uninstallBtn = new FlatButton("安全卸载", ButtonStyle.DANGER_OUTLINE, 9);
             uninstallBtn.setEnabled(false);
-            uninstallBtn.setToolTipText("仅卸载本机安装版，保留个人资料。也可退出后从 Windows 设置卸载。");
+            uninstallBtn.setToolTipText("仅卸载已核实的安装版。也可退出后从 Windows 设置卸载。");
             uninstallBtn.addActionListener(e -> confirmUninstall(version));
-            trayBtn = new FlatButton("最小化到托盘", ButtonStyle.SECONDARY, 9);
-            trayBtn.addActionListener(e -> minimizeToTray());
-            quitBtn = new FlatButton("安全退出 Get Job", ButtonStyle.DANGER_OUTLINE, 9);
-            quitBtn.addActionListener(e -> confirmAndExit());
-            footerBtns.add(uninstallBtn);
-            footerBtns.add(trayBtn);
-            footerBtns.add(quitBtn);
+            var maintenance = card(new BorderLayout());
+            maintenance.add(setting("卸载 Get Job", "仅移除程序，保留简历、配置、密钥和登录资料。", uninstallBtn));
+            append(settings, maintenance, 0);
+            pages.add(settings, Section.SETTINGS.name());
+            updateChecks = new FullUpdateChecks(() -> new DesktopReleaseCheck().checkFull(version), this::showUpdateState);
+            autoCheckBox.setSelected(prefs.autoCheck());
+            pages.add(aboutPage(version), Section.ABOUT.name());
 
-            footer.add(footerLeft, BorderLayout.WEST);
-            footer.add(footerBtns, BorderLayout.EAST);
-            container.add(footer, BorderLayout.SOUTH);
+            pages.setOpaque(false);
+            pages.setBorder(new EmptyBorder(1, 28, 14, 28));
+            bodyScroll = new JScrollPane(pages, JScrollPane.VERTICAL_SCROLLBAR_AS_NEEDED,
+                    JScrollPane.HORIZONTAL_SCROLLBAR_NEVER);
+            bodyScroll.setBorder(null);
+            bodyScroll.setOpaque(false);
+            bodyScroll.getViewport().setOpaque(false);
+            styleScrollBar(bodyScroll.getVerticalScrollBar());
+            bodyScroll.getVerticalScrollBar().setUnitIncrement(32);
+            main.add(bodyScroll, BorderLayout.CENTER);
+            feedbackLabel = label("个人资料保存在本机。需要解锁时，在浏览器中按 Ctrl+V 粘贴访问码。", 12, false, MUTED);
+            feedbackLabel.setIcon(DesktopGlyph.SHIELD);
+            feedbackLabel.setIconTextGap(7);
+            feedbackLabel.setBorder(new EmptyBorder(8, 29, 17, 22));
+            main.add(feedbackLabel, BorderLayout.SOUTH);
+            container.add(main, BorderLayout.CENTER);
+            showSection(Section.OVERVIEW);
 
-            frame.setContentPane(container);
+            int contentWidth = 814;
+            container.setPreferredSize(new Dimension(contentWidth, 0));
+            JScrollPane page = new JScrollPane(container, JScrollPane.VERTICAL_SCROLLBAR_NEVER,
+                    JScrollPane.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+            page.setBorder(null);
+            styleScrollBar(page.getHorizontalScrollBar());
+            page.getHorizontalScrollBar().setUnitIncrement(32);
+            frame.setContentPane(page);
+            applyTheme(prefs.dark());
+            if (settingsError) setFeedback("无法读取桌面偏好，已恢复默认值。原设置未改动，请检查资料目录。");
             frame.pack();
-            this.baseWindowWidth = Math.max(910, frame.getWidth());
-            this.baseWindowHeight = frame.getHeight() + 6;
-            frame.setMinimumSize(new Dimension(baseWindowWidth, baseWindowHeight));
-            frame.setSize(new Dimension(baseWindowWidth, baseWindowHeight));
-            frame.setLocationRelativeTo(null);
+            Rectangle usable = usableBounds();
+            Insets trim = frame.getInsets();
+            int minWidth = contentWidth + trim.left + trim.right;
+            int width = Math.min(Math.max(960, minWidth), usable.width);
+            int height = Math.min(688, usable.height);
+            frame.setMinimumSize(new Dimension(Math.min(minWidth, usable.width), Math.min(465, usable.height)));
+            frame.setBounds(usable.x + (usable.width - width) / 2, usable.y + (usable.height - height) / 2, width, height);
+            revealFocusedActions(container);
 
             frame.addWindowListener(new WindowAdapter() {
                 @Override
@@ -1893,6 +1829,7 @@ public final class FullDesktopLauncher {
                 actionExecutor.execute(() -> {
                     boolean enabled = isWindowsAutoStartEnabled();
                     SwingUtilities.invokeLater(() -> {
+                        autoStartBox.setEnabled(true);
                         autoStartBox.setSelected(enabled);
                         autoStartBox.addActionListener(e -> toggleWindowsAutoStart(autoStartBox.isSelected()));
                     });
@@ -1907,6 +1844,326 @@ public final class FullDesktopLauncher {
                 return t;
             });
             poller.scheduleWithFixedDelay(this::refreshLiveStateAsync, 600, 1500, TimeUnit.MILLISECONDS);
+            updateChecks.setAutomatic(prefs.autoCheck());
+        }
+
+        private enum Section {
+            OVERVIEW("概览", DesktopGlyph.HOME), PLATFORMS("平台与任务", DesktopGlyph.GRID),
+            SETTINGS("设置", DesktopGlyph.SETTINGS), ABOUT("关于与更新", DesktopGlyph.INFO);
+
+            final String title;
+            final DesktopGlyph glyph;
+            Section(String title, DesktopGlyph glyph) {
+                this.title = title;
+                this.glyph = glyph;
+            }
+        }
+
+        private void showSection(Section page) {
+            if (page != Section.SETTINGS && logDrawerOpen) toggleLogDrawer();
+            navigation.forEach((id, item) -> item.setSelected(id == page));
+            pageTitle.setText(page.title);
+            updateHint.setVisible(availableRelease != null && page != Section.ABOUT);
+            ((CardLayout) pages.getLayout()).show(pages, page.name());
+            bodyScroll.getViewport().setViewPosition(new Point());
+            pages.revalidate();
+        }
+
+        private void selectPlatform(PlatformCard next) {
+            for (var platform : platforms) platform.selector.setSelected(platform == next);
+            ((CardLayout) platformDeck.getLayout()).show(platformDeck, next.key);
+        }
+
+        private static JLabel label(String text, int size, boolean bold, DesktopTone color) {
+            var value = new JLabel(text);
+            value.setAlignmentX(0f);
+            value.setFont(new Font("Microsoft YaHei UI", bold ? Font.BOLD : Font.PLAIN, size));
+            color.foreground(value);
+            return value;
+        }
+
+        private static JPanel row(int gap) {
+            JPanel panel = new JPanel(new BorderLayout(gap, 0));
+            panel.setAlignmentX(0f);
+            panel.setOpaque(false);
+            return panel;
+        }
+
+        private static JPanel stack() {
+            JPanel panel = new JPanel();
+            panel.setLayout(new BoxLayout(panel, BoxLayout.Y_AXIS));
+            panel.setAlignmentX(0f);
+            panel.setOpaque(false);
+            return panel;
+        }
+
+        private static JPanel actions() {
+            JPanel panel = new JPanel();
+            panel.setLayout(new BoxLayout(panel, BoxLayout.X_AXIS));
+            panel.setAlignmentX(0f);
+            panel.setOpaque(false);
+            return panel;
+        }
+
+        private static RoundedCard card(java.awt.LayoutManager layout) {
+            var panel = new RoundedCard(CARD, LINE, 16);
+            panel.setLayout(layout);
+            panel.setBorder(new EmptyBorder(18, 21, 18, 21));
+            panel.setAlignmentX(0f);
+            return panel;
+        }
+
+        private static void append(JPanel column, JComponent block, int gap) {
+            block.setAlignmentX(0f);
+            clampHeight(block);
+            column.add(block);
+            if (gap > 0) column.add(Box.createVerticalStrut(gap));
+        }
+
+        private static JPanel setting(String caption, String description, JComponent control) {
+            return setting(caption, label(description, 12, false, MUTED), control);
+        }
+
+        private static JPanel setting(String caption, JLabel description, JComponent control) {
+            var panel = row(12);
+            var lines = new JPanel(new BorderLayout(0, 4));
+            lines.setOpaque(false);
+            lines.add(label(caption, 14, true, INK), BorderLayout.NORTH);
+            description.setToolTipText(description.getText());
+            lines.add(description);
+            panel.add(lines);
+            var right = actions();
+            right.add(control);
+            panel.add(right, BorderLayout.EAST);
+            return panel;
+        }
+
+        private static void reveal(JComponent block) {
+            SwingUtilities.invokeLater(() -> {
+                if (block.isShowing()) block.scrollRectToVisible(new Rectangle(0, 0, block.getWidth(), block.getHeight()));
+            });
+        }
+
+        private JPanel aboutPage(String version) {
+            JPanel about = stack();
+            var product = card(new BorderLayout(18, 0));
+            product.add(new JLabel(new ImageIcon(DesktopIcon.scaled(64, null))), BorderLayout.WEST);
+            var intro = stack();
+            intro.add(label("Get Job   v" + version, 20, true, INK));
+            intro.add(Box.createVerticalStrut(6));
+            intro.add(label("Windows x64 全功能版   ·   个人非商业试用", 13, false, ACCENT_INK));
+            intro.add(Box.createVerticalStrut(5));
+            intro.add(label("在本机整理简历、筛选岗位，跟踪沟通和面试进度。", 13, false, MUTED));
+            product.add(intro);
+            append(about, product, 16);
+
+            var releases = new RoundedCard(CARD, LINE, 16) {
+                @Override public Dimension getMaximumSize() {
+                    return new Dimension(Integer.MAX_VALUE, getPreferredSize().height);
+                }
+            };
+            releases.setAlignmentX(0f);
+            releases.setLayout(new BorderLayout(0, 15));
+            releases.setBorder(new EmptyBorder(18, 21, 18, 21));
+            var controls = actions();
+            var historyBtn = new FlatButton("更新记录 ↗", ButtonStyle.GHOST);
+            historyBtn.setToolTipText("在浏览器中查看本分支正式版与历史发行说明");
+            historyBtn.addActionListener(e -> confirmReleasePage(null));
+            controls.add(historyBtn);
+            controls.add(Box.createHorizontalStrut(6));
+            checkUpdatesBtn.addActionListener(e -> updateChecks.checkNow());
+            controls.add(checkUpdatesBtn);
+            releases.add(setting("版本更新", updateStatus, controls), BorderLayout.NORTH);
+
+            autoCheckBox.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 13));
+            INK.foreground(autoCheckBox);
+            autoCheckBox.setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+            autoCheckBox.addActionListener(e -> saveUpdatePreference());
+            releases.add(setting("后台提醒", "开启后，启动时及每 6 小时向 GitHub 查询正式版，不自动安装。",
+                    autoCheckBox), BorderLayout.CENTER);
+            releaseAction.addActionListener(e -> {
+                if (availableRelease != null) confirmReleasePage(availableRelease);
+            });
+            releaseAction.setVisible(false);
+            releases.add(releaseAction, BorderLayout.SOUTH);
+            about.add(releases);
+            about.add(Box.createVerticalStrut(16));
+
+            var credits = card(new BorderLayout(0, 14));
+            credits.add(setting("原项目作者", "loks666 / get_jobs", label("GET JOBS", 13, true, MUTED)), BorderLayout.NORTH);
+            credits.add(setting("本分支维护", "Doctoryian / get_jobs 及贡献者",
+                    label("PolyForm Noncommercial 1.0.0", 12, false, MUTED)), BorderLayout.CENTER);
+            var folder = new FlatButton("打开安装目录", ButtonStyle.SECONDARY, DesktopGlyph.FOLDER);
+            folder.addActionListener(e -> openDirectory(installDir, "安装目录"));
+            credits.add(setting("安装位置", installDir.toString(), folder), BorderLayout.SOUTH);
+            append(about, credits, 0);
+            return about;
+        }
+
+        private void saveUpdatePreference() {
+            boolean enabled = autoCheckBox.isSelected();
+            try {
+                ControlPreferences.saveAutoCheck(dataDir, enabled);
+                updateChecks.setAutomatic(enabled);
+                setFeedback(enabled ? "已开启自动检查，只查询公开版本信息，不会自动下载安装包。"
+                        : "已关闭自动检查。仍可随时手动检查更新。");
+            } catch (IOException failure) {
+                autoCheckBox.setSelected(!enabled);
+                setFeedback("无法保存更新偏好，已保留原设置。请检查资料目录。");
+            }
+        }
+
+        private void showUpdateState(FullUpdateChecks.State state) {
+            if (shuttingDownUi) return;
+            boolean checking = state.status() == FullUpdateChecks.Status.CHECKING;
+            checkUpdatesBtn.setEnabled(!checking);
+            checkUpdatesBtn.setText(checking ? "检查中…" : "检查更新");
+            boolean found = state.status() == FullUpdateChecks.Status.AVAILABLE;
+            String time = java.time.LocalTime.now().format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+            String text = switch (state.status()) {
+                case IDLE -> "自动检查已关闭，可手动重试。";
+                case CHECKING -> "正在查询 GitHub 正式版…";
+                case CURRENT -> time + "  ·  正式版 v" + state.release().version() + "，无需更新";
+                case FAILED -> time + "  ·  未能核实正式版，请稍后重试";
+                case AVAILABLE -> time + "  ·  发现新版本 v" + state.release().version();
+            };
+            updateStatus.setText(text);
+            updateStatus.setToolTipText(text);
+            (state.status() == FullUpdateChecks.Status.FAILED ? WARNING_INK : found ? ACCENT_INK : MUTED)
+                    .foreground(updateStatus);
+            availableRelease = found ? state.release() : null;
+            releaseAction.setVisible(found);
+            updateHint.setVisible(found && !navigation.get(Section.ABOUT).isSelected());
+            if (found) {
+                String version = availableRelease.version();
+                updateHint.setText("有新版 v" + version);
+                releaseAction.setText("查看 v" + version + " 说明与下载 ↗");
+                if (state.automatic() && autoCheckBox.isSelected()) {
+                    try {
+                        if (ControlPreferences.markAnnounced(dataDir, version) && trayIcon != null) {
+                            trayIcon.displayMessage("Get Job 有新版本 v" + version,
+                                    "进入「关于与更新」查看说明，是否安装由你决定。", TrayIcon.MessageType.INFO);
+                        }
+                    } catch (IOException failure) {
+                        setFeedback("发现新版本，未能保存提醒记录。请前往「关于与更新」查看。");
+                    }
+                }
+            }
+            pages.revalidate();
+            pages.repaint();
+        }
+
+        private void confirmReleasePage(DesktopReleaseCheck.FullRelease release) {
+            URI uri = release == null ? URI.create(DesktopReleaseCheck.RELEASES_PAGE) : release.page();
+            String tip = release == null ? "在浏览器中查看 Doctoryian/get_jobs 的更新记录。"
+                    : "将打开 Doctoryian/get_jobs 的 v" + release.version() + " 正式版页面。\n"
+                    + "下载 GetJob-" + release.version() + "-full-windows-x64.msi，核对 SHA-256 后退出程序再安装。";
+            DialogResult result = FlatDialog.show(frame, "前往 GitHub？",
+                    tip + "\n\n不会自动下载、安装或上传本机求职资料。",
+                    false, null, new String[]{"取消", "打开发布页 ↗"},
+                    new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.PRIMARY});
+            if (result.buttonIndex() != 1 || shuttingDownUi) return;
+            actionExecutor.execute(() -> {
+                try {
+                    Desktop.getDesktop().browse(uri);
+                    SwingUtilities.invokeLater(() -> setFeedback("已请求在浏览器中打开 GitHub 发布页。"));
+                } catch (IOException | RuntimeException failure) {
+                    SwingUtilities.invokeLater(() -> setFeedback("无法打开浏览器，请手动访问：" + uri));
+                }
+            });
+        }
+
+        private static void drawOrbit(Graphics2D graphics, JComponent card) {
+            var pen = (Graphics2D) graphics.create();
+            try {
+                pen.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                pen.clip(new RoundRectangle2D.Double(1, 1, card.getWidth() - 2, card.getHeight() - 2, 38, 38));
+                pen.translate(card.getWidth() - 98, card.getHeight() / 2);
+                Color ink = ACCENT.on(card);
+                pen.setPaint(new RadialGradientPaint(0, 0, 116, new float[]{0, 1}, new Color[]{
+                        new Color(149, 98, 248, 70), new Color(190, 153, 253, 0)}));
+                pen.fillRect(-130, -100, 260, 200);
+                pen.rotate(-.42);
+                for (int i = 0; i < 4; i++) {
+                    pen.setColor(new Color(ink.getRed(), ink.getGreen(), ink.getBlue(), 75 - i * 16));
+                    int a = 76 + i * 24, b = 23 + i * 12;
+                    pen.drawOval(-a, -b, a * 2, b * 2);
+                }
+                pen.setColor(ink);
+                pen.fillOval(73, -4, 7, 7);
+                pen.fillOval(-105, -3, 6, 6);
+                pen.rotate(.42);
+                pen.setPaint(new GradientPaint(-30, -28, new Color(0xc9acff), 27, 32, new Color(0x7141dc)));
+                var star = new java.awt.geom.Path2D.Double();
+                star.moveTo(0, -37);
+                star.curveTo(5, -11, 10, -6, 37, 0);
+                star.curveTo(10, 5, 6, 10, 0, 37);
+                star.curveTo(-5, 10, -10, 5, -37, 0);
+                star.curveTo(-10, -5, -5, -10, 0, -37);
+                pen.fill(star);
+                pen.setColor(isDark(card) ? Color.WHITE : new Color(0x9f77ef));
+                DesktopGlyph.SPARK.draw(pen, 19, -42, 19);
+                DesktopGlyph.SPARK.draw(pen, -48, 21, 13);
+            } finally {
+                pen.dispose();
+            }
+        }
+
+        private Rectangle usableBounds() {
+            var screen = frame.getGraphicsConfiguration();
+            Rectangle bounds = screen.getBounds();
+            Insets insets = Toolkit.getDefaultToolkit().getScreenInsets(screen);
+            return new Rectangle(bounds.x + insets.left, bounds.y + insets.top,
+                    bounds.width - insets.left - insets.right, bounds.height - insets.top - insets.bottom);
+        }
+
+        private static void revealFocusedActions(java.awt.Container panel) {
+            for (Component child : panel.getComponents()) {
+                if (child instanceof FlatButton || child instanceof JCheckBox) {
+                    child.addFocusListener(new java.awt.event.FocusAdapter() {
+                        @Override public void focusGained(java.awt.event.FocusEvent event) {
+                            JComponent control = (JComponent) event.getComponent();
+                            control.scrollRectToVisible(new Rectangle(0, 0, control.getWidth(), control.getHeight()));
+                        }
+                    });
+                } else if (child instanceof java.awt.Container parent) {
+                    revealFocusedActions(parent);
+                }
+            }
+        }
+
+        private void applyTheme(boolean dark) {
+            themeBtn.setText(dark ? "切换到浅色" : "切换到深色");
+            themeBtn.setIcon(dark ? DesktopGlyph.SUN : DesktopGlyph.MOON);
+            themeBtn.setToolTipText(themeBtn.getText() + "主题（仅桌面控制中心）");
+            DesktopTone.apply(frame.getRootPane(), dark);
+            if (flatTrayMenu != null) DesktopTone.apply(flatTrayMenu.getRootPane(), dark);
+            logTextArea.setSelectionColor(ACCENT_LINE.on(logTextArea));
+            logTextArea.setSelectedTextColor(INK.on(logTextArea));
+        }
+
+        private void toggleTheme() {
+            boolean dark = !isDark(frame);
+            try {
+                ControlPreferences.saveDark(dataDir, dark);
+                applyTheme(dark);
+                setFeedback("桌面已切换为" + (dark ? "深色" : "浅色") + "主题。浏览器中的主题保持不变。");
+            } catch (IOException failure) {
+                setFeedback("桌面主题未更改，无法保存偏好。请检查资料目录。");
+            }
+        }
+
+        private boolean rememberCloseAction(String next) {
+            try {
+                ControlPreferences.saveClose(dataDir, next);
+                closePref = next;
+                closePrefCycleBtn.setText(closePrefLabel(next));
+                setFeedback("已更新关闭按钮默认动作：" + closePrefLabel(next));
+                return true;
+            } catch (IOException failure) {
+                setFeedback("无法保存关闭偏好，窗口已保留。请检查资料目录，或取消勾选后再关闭。");
+                return false;
+            }
         }
 
         private static String closePrefLabel(String pref) {
@@ -1917,30 +2174,22 @@ public final class FullDesktopLauncher {
             };
         }
 
-        private void cycleClosePreference() {
-            String next = switch (closePref) {
-                case "ask" -> "tray";
-                case "tray" -> "exit";
-                default -> "ask";
-            };
-            closePref = next;
-            closePrefCycleBtn.setText(closePrefLabel(next));
-            actionExecutor.execute(() -> saveClosePreference(dataDir, next));
-            setFeedback("已更新关闭按钮默认动作：" + closePrefLabel(next));
+        private void chooseClosePreference() {
+            DialogResult result = FlatDialog.show(frame, "点关闭按钮时",
+                    "最小化到托盘会保留后台服务；安全退出会先停止任务。\n选择后立即保存。按 Esc 取消。",
+                    false, null, new String[]{"每次询问", "最小化到托盘", "直接安全退出"},
+                    new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.TINT, ButtonStyle.SECONDARY});
+            if (result.buttonIndex() >= 0) rememberCloseAction(List.of("ask", "tray", "exit").get(result.buttonIndex()));
         }
 
         void toggleLogDrawer() {
             logDrawerOpen = !logDrawerOpen;
-            logDrawerSpacer.setVisible(logDrawerOpen);
             logDrawer.setVisible(logDrawerOpen);
             logToggleBtn.setText(logDrawerOpen ? "收起日志" : "实时日志");
-            logToggleBtn.setButtonStyle(logDrawerOpen ? ButtonStyle.PILL_ACTIVE : ButtonStyle.SECONDARY);
-            int targetH = baseWindowHeight + (logDrawerOpen ? (LOG_DRAWER_HEIGHT + 10) : 0);
-            frame.setSize(new Dimension(baseWindowWidth, targetH));
-            frame.revalidate();
-            frame.repaint();
+            logToggleBtn.setButtonStyle(logDrawerOpen ? ButtonStyle.TINT : ButtonStyle.SECONDARY);
             if (logDrawerOpen) {
                 refreshLogDrawerAsync();
+                reveal(logDrawer);
             }
         }
 
@@ -1964,16 +2213,18 @@ public final class FullDesktopLauncher {
             this.backendReady = true;
             SwingUtilities.invokeLater(() -> {
                 headerLiveLabel.setText("● 本机服务已就绪   ·   " + homeUrl.getHost() + ":" + homeUrl.getPort());
+                headerLiveLabel.setToolTipText(homeUrl.toString());
+                SUCCESS_INK.foreground(headerLiveLabel);
                 openMainBtn.setText("打开工作台 ↗");
                 openMainBtn.setEnabled(true);
                 uninstallBtn.setEnabled(Files.isRegularFile(installDir.resolve("app/.package")));
-                scanAllHeaderBtn.setEnabled(true);
+                scanAllHeaderBtn.setEnabled(false);
                 poolBtn.setEnabled(true);
                 shortcuts.forEach(button -> button.setEnabled(true));
                 assistantBtn.setEnabled(true);
                 resumeBtn.setEnabled(true);
                 aiBtn.setEnabled(true);
-                toggleScheduleBtn.setEnabled(true);
+                toggleScheduleBtn.setEnabled(false);
                 scoreMinusBtn.setEnabled(true);
                 scorePlusBtn.setEnabled(true);
                 paceRecoveryBtn.setEnabled(true);
@@ -1985,8 +2236,8 @@ public final class FullDesktopLauncher {
                 liepinCard.setConfigEnabled(true);
                 job51Card.setConfigEnabled(true);
                 zhilianCard.setConfigEnabled(true);
-                setBannerState(STATUS_BLUE_BG, new Color(125, 211, 252), STATUS_BLUE_FG,
-                        "步骤 2/2：本地服务已就绪，正在后台预热 4 平台浏览器（约 8–12 秒）… 您现在已可先打开网页配置",
+                setBannerState(Banner.PROGRESS,
+                        "正在准备招聘平台，已可打开工作台。",
                         true, 10);
             });
             refreshLiveState();
@@ -1994,26 +2245,42 @@ public final class FullDesktopLauncher {
 
         void onBackendFailed(String errorMsg) {
             this.backendReady = false;
-            setBannerState(DANGER_SOFT, DANGER_BORDER, DANGER_RED, errorMsg, false, 0);
-            headerLiveLabel.setText("× 启动失败，请查看下方提示或点击「实时日志」");
+            setBannerState(Banner.WARNING, errorMsg, false, 0);
+            DANGER_INK.foreground(headerLiveLabel);
+            headerLiveLabel.setText("× 启动失败 · 设置中可查看日志");
             setFeedback(errorMsg);
             openMainBtn.setText("启动失败");
             openMainBtn.setEnabled(false);
         }
 
-        private void setBannerState(Color bg, Color border, Color fg, String text, boolean showBar, int percent) {
-            progressBanner.setColors(bg, border);
-            progressTextLabel.setForeground(fg);
+        private enum Banner {
+            GUIDE(ACCENT_BG, ACCENT_LINE, ACCENT_INK, DesktopGlyph.SPARK),
+            PROGRESS(ACCENT_BG, ACCENT_LINE, ACCENT_INK, DesktopGlyph.SCAN),
+            ACTIVE(WARNING_BG, WARNING_LINE, WARNING_INK, DesktopGlyph.INFO),
+            WARNING(DANGER_BG, DANGER_LINE, DANGER_INK, DesktopGlyph.ALERT);
+
+            final DesktopTone fill;
+            final DesktopTone line;
+            final DesktopTone ink;
+            final DesktopGlyph icon;
+
+            Banner(DesktopTone fill, DesktopTone line, DesktopTone ink, DesktopGlyph icon) {
+                this.fill = fill;
+                this.line = line;
+                this.ink = ink;
+                this.icon = icon;
+            }
+        }
+
+        private void setBannerState(Banner tone, String text, boolean showBar, int percent) {
+            progressBanner.setColors(tone.fill, tone.line);
+            tone.ink.foreground(progressTextLabel);
+            progressTextLabel.setIcon(tone.icon);
             progressTextLabel.setText(text);
+            progressTextLabel.setToolTipText(text);
             progressBar.setVisible(showBar);
             if (showBar) {
-                if (bg.equals(STATUS_ORANGE_BG)) {
-                    progressBar.setColors(new Color(254, 215, 170), ORANGE_ACCENT);
-                } else if (bg.equals(DANGER_SOFT)) {
-                    progressBar.setColors(new Color(254, 202, 202), DANGER_RED);
-                } else {
-                    progressBar.setColors(new Color(186, 230, 253), TEAL_PRIMARY);
-                }
+                progressBar.setColors(tone.line, tone.ink);
                 if (percent < 0) {
                     progressBar.setIndeterminate(true);
                 } else {
@@ -2027,30 +2294,27 @@ public final class FullDesktopLauncher {
 
         private static void clampHeight(JComponent comp) {
             Dimension pref = comp.getPreferredSize();
+            comp.setMinimumSize(new Dimension(0, pref.height));
             comp.setMaximumSize(new Dimension(Integer.MAX_VALUE, pref.height));
         }
 
-        private JLabel sectionHeading(String text) {
-            JLabel lbl = new JLabel(text);
-            lbl.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 12));
-            lbl.setForeground(TEXT_MUTED);
-            lbl.setAlignmentX(0f);
-            return lbl;
-        }
-
-        private JPanel metricBlock(String label, JLabel valueLabel) {
-            JPanel p = new JPanel();
-            p.setOpaque(false);
-            p.setLayout(new BoxLayout(p, BoxLayout.Y_AXIS));
-            JLabel l = new JLabel(label);
-            l.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 11));
-            l.setForeground(TEXT_MUTED);
-            valueLabel.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 13));
-            valueLabel.setForeground(TEXT_PRIMARY);
-            p.add(l);
-            p.add(Box.createVerticalStrut(3));
-            p.add(valueLabel);
-            return p;
+        private static JPanel metricBlock(String label, JLabel value, DesktopGlyph glyph) {
+            JPanel metric = new JPanel(new BorderLayout(10, 0));
+            metric.setOpaque(false);
+            JLabel icon = new JLabel(glyph);
+            ACCENT.foreground(icon);
+            metric.add(icon, BorderLayout.WEST);
+            JPanel lines = new JPanel(new BorderLayout(0, 3));
+            lines.setOpaque(false);
+            JLabel caption = new JLabel(label);
+            caption.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
+            MUTED.foreground(caption);
+            value.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 14));
+            INK.foreground(value);
+            lines.add(caption, BorderLayout.NORTH);
+            lines.add(value, BorderLayout.CENTER);
+            metric.add(lines, BorderLayout.CENTER);
+            return metric;
         }
 
         private final class PlatformCard extends RoundedCard {
@@ -2060,6 +2324,8 @@ public final class FullDesktopLauncher {
             private final String title;
             private final String route;
             private final StatusPill statusPill;
+            private final FlatButton selector;
+            private final JLabel overviewStatus = label("等待启动", 12, false, MUTED);
             private final FlatButton configBtn;
             private final FlatButton scanBtn;
             private final FlatButton selectBtn;
@@ -2069,23 +2335,27 @@ public final class FullDesktopLauncher {
             private boolean running = false;
 
             PlatformCard(String title, String key, String route) {
-                super(CARD_BG, CARD_BORDER, 12);
+                super(CARD, LINE, 16);
                 this.key = key;
                 this.title = title;
                 this.route = route;
-                setLayout(new BorderLayout(0, 10));
-                setBorder(new EmptyBorder(12, 15, 12, 15));
+                selector = new FlatButton(title, ButtonStyle.PLATFORM);
+                selector.setIcon(DesktopGlyph.platform(key));
+                selector.addActionListener(e -> selectPlatform(this));
+                setLayout(new BorderLayout(0, 11));
+                setBorder(new EmptyBorder(18, 20, 18, 20));
 
                 JPanel top = new JPanel(new BorderLayout(8, 0));
                 top.setOpaque(false);
-                JLabel nameLbl = new JLabel(title);
-                nameLbl.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 14));
-                nameLbl.setForeground(TEXT_PRIMARY);
+                JLabel nameLbl = new JLabel(title, DesktopGlyph.platform(key), JLabel.LEFT);
+                nameLbl.setIconTextGap(9);
+                nameLbl.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 15));
+                INK.foreground(nameLbl);
                 statusPill = new StatusPill("● 等待启动…");
-                statusPill.setTone("● 等待启动…", STATUS_BLUE_BG, STATUS_BLUE_FG);
+                setStatus("● 等待启动…", ACCENT_BG, ACCENT_INK);
                 top.add(nameLbl, BorderLayout.WEST);
                 capacity.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
-                capacity.setForeground(TEXT_MUTED);
+                MUTED.foreground(capacity);
                 capacity.setHorizontalAlignment(JLabel.CENTER);
                 top.add(capacity, BorderLayout.CENTER);
                 top.add(statusPill, BorderLayout.EAST);
@@ -2094,7 +2364,7 @@ public final class FullDesktopLauncher {
                 actions.setLayout(new BoxLayout(actions, BoxLayout.X_AXIS));
                 actions.setOpaque(false);
 
-                configBtn = new FlatButton("设置 ↗", ButtonStyle.SECONDARY, 8);
+                configBtn = new FlatButton("平台设置 ↗", ButtonStyle.SECONDARY, DesktopGlyph.SETTINGS);
                 configBtn.setEnabled(false);
                 configBtn.addActionListener(e -> openRoute(route, true));
                 actions.add(configBtn);
@@ -2117,11 +2387,30 @@ public final class FullDesktopLauncher {
                 actionBtn = new FlatButton("等待启动…", ButtonStyle.SECONDARY, 8);
                 actionBtn.setEnabled(false);
                 actionBtn.addActionListener(e -> onPrimaryAction());
-                actions.add(actionBtn);
                 actions.add(Box.createHorizontalGlue());
+                actions.add(actionBtn);
 
                 add(top, BorderLayout.NORTH);
+                add(label("预览只评分。勾选投递需先核对岗位，自动投递会按保存的条件联系招聘方。", 12, false, MUTED));
                 add(actions, BorderLayout.SOUTH);
+            }
+
+            JPanel summary() {
+                var block = row(10);
+                block.add(new JLabel(DesktopGlyph.platform(key)), BorderLayout.WEST);
+                var text = stack();
+                text.add(label(title, 13, true, INK));
+                text.add(Box.createVerticalStrut(4));
+                text.add(overviewStatus);
+                block.add(text);
+                return block;
+            }
+
+            private void setStatus(String text, DesktopTone background, DesktopTone ink) {
+                statusPill.setTone(text, background, ink);
+                overviewStatus.setText(text);
+                ink.foreground(overviewStatus);
+                selector.setToolTipText(title + " · " + text);
             }
 
             void setConfigEnabled(boolean enabled) {
@@ -2132,7 +2421,7 @@ public final class FullDesktopLauncher {
             void applyBossCapacity(BossAvailability state) {
                 capacity.setText(state.caption());
                 capacity.setToolTipText(state.explanation());
-                capacity.setForeground(state.deliver() ? TEXT_MUTED : STATUS_ORANGE_FG);
+                (state.deliver() ? MUTED : WARNING_INK).foreground(capacity);
                 if (running || !loggedIn) return;
                 if (!state.preview()) scanBtn.setEnabled(false);
                 if (!state.deliver()) actionBtn.setEnabled(false);
@@ -2150,28 +2439,30 @@ public final class FullDesktopLauncher {
             ) {
                 this.loggedIn = isLoggedIn;
                 this.running = isRunning;
+                boolean warmingUp = !platformReady && browserWarming;
+                configBtn.setVisible(isLoggedIn || isRunning || warmingUp || transitionText != null);
 
                 if (transitionText != null) {
-                    statusPill.setTone("● " + transitionText.replace("…", ""), STATUS_ORANGE_BG, STATUS_ORANGE_FG);
+                    setStatus("● " + transitionText.replace("…", ""), WARNING_BG, WARNING_INK);
                     actionBtn.setText(transitionText);
                     actionBtn.setButtonStyle(transitionText.contains("停止") ? ButtonStyle.DANGER : ButtonStyle.ORANGE);
                     actionBtn.setEnabled(false);
                     scanBtn.setEnabled(false);
                 } else if (isRunning) {
-                    statusPill.setTone("● 运行中", STATUS_ORANGE_BG, STATUS_ORANGE_FG);
+                    setStatus("● 运行中", WARNING_BG, WARNING_INK);
                     actionBtn.setText("停止");
                     actionBtn.setButtonStyle(ButtonStyle.DANGER);
                     actionBtn.setEnabled(true);
                     actionBtn.setToolTipText("点击安全停止当前平台任务");
                     scanBtn.setEnabled(false);
-                } else if (!platformReady && browserWarming) {
-                    statusPill.setTone("● 预热中…", STATUS_BLUE_BG, STATUS_BLUE_FG);
+                } else if (warmingUp) {
+                    setStatus("● 预热中…", ACCENT_BG, ACCENT_INK);
                     actionBtn.setText("预热中…");
                     actionBtn.setButtonStyle(ButtonStyle.SECONDARY);
                     actionBtn.setEnabled(false);
                     scanBtn.setEnabled(false);
                 } else if (isLoggedIn) {
-                    statusPill.setTone("● 已登录", STATUS_GREEN_BG, STATUS_GREEN_FG);
+                    setStatus("● 已登录", SUCCESS_BG, SUCCESS_INK);
                     if (anotherPlatformBusy) {
                         actionBtn.setText("等待空闲");
                         actionBtn.setButtonStyle(ButtonStyle.SECONDARY);
@@ -2180,17 +2471,17 @@ public final class FullDesktopLauncher {
                         scanBtn.setEnabled(false);
                     } else {
                         actionBtn.setText("自动投递");
-                        actionBtn.setButtonStyle(ButtonStyle.PRIMARY);
+                        actionBtn.setButtonStyle(ButtonStyle.TINT);
                         actionBtn.setEnabled(true);
                         actionBtn.setToolTipText("按已保存的筛选条件和投递设置运行，会向招聘方发起操作");
                         scanBtn.setEnabled(true);
                     }
                 } else {
-                    statusPill.setTone("○ 未登录", STATUS_GRAY_BG, STATUS_GRAY_FG);
-                    actionBtn.setText("去扫码登录");
-                    actionBtn.setButtonStyle(ButtonStyle.SECONDARY);
+                    setStatus("○ 未登录", SUBTLE, MUTED);
+                    actionBtn.setText("登录与设置 ↗");
+                    actionBtn.setButtonStyle(ButtonStyle.TINT);
                     actionBtn.setEnabled(backendReady);
-                    actionBtn.setToolTipText("打开该平台页面进行扫码登录");
+                    actionBtn.setToolTipText("打开平台页面，登录或修改求职条件");
                     scanBtn.setEnabled(false);
                 }
                 revalidate();
@@ -2202,7 +2493,15 @@ public final class FullDesktopLauncher {
                 if (running) {
                     stopPlatform(key, title);
                 } else if (loggedIn) {
-                    startPlatform(key, title);
+                    DialogResult answer = FlatDialog.show(frame, "在" + title + "启动自动投递？",
+                            "将按这个平台已保存的条件重新找岗，可能向招聘方发送消息或申请，不限于勾选的岗位。\n\n"
+                                    + "只想查看匹配结果，请取消后用「抓岗预览」。",
+                            true, null, new String[]{"取消", "确认启动自动投递"},
+                            new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.PRIMARY});
+                    if (answer.buttonIndex() == 1 && !shuttingDownUi && loggedIn && !running
+                            && !anyRunningNow && actionBtn.isEnabled() && actionBtn.getText().equals("自动投递")) {
+                        startPlatform(key, title);
+                    }
                 } else {
                     openRoute(route, true);
                 }
@@ -2354,22 +2653,25 @@ public final class FullDesktopLauncher {
 
                     scanAllHeaderBtn.setEnabled(!busyLock && !warming && anyLoggedIn
                             && (availability.preview() || lLogin || jLogin || zLogin));
+                    stopAllBtn.setVisible(anyRun || "ALL_STOP".equals(finalPendingKey));
                     stopAllBtn.setEnabled(anyRun && !"ALL_STOP".equals(finalPendingKey));
                     stopAllBtn.setText("ALL_STOP".equals(finalPendingKey) ? "停止中…" : "全部停止");
 
                     resumeMetricValue.setText(resumeText);
                     resumeMetricValue.setToolTipText("默认绑定：" + boundLabel + "（多简历自动路由：" + (autoRoute ? "开启" : "关闭") + "）");
                     scheduleMetricValue.setText(schedText);
-                    scheduleMetricValue.setForeground(enabled ? STATUS_GREEN_FG : TEXT_MUTED);
+                    scheduleDetail.setText(schedText);
+                    scheduleDetail.setToolTipText(schedText);
+                    (enabled ? SUCCESS_INK : MUTED).foreground(scheduleMetricValue);
+                    scheduleMetricValue.setToolTipText(schedText);
                     quotaMetricValue.setText(quotaText);
-                    quotaMetricValue.setForeground("alert".equals(healthLevel) ? DANGER_RED
-                            : ("caution".equals(healthLevel) ? ORANGE_ACCENT : STATUS_GREEN_FG));
+                    ("alert".equals(healthLevel) ? DANGER_INK
+                            : ("caution".equals(healthLevel) ? WARNING_INK : SUCCESS_INK)).foreground(quotaMetricValue);
                     quotaMetricValue.setToolTipText(String.valueOf(risk.getOrDefault("healthSummary", "")));
                     poolBtn.setText(pendingHigh > 0 ? ("候选岗位 (" + pendingHigh + ") ↗") : "候选岗位 ↗");
-                    progressTextLabel.setToolTipText(lastBossRun == null ? null : lastBossRun.summary());
 
                     toggleScheduleBtn.setText(enabled ? "暂停定时" : "开启定时");
-                    toggleScheduleBtn.setButtonStyle(enabled ? ButtonStyle.SECONDARY : ButtonStyle.PRIMARY);
+                    toggleScheduleBtn.setButtonStyle(enabled ? ButtonStyle.SECONDARY : ButtonStyle.TINT);
                     toggleScheduleBtn.setEnabled(true);
 
                     scoreValuePill.setText(minScore + " 分");
@@ -2383,7 +2685,7 @@ public final class FullDesktopLauncher {
                     updateTrayIconTone(hasAlert ? "alert" : (anyRun ? "running" : "idle"));
 
                     if (hasAlert) {
-                        setBannerState(DANGER_SOFT, DANGER_BORDER, DANGER_RED,
+                        setBannerState(Banner.WARNING,
                                 "● 需人工接管（" + alertPlatform + "）：" + alertReason,
                                 false, 0);
                         if (alertId > 0 && alertId != lastAlertIdShown && !alertDialogShowing) {
@@ -2391,35 +2693,35 @@ public final class FullDesktopLauncher {
                             showHumanTakeoverAlertDialog(alertPlatform, alertReason, alertAt);
                         }
                     } else if (finalPendingKey != null) {
-                        setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+                        setBannerState(Banner.ACTIVE,
                                 "正在处理操作（" + (finalPendingLbl == null ? "请稍候" : finalPendingLbl) + "），通常 1–3 秒完成，请勿重复点击…",
                                 true, -1);
                     } else if (anyRun) {
-                        setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+                        setBannerState(Banner.ACTIVE,
                                 "运行中：" + activeName + "（已锁定其他平台防浏览器冲突，随时可点「停止」或「全部停止」）",
                                 true, -1);
                     } else if (warming) {
                         int pct = Math.min(95, Math.max(12, (doneSteps * 100) / totalSteps));
-                        setBannerState(STATUS_BLUE_BG, new Color(125, 211, 252), STATUS_BLUE_FG,
-                                "步骤 2/2：本地服务已就绪 · " + stageText + "（已变绿的平台现在即可点击）",
+                        setBannerState(Banner.PROGRESS,
+                                "准备招聘平台 · " + stageText,
                                 true, pct);
                     } else if (initErr != null && !initErr.isBlank()) {
-                        setBannerState(DANGER_SOFT, DANGER_BORDER, DANGER_RED,
+                        setBannerState(Banner.WARNING,
                                 "浏览器引擎预热提醒：" + initErr + "（点击平台操作时会自动重试）",
                                 false, 0);
                     } else {
                         String readyMsg = pendingHigh > 0 ? "有 " + pendingHigh + " 个达标候选，打开「候选岗位」核对后勾选投递。"
-                                : "先登录招聘平台，再用「抓岗预览」查看岗位。预览不会发出消息。";
+                                : anyLoggedIn ? "前往「平台与任务」预览岗位，不会发出消息。" : "在「平台与任务」登录招聘平台，再预览匹配岗位。";
                         if (!availability.deliver()) {
-                            setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+                            setBannerState(Banner.ACTIVE,
                                     "BOSS · " + availability.explanation(), false, 0);
                         } else if (lastBossRun != null) {
                             String summary = "上次 BOSS " + lastBossRun.brief();
                             boolean paused = lastBossRun.stopReason() != null;
-                            setBannerState(paused ? STATUS_ORANGE_BG : TEAL_SOFT, paused ? new Color(253, 186, 116) : TEAL_BORDER,
-                                    paused ? STATUS_ORANGE_FG : TEAL_HOVER, summary, false, 100);
+                            setBannerState(paused ? Banner.ACTIVE : Banner.GUIDE, summary, false, 100);
+                            progressTextLabel.setToolTipText(lastBossRun.summary());
                         } else {
-                            setBannerState(TEAL_SOFT, TEAL_BORDER, TEAL_HOVER, readyMsg, false, 100);
+                            setBannerState(Banner.GUIDE, readyMsg, false, 100);
                         }
                         if (!browserWarmupDoneNotified) {
                             browserWarmupDoneNotified = true;
@@ -2499,9 +2801,9 @@ public final class FullDesktopLauncher {
             if (ctx == null || !backendReady || pendingActionPlatform != null) return;
             pendingActionPlatform = "ALL_SCAN";
             pendingActionLabel = "启动全平台抓岗…";
-            setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+            setBannerState(Banner.ACTIVE,
                     "正在按顺序抓岗预览。仅评分，不向招聘方发消息。", true, -1);
-            setFeedback("可点击「实时日志」或「候选岗位」查看运行结果。");
+            setFeedback("在「概览」查看候选岗位，或前往「设置」查看实时日志。");
             actionExecutor.execute(() -> {
                 boolean started = ctx.getBean(ScheduledDeliveryService.class).startQueueRun(
                         "scan",
@@ -2539,9 +2841,9 @@ public final class FullDesktopLauncher {
             if (ctx == null || !backendReady || pendingActionPlatform != null) return;
             pendingActionPlatform = key;
             pendingActionLabel = "打分中…";
-            setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+            setBannerState(Banner.ACTIVE,
                     "正在启动 " + label + " 抓岗与 AI 打分（仅预览不投递），期间请勿重复点击…", true, -1);
-            setFeedback("正在启动 " + label + " 抓岗打分，完成后可在「候选总池与漏斗 ↗」或平台页勾选投递。");
+            setFeedback("正在启动 " + label + " 抓岗打分，完成后可在「候选岗位」或平台页勾选投递。");
             Consumer<JobProgressMessage> cb = msg -> SwingUtilities.invokeLater(() -> setFeedback("[" + label + " 抓岗] " + msg.getMessage()));
             if ("boss".equals(key)) {
                 startBossTask(ctx, true, cb);
@@ -2571,7 +2873,7 @@ public final class FullDesktopLauncher {
             if (ctx == null || !backendReady || pendingActionPlatform != null) return;
             pendingActionPlatform = key;
             pendingActionLabel = "启动中…";
-            setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+            setBannerState(Banner.ACTIVE,
                     "正在按已保存的条件启动 " + label + " 自动投递，请稍候…", true, -1);
             setFeedback("正在启动 " + label + " 自动投递，其他平台已自动锁定防冲突。");
             Consumer<JobProgressMessage> cb = msg -> SwingUtilities.invokeLater(() -> setFeedback("[" + label + "] " + msg.getMessage()));
@@ -2603,7 +2905,7 @@ public final class FullDesktopLauncher {
             if (ctx == null || !backendReady) return;
             pendingActionPlatform = key;
             pendingActionLabel = "停止中…";
-            setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+            setBannerState(Banner.ACTIVE,
                     "正在安全停止 " + label + "（等待当前一步结束，通常 1–3 秒），请稍候勿重复点击…", true, -1);
             setFeedback("已向 " + label + " 发送安全停止指令。");
             actionExecutor.execute(() -> {
@@ -2630,7 +2932,7 @@ public final class FullDesktopLauncher {
             pendingActionLabel = "停止中…";
             stopAllBtn.setEnabled(false);
             stopAllBtn.setText("停止中…");
-            setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+            setBannerState(Banner.ACTIVE,
                     "正在向队列与所有运行中平台发送紧急停止指令（通常 1–3 秒），请稍候…", true, -1);
             setFeedback("已发送全部停止指令！");
             actionExecutor.execute(() -> {
@@ -2744,16 +3046,16 @@ public final class FullDesktopLauncher {
             if (trayIcon == null || tone.equals(lastTrayTone)) return;
             lastTrayTone = tone;
             Color dot = switch (tone) {
-                case "alert" -> DANGER_RED;
-                case "running" -> ORANGE_ACCENT;
-                default -> new Color(16, 185, 129);
+                case "alert" -> TRAY_ALERT;
+                case "running" -> TRAY_RUNNING;
+                default -> TRAY_IDLE;
             };
             String tip = switch (tone) {
                 case "alert" -> APP_TITLE + "（需人工接管验证）";
                 case "running" -> APP_TITLE + "（抓岗/投递运行中）";
                 default -> APP_TITLE + "（风控健康 · 就绪）";
             };
-            trayIcon.setImage(createCloverIconWithDot(16, dot));
+            trayIcon.setImage(DesktopIcon.scaled(16, dot));
             trayIcon.setToolTip(tip);
         }
 
@@ -2808,26 +3110,21 @@ public final class FullDesktopLauncher {
         private void installSystemTray() {
             if (!SystemTray.isSupported()) return;
             try {
-                TrayIcon icon = new TrayIcon(createCloverIconWithDot(16, new Color(16, 185, 129)), APP_TITLE);
+                TrayIcon icon = new TrayIcon(DesktopIcon.scaled(16, TRAY_IDLE), APP_TITLE);
                 icon.setImageAutoSize(true);
                 flatTrayMenu = new FlatTrayMenu();
                 flatTrayMenu.addItem("显示桌面控制中心", false, true, this::showWindow);
-                flatTrayMenu.addItem("打开候选总池与漏斗 ↗", false, false, () -> openRoute("/candidates", true));
-                flatTrayMenu.addItem("打开 AI 求职助理 ↗", false, true, () -> openRoute("/assistant", true));
-                flatTrayMenu.addItem("打开主工作台 ↗", false, false, () -> openRoute("/", true));
+                flatTrayMenu.addItem("打开工作台 ↗", false, false, () -> openRoute("/#today", true));
+                flatTrayMenu.addItem("平台与任务", false, false, () -> {
+                    showSection(Section.PLATFORMS);
+                    showWindow();
+                });
+                flatTrayMenu.addItem("候选岗位 ↗", false, false, () -> openRoute("/candidates", true));
                 flatTrayMenu.addDivider();
-                flatTrayMenu.addItem("全平台一键抓岗打分", false, true, this::startAllPlatformsScan);
-                flatTrayMenu.addDivider();
-                flatTrayMenu.addItem("直达 BOSS 直聘", false, false, () -> openRoute("/boss", true));
-                flatTrayMenu.addItem("直达 猎聘", false, false, () -> openRoute("/liepin", true));
-                flatTrayMenu.addItem("直达 前程无忧 (51job)", false, false, () -> openRoute("/51job", true));
-                flatTrayMenu.addItem("直达 智联招聘", false, false, () -> openRoute("/zhilian", true));
-                flatTrayMenu.addDivider();
-                flatTrayMenu.addItem("全部停止投递", true, false, this::stopAllNow);
-                flatTrayMenu.addItem("复制本地访问码", false, false, () -> copyToClipboard(accessCode, "已复制本地访问码。"));
-                flatTrayMenu.addDivider();
-                flatTrayMenu.addItem("安全退出 Get Job", true, true, this::shutdownNow);
+                flatTrayMenu.addItem("全部停止", true, false, this::stopAllNow);
+                flatTrayMenu.addItem("安全退出 Get Job", true, true, this::confirmAndExit);
 
+                DesktopTone.apply(flatTrayMenu.getRootPane(), isDark(frame));
                 icon.addMouseListener(new MouseAdapter() {
                     @Override
                     public void mouseClicked(MouseEvent e) {
@@ -2847,7 +3144,11 @@ public final class FullDesktopLauncher {
                 });
                 SystemTray.getSystemTray().add(icon);
                 trayIcon = icon;
-            } catch (Exception ignored) {}
+            } catch (java.awt.AWTException | RuntimeException failure) {
+                if (flatTrayMenu != null) flatTrayMenu.dispose();
+                flatTrayMenu = null;
+                setFeedback("系统托盘不可用，最小化时将保留任务栏入口。");
+            }
         }
 
         private void onCloseRequested() {
@@ -2871,24 +3172,14 @@ public final class FullDesktopLauncher {
                     "关闭窗口时如何处理 Get Job 服务？",
                     body,
                     false,
-                    "记住我的选择，下次直接执行（可在窗口底部随时改回）",
+                    "记住我的选择，下次直接执行（可在「设置」中更改）",
                     new String[]{"取消", "安全退出 Get Job", "最小化到托盘（推荐）"},
                     new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.DANGER_OUTLINE, ButtonStyle.PRIMARY}
             );
             if (res.buttonIndex() == 2) {
-                if (res.checked()) {
-                    closePref = "tray";
-                    closePrefCycleBtn.setText(closePrefLabel("tray"));
-                    actionExecutor.execute(() -> saveClosePreference(dataDir, "tray"));
-                }
-                minimizeToTray();
+                if (!res.checked() || rememberCloseAction("tray")) minimizeToTray();
             } else if (res.buttonIndex() == 1) {
-                if (res.checked()) {
-                    closePref = "exit";
-                    closePrefCycleBtn.setText(closePrefLabel("exit"));
-                    actionExecutor.execute(() -> saveClosePreference(dataDir, "exit"));
-                }
-                shutdownNow();
+                if (!res.checked() || rememberCloseAction("exit")) shutdownNow();
             }
         }
 
@@ -2968,15 +3259,20 @@ public final class FullDesktopLauncher {
         private void shutdownNow(ProcessBuilder uninstall) {
             if (shuttingDownUi) return;
             shuttingDownUi = true;
-            setBannerState(DANGER_SOFT, DANGER_BORDER, DANGER_RED,
+            setBannerState(Banner.WARNING,
                     "正在安全停止投递任务并关闭本地服务与受控浏览器（约 2–3 秒），请稍候…", true, -1);
             quitBtn.setEnabled(false);
+            themeBtn.setEnabled(false);
+            closePrefCycleBtn.setEnabled(false);
             uninstallBtn.setEnabled(false);
             autoStartBox.setEnabled(false);
+            checkUpdatesBtn.setEnabled(false);
+            autoCheckBox.setEnabled(false);
             quitBtn.setText("退出中…");
             trayBtn.setEnabled(false);
             stopAllBtn.setEnabled(false);
             scanAllHeaderBtn.setEnabled(false);
+            updateChecks.close();
             poller.shutdownNow();
             actionExecutor.shutdownNow();
             progressBar.stopAnimation();
@@ -3040,17 +3336,22 @@ public final class FullDesktopLauncher {
         }
 
         private void openDataDir() {
-            setFeedback("正在后台打开个人资料目录…");
+            openDirectory(dataDir, "资料目录");
+        }
+
+        private void openDirectory(Path directory, String name) {
+            setFeedback("正在打开" + name + "…");
             actionExecutor.execute(() -> {
                 try {
+                    if (!Files.isDirectory(directory)) throw new IOException("Directory unavailable");
                     if (Desktop.isDesktopSupported()) {
-                        Desktop.getDesktop().open(dataDir.toFile());
+                        Desktop.getDesktop().open(directory.toFile());
                     } else {
-                        new ProcessBuilder("explorer.exe", dataDir.toString()).start();
+                        new ProcessBuilder("explorer.exe", directory.toString()).start();
                     }
-                    SwingUtilities.invokeLater(() -> setFeedback("已打开个人资料目录：" + dataDir));
-                } catch (Exception e) {
-                    SwingUtilities.invokeLater(() -> setFeedback("无法打开目录：" + dataDir));
+                    SwingUtilities.invokeLater(() -> setFeedback("已打开" + name + "：" + directory));
+                } catch (IOException | RuntimeException failure) {
+                    SwingUtilities.invokeLater(() -> setFeedback("无法打开" + name + "：" + directory));
                 }
             });
         }

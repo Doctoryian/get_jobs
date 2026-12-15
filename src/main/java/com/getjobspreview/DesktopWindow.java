@@ -1,5 +1,7 @@
 package com.getjobspreview;
 
+import com.getjobs.desktop.DesktopIcon;
+
 import javax.swing.BorderFactory;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
@@ -17,7 +19,6 @@ import javax.swing.UIManager;
 import javax.swing.WindowConstants;
 import java.awt.AWTException;
 import java.awt.BorderLayout;
-import java.awt.Color;
 import java.awt.Desktop;
 import java.awt.FlowLayout;
 import java.awt.Frame;
@@ -25,7 +26,6 @@ import java.awt.GraphicsEnvironment;
 import java.awt.GridLayout;
 import java.awt.Insets;
 import java.awt.Point;
-import java.awt.RenderingHints;
 import java.awt.SystemTray;
 import java.awt.Toolkit;
 import java.awt.TrayIcon;
@@ -36,7 +36,6 @@ import java.awt.event.MouseAdapter;
 import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
-import java.awt.image.BufferedImage;
 import java.beans.PropertyChangeListener;
 import java.io.IOException;
 import java.net.URI;
@@ -59,7 +58,7 @@ final class DesktopWindow {
         this.updates = updates;
         this.shutdown = shutdown;
         frame.setDefaultCloseOperation(WindowConstants.DO_NOTHING_ON_CLOSE);
-        frame.setIconImage(appIcon());
+        frame.setIconImages(DesktopIcon.windowImages());
         frame.addWindowListener(new WindowAdapter() {
             @Override
             public void windowClosing(WindowEvent event) {
@@ -145,7 +144,7 @@ final class DesktopWindow {
         try {
             if (!SystemTray.isSupported()) return false;
             var target = SystemTray.getSystemTray();
-            var candidate = new TrayIcon(frame.getIconImage(), DesktopLauncher.TITLE);
+            var candidate = new TrayIcon(DesktopIcon.scaled(16, null), DesktopLauncher.TITLE);
             candidate.setImageAutoSize(true);
             candidate.addActionListener(event -> SwingUtilities.invokeLater(this::restore));
             candidate.addMouseListener(new MouseAdapter() {
@@ -307,23 +306,4 @@ final class DesktopWindow {
         return button;
     }
 
-    private static BufferedImage appIcon() {
-        var image = new BufferedImage(32, 32, BufferedImage.TYPE_INT_ARGB);
-        var pen = image.createGraphics();
-        try {
-            pen.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            pen.setColor(new Color(26, 80, 70));
-            pen.fillRoundRect(0, 0, 32, 32, 9, 9);
-            pen.setColor(Color.WHITE);
-            pen.fillRoundRect(7, 12, 18, 12, 3, 3);
-            pen.drawRoundRect(12, 8, 7, 5, 2, 2);
-            pen.setColor(new Color(26, 80, 70));
-            pen.fillRect(7, 16, 18, 2);
-            pen.setColor(Color.WHITE);
-            pen.fillRect(14, 15, 4, 4);
-        } finally {
-            pen.dispose();
-        }
-        return image;
-    }
 }

@@ -1,0 +1,67 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- jpackage's directory chooser extension point. Keep the native folder browser,
+     progress, maintenance, cancellation and rollback dialogs. Review before copying. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <UI>
+      <TextStyle Id="GetJobHeading" FaceName="Microsoft YaHei UI" Size="12" Bold="yes" Red="77" Green="41" Blue="172" />
+      <TextStyle Id="GetJobCaption" FaceName="Microsoft YaHei UI" Size="9" Bold="yes" />
+
+      <Dialog Id="InstallDirNotEmptyDlg" Width="304" Height="121" Title="Get Job - 更换安装位置">
+        <Control Id="Reason" Type="Text" X="18" Y="13" Width="268" Height="20" Text="{\GetJobCaption}无法使用该文件夹" />
+        <Control Id="Hint" Type="Text" X="18" Y="38" Width="268" Height="47"
+                 Text="请选择本地磁盘上可写的专用文件夹。请勿使用磁盘根目录、系统目录、个人资料目录、链接、过长路径或已有同名程序文件的目录。" />
+        <Control Id="Return" Type="PushButton" X="198" Y="92" Width="87" Height="18" Default="yes" Cancel="yes" Text="重新选择">
+          <Publish Event="NewDialog" Value="InstallDirDlg">1</Publish>
+        </Control>
+      </Dialog>
+
+      <Dialog Id="GetJobReadyDlg" Width="370" Height="270" Title="Get Job [ProductVersion] - 确认安装">
+        <Control Id="Banner" Type="Bitmap" X="0" Y="0" Width="370" Height="44" TabSkip="yes" Text="WixUI_Bmp_Banner" />
+        <Control Id="Heading" Type="Text" X="22" Y="12" Width="288" Height="24" Transparent="yes" NoPrefix="yes"
+                 Text="{\GetJobHeading}确认安装 Get Job  v[ProductVersion]" />
+        <Control Id="TopLine" Type="Line" X="0" Y="44" Width="370" Height="0" />
+        <Control Id="Edition" Type="Text" X="22" Y="57" Width="330" Height="15"
+                 Text="Windows x64 全功能版   ·   Doctoryian/get_jobs   ·   个人非商业试用" />
+        <Control Id="Fresh" Type="Text" X="22" Y="83" Width="326" Height="16" Text="{\GetJobCaption}安装位置">
+          <Condition Action="hide">WIX_UPGRADE_DETECTED</Condition>
+        </Control>
+        <Control Id="Existing" Type="Text" X="22" Y="83" Width="326" Height="16" Text="{\GetJobCaption}升级原有版本，沿用以下安装位置">
+          <Condition Action="hide">NOT WIX_UPGRADE_DETECTED</Condition>
+        </Control>
+        <Control Id="Location" Type="Text" X="22" Y="102" Width="325" Height="44" NoPrefix="yes" Text="[INSTALLDIR]" />
+        <Control Id="Options" Type="Text" X="22" Y="150" Width="325" Height="17" Text="{\GetJobCaption}仅为当前 Windows 用户安装" />
+        <Control Id="Notes" Type="Text" X="22" Y="171" Width="325" Height="26"
+                 Text="将创建桌面和开始菜单快捷方式。卸载入口位于安装目录和开始菜单，个人资料与程序分开保存。" />
+        <Control Id="Tip" Type="Text" X="22" Y="202" Width="325" Height="22"
+                 Text="请先退出正在运行的 Get Job（包括系统托盘），再继续安装。" />
+        <Control Id="Line" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="Back" Type="PushButton" X="154" Y="243" Width="63" Height="18" Text="上一步(&amp;B)">
+          <Publish Event="NewDialog" Value="InstallDirDlg">NOT WIX_UPGRADE_DETECTED</Publish>
+          <Publish Event="NewDialog" Value="WelcomeDlg">WIX_UPGRADE_DETECTED</Publish>
+        </Control>
+        <Control Id="Install" Type="PushButton" X="222" Y="243" Width="63" Height="18" Default="yes" Text="安装(&amp;I)">
+          <Publish Event="EndDialog" Value="Return">1</Publish>
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="295" Y="243" Width="56" Height="18" Cancel="yes" Text="取消">
+          <Publish Event="SpawnDialog" Value="CancelDlg">1</Publish>
+        </Control>
+      </Dialog>
+
+      <!-- The standard InstallDir sequence validates and sets the path at orders 1..4.
+           A higher order chooses our summary (or actionable error) instead of VerifyReadyDlg. -->
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="GetJobReadyDlg" Order="20">
+        NOT Installed AND WIX_UPGRADE_DETECTED
+      </Publish>
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="DoAction" Value="CheckGetJobFolder" Order="8">
+        WIXUI_INSTALLDIR_VALID="1"
+      </Publish>
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="GetJobReadyDlg" Order="9">
+        WIXUI_INSTALLDIR_VALID="1" AND GetJobFolderValid="1"
+      </Publish>
+      <Publish Dialog="InstallDirDlg" Control="Next" Event="NewDialog" Value="InstallDirNotEmptyDlg" Order="10">
+        <![CDATA[WIXUI_INSTALLDIR_VALID="1" AND GetJobFolderValid<>"1"]]>
+      </Publish>
+    </UI>
+  </Fragment>
+</Wix>

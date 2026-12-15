@@ -23,23 +23,25 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.regex.Pattern;
 
-/** Looks up published trial releases. It does not retrieve or install application files. */
-final class DesktopReleaseCheck {
+/** Anonymous release metadata only. Trial and full packages have separate eligibility rules. */
+public final class DesktopReleaseCheck {
     private static final String REPOSITORY = "Doctoryian/get_jobs";
     private static final URI INDEX = URI.create("https://api.github.com/repos/" + REPOSITORY + "/releases?per_page=20");
-    static final String RELEASES_PAGE = "https://github.com/" + REPOSITORY + "/releases";
+    private static final URI LATEST = URI.create("https://api.github.com/repos/" + REPOSITORY + "/releases/latest");
+    public static final String RELEASES_PAGE = "https://github.com/" + REPOSITORY + "/releases";
     private static final String RELEASE_PAGE = RELEASES_PAGE + "/tag/";
     private static final String TRIAL_SUFFIX = "-trial";
     private static final String SEGMENT = "(0|[1-9][0-9]{0,4})";
     private static final Pattern VERSION = Pattern.compile(SEGMENT + "\\." + SEGMENT + "\\." + SEGMENT);
     private static final ObjectReader RELEASES = JsonMapper.builder()
-            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).build().readerFor(JsonNode.class);
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+            .build().readerFor(JsonNode.class);
     private static final Duration TIMEOUT = Duration.ofSeconds(8);
     static final int MAX_INDEX_BYTES = 512 * 1024;
 
     private final IndexReader index;
 
-    DesktopReleaseCheck() {
+    public DesktopReleaseCheck() {
         this(DesktopReleaseCheck::readIndex);
     }
 
@@ -51,10 +53,45 @@ final class DesktopReleaseCheck {
         return Version.parse(value) != null;
     }
 
-    static boolean isNewer(String value, String previous) {
+    public static boolean isNewer(String value, String previous) {
         var version = Version.parse(value);
         var baseline = Version.parse(previous);
         return version != null && (baseline == null || version.compareTo(baseline) > 0);
+    }
+
+    public record FullRelease(String version, boolean newer) {
+        public FullRelease {
+            if (!supportsVersion(version)) throw new IllegalArgumentException("Invalid release version");
+        }
+
+        public URI page() {
+            return URI.create(RELEASE_PAGE + "v" + version);
+        }
+    }
+
+    public FullRelease checkFull(String installedVersion) throws IOException, InterruptedException {
+        var installed = Version.parse(installedVersion);
+        if (installed == null) throw new IllegalArgumentException("Unknown full desktop version");
+        var release = fetch(LATEST);
+        if (release == null || !release.isObject()
+                || !release.path("draft").isBoolean() || release.path("draft").booleanValue()
+                || !release.path("prerelease").isBoolean() || release.path("prerelease").booleanValue()) {
+            throw new IOException("No published full release");
+        }
+        String tag = release.path("tag_name").asText("");
+        var latest = tag.startsWith("v") ? Version.parse(tag.substring(1)) : null;
+        if (latest == null || !hasMsi(release, "GetJob-" + latest + "-full-windows-x64.msi")) {
+            throw new IOException("Published release has no matching full desktop installer");
+        }
+        return new FullRelease(latest.toString(), latest.compareTo(installed) > 0);
+    }
+
+    private JsonNode fetch(URI endpoint) throws IOException, InterruptedException {
+        var request = HttpRequest.newBuilder(endpoint)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "GetJob-Desktop-ReleaseCheck")
+                .GET().build();
+        return RELEASES.readValue(index.read(request, TIMEOUT));
     }
 
     Optional<Update> check(String installedVersion) throws IOException, InterruptedException {
@@ -62,18 +99,15 @@ final class DesktopReleaseCheck {
         if (installed == null) {
             throw new IllegalArgumentException("Unknown desktop package version");
         }
-        var request = HttpRequest.newBuilder(INDEX)
-                .header("Accept", "application/vnd.github+json")
-                .header("User-Agent", "GetJob-Desktop-ReleaseCheck")
-                .GET().build();
-        JsonNode releases = RELEASES.readValue(index.read(request, TIMEOUT));
+        JsonNode releases = fetch(INDEX);
         if (releases == null || !releases.isArray()) {
             throw new IOException("Unexpected GitHub release index");
         }
         Version best = installed;
         for (JsonNode release : releases) {
             Version available = trialVersion(release);
-            if (available != null && available.compareTo(best) > 0 && hasMsi(release, available)) {
+            if (available != null && available.compareTo(best) > 0
+                    && hasMsi(release, "GetJob-" + available + "-windows-x64-trial.msi")) {
                 best = available;
             }
         }
@@ -97,10 +131,9 @@ final class DesktopReleaseCheck {
         return Version.parse(tag.substring(1, tag.length() - TRIAL_SUFFIX.length()));
     }
 
-    private static boolean hasMsi(JsonNode release, Version version) {
+    private static boolean hasMsi(JsonNode release, String expected) {
         JsonNode assets = release.path("assets");
         if (!assets.isArray()) return false;
-        String expected = "GetJob-" + version + "-windows-x64-trial.msi";
         for (JsonNode asset : assets) {
             JsonNode size = asset.path("size");
             if (expected.equals(asset.path("name").asText()) && "uploaded".equals(asset.path("state").asText())

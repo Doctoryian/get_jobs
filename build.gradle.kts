@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "com.getjobs"
-version = "2.6.0"
+version = "2.6.2"
 
 java {
     toolchain { languageVersion.set(JavaLanguageVersion.of(21)) }
@@ -382,7 +382,8 @@ val desktopBootJar = tasks.register<BootJar>("desktopBootJar") {
     bootInf {
         from(sourceSets.main.get().output.classesDirs) {
             into("classes")
-            include("com/getjobspreview/**", "com/getjobs/application/resume/**", "com/getjobs/application/history/**",
+            include("com/getjobspreview/**", "com/getjobs/desktop/DesktopIcon.class",
+                "com/getjobs/application/resume/**", "com/getjobs/application/history/**",
                 "com/getjobs/application/config/LocalAccessConfiguration*.class",
                 "com/getjobs/application/config/LocalAccessController*.class",
                 "com/getjobs/application/config/StaticResourceConfiguration*.class",
@@ -417,10 +418,27 @@ val desktopBootJar = tasks.register<BootJar>("desktopBootJar") {
     }
 }
 
+// Generate the complete Windows icon from the same Java2D master used by Swing.
+val desktopIcon = layout.buildDirectory.file("desktop/branding/GetJob.ico")
+val generateDesktopIcon = tasks.register<Exec>("generateDesktopIcon") {
+    group = "distribution"
+    val classes = tasks.named<JavaCompile>("compileJava").flatMap { it.destinationDirectory }
+    val writer = layout.projectDirectory.file("packaging/windows/BuildDesktopIcon.java")
+    val launcher = javaToolchains.launcherFor(java.toolchain)
+    inputs.file(classes.map { it.file("com/getjobs/desktop/DesktopIcon.class") })
+    inputs.file(writer)
+    outputs.file(desktopIcon)
+    doFirst {
+        commandLine(launcher.get().executablePath.asFile, "-Djava.awt.headless=true",
+            "-cp", classes.get().asFile, writer.asFile, desktopIcon.get().asFile)
+    }
+}
+
 val desktopAppImage = tasks.register<Exec>("desktopAppImage") {
     group = "distribution"
     description = "Create a self-contained Windows x64 GetJob.exe in the build directory."
-    dependsOn(desktopBootJar)
+    dependsOn(desktopBootJar, generateDesktopIcon)
+    inputs.file(desktopIcon)
     inputs.file(desktopBootJar.flatMap { it.archiveFile })
     inputs.property("desktopVersion", desktopVersion)
     val image = desktopRoot.map { it.dir("GetJob") }
@@ -436,6 +454,7 @@ val desktopAppImage = tasks.register<Exec>("desktopAppImage") {
         val jar = desktopBootJar.get().archiveFile.get().asFile
         check(jar.parentFile.listFiles()?.toList() == listOf(jar)) { "Desktop jpackage input must contain only GetJob.jar." }
         commandLine(tool.absolutePath, "--type", "app-image", "--name", "GetJob", "--input", jar.parent,
+            "--icon", desktopIcon.get().asFile.absolutePath,
             "--main-jar", jar.name, "--dest", output.absolutePath, "--app-version", desktopVersion.get(),
             "--add-modules", "java.se,jdk.unsupported,jdk.zipfs", "--java-options", "-Dfile.encoding=UTF-8",
             "--java-options", "-Dgetjobs.desktop.version=${desktopVersion.get()}")
@@ -459,8 +478,9 @@ val fullDesktopRuntime = configurations.runtimeClasspath.get().copyRecursive().a
 tasks.register<BootJar>("fullDesktopBootJar") {
     group = "distribution"
     description = "Assemble the full-featured local Windows desktop BootJar."
-    dependsOn(tasks.named("classes"))
+    dependsOn(tasks.named("classes"), generateDesktopIcon)
     mainClass.set("com.getjobs.FullDesktopLauncher")
+    bootInf { from(desktopIcon) { into("classes/desktop") } }
     targetJavaVersion.set(java.targetCompatibility)
     archiveFileName.set("GetJob.jar")
     destinationDirectory.set(layout.buildDirectory.dir("desktop-full/jar"))

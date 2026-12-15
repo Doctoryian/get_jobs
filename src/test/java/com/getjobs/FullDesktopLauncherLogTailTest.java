@@ -18,7 +18,7 @@ class FullDesktopLauncherLogTailTest {
         javax.swing.SwingUtilities.invokeAndWait(() -> {
             var paths = new java.util.ArrayList<String>();
             var tools = FullDesktopLauncher.workspaceShortcuts(paths::add);
-            assertEquals(java.util.List.of("查看本轮结果", "打开待核实", "回到今天"),
+            assertEquals(java.util.List.of("查看本轮结果", "打开待核实"),
                     tools.stream().map(javax.swing.JButton::getText).toList());
             for (var tool : tools) {
                 assertFalse(tool.isEnabled());
@@ -26,9 +26,10 @@ class FullDesktopLauncherLogTailTest {
                 tool.setEnabled(true);
                 tool.doClick(0);
             }
-            assertEquals(java.util.List.of("/candidates?radar=ROUND", "/#verify", "/#today"), paths);
+            assertEquals(java.util.List.of("/candidates?radar=ROUND", "/#verify"), paths,
+                    "回到今天与打开工作台合并，不再展示重复捷径");
             var version = FullDesktopLauncher.versionBadge("2.6.0");
-            assertEquals("全功能版 v2.6.0 · GitHub 手动更新", version.getText());
+            assertEquals("全功能版 v2.6.0", version.getText());
         });
     }
 

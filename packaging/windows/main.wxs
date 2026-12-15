@@ -9,14 +9,89 @@
     <!-- Get Job has three-part MSI versions. Native detection must not be overwritten
          by jpackage's second lookup, which can miss an existing per-user product. -->
     <MajorUpgrade Schedule="afterInstallInitialize"
-                  DowngradeErrorMessage="A newer version of Get Job is already installed." />
+                  DowngradeErrorMessage="已安装更高版本的 Get Job，不能降级。" />
 
-    <Property Id="ARPNOMODIFY" Value="1" />
+    <!-- WixUI_InstallDir supplies ARPNOMODIFY=1. The packager checks the compiled value. -->
     <Property Id="ARPCOMMENTS" Value="$(var.JpAppDescription)" />
     <Property Id="ARPCONTACT" Value="$(var.JpAppVendor)" />
     <Property Id="ARPSIZE" Value="$(var.JpAppSizeKb)" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Doctoryian/get_jobs" />
     <Property Id="ARPURLUPDATEINFO" Value="https://github.com/Doctoryian/get_jobs/releases/latest" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(env.GETJOB_WIZARD_ART)\welcome.bmp" />
+    <WixVariable Id="WixUIBannerBmp" Value="$(env.GETJOB_WIZARD_ART)\banner.bmp" />
+
+    <!-- jpackage's per-user components use registry key paths, not file paths. Every
+         maintenance session (including /x) must resolve the registered directory
+         before costing. Never look up or run UninstallString. -->
+    <CustomAction Id="ResolveGetJobFolder" Script="jscript" Return="check" Win64="yes"><![CDATA[
+      var code = Session.Property("Installed") ? Session.Property("ProductCode") : Session.Property("WIX_UPGRADE_DETECTED");
+      var installer = Session.Installer;
+      if (!/^\{[0-9A-F-]{36}\}$/i.test(code) ||
+          installer.ProductInfo(code, "InstalledProductName") !== "GetJob" ||
+          installer.ProductInfo(code, "AssignmentType") !== "0" ||
+          installer.ProductInfo(code, "Publisher") !== "Get Job (Noncommercial Trial)")
+          throw new Error("Cannot identify the previous per-user GetJob installation");
+      var previous = installer.ProductInfo(code, "InstallLocation");
+      if (!/^[A-Z]:\\.+/i.test(previous)) throw new Error("The existing GetJob location is unavailable");
+      Session.Property("INSTALLDIR") = previous;
+      Session.Property("GetJobExistingFolder") = previous;
+    ]]></CustomAction>
+
+    <!-- Same validation in the wizard and execute sequence. Do not rely on UI-only checks.
+         Preserve unrelated files after uninstall/reinstall; do not overwrite a conflicting payload. -->
+    <CustomAction Id="CheckGetJobFolder" Script="jscript" Return="check" Win64="yes"><![CDATA[
+      var fs = new ActiveXObject("Scripting.FileSystemObject");
+      function normalized(path) {
+          return path.toLowerCase().replace(/\\+$/, "");
+      }
+      function safeParent(path) {
+          while (path.length > 3) {
+              if (fs.FileExists(path) || (fs.FolderExists(path) && (fs.GetFolder(path).Attributes & 1024))) return false;
+              path = fs.GetParentFolderName(path);
+          }
+          return true;
+      }
+      function validTarget() {
+          var path = normalized(Session.TargetPath("INSTALLDIR"));
+          if (!/^[a-z]:\\[^\\]/.test(path) || /[. ](\\|$)/.test(path) || path.length > 145 ||
+              fs.GetDrive(path.substring(0, 2)).DriveType !== 2 || !safeParent(path)) return false;
+          var blocked = [Session.Property("WindowsFolder"), Session.Property("ProgramFilesFolder"),
+              Session.Property("ProgramFiles64Folder"), Session.Property("AppDataFolder") + "GetJob",
+              Session.Property("LocalAppDataFolder") + "GetJobData"];
+          for (var i = 0; i < blocked.length; i++) {
+              var base = normalized(blocked[i]);
+              if (base && (path === base || path.indexOf(base + "\\") === 0)) return false;
+          }
+          var existing = Session.Property("GetJobExistingFolder");
+          if (existing && normalized(existing) !== path) return false;
+          if (!fs.FolderExists(path)) return true;
+          var shortcut = fs.BuildPath(path, "卸载 GetJob.lnk");
+          if (fs.FolderExists(shortcut) || (fs.FileExists(shortcut) && (!existing || (fs.GetFile(shortcut).Attributes & 1024)))) return false;
+          var files = Session.Database.OpenView("SELECT `Component`.`Directory_`, `File`.`FileName` FROM `Component`, `File` WHERE `Component`.`Component` = `File`.`Component_`");
+          try {
+              files.Execute();
+              var row, seen = {};
+              while ((row = files.Fetch()) != null) {
+                  var dir = normalized(Session.TargetPath(row.StringData(1)));
+                  if (!seen[dir]) {
+                      if ((dir !== path && dir.indexOf(path + "\\") !== 0) || !safeParent(dir)) return false;
+                      seen[dir] = true;
+                  }
+                  var name = row.StringData(2).split("|").pop();
+                  var file = fs.BuildPath(dir, name);
+                  if (fs.FolderExists(file) || (fs.FileExists(file) && (!existing || (fs.GetFile(file).Attributes & 1024)))) return false;
+              }
+          } finally {
+              files.Close();
+          }
+          return true;
+      }
+      Session.Property("GetJobFolderValid") = validTarget() ? "1" : "0";
+    ]]></CustomAction>
+    <CustomAction Id="RejectGetJobFolder" Error="无法使用此安装目录。请选择本地磁盘上可写的专用文件夹，避开系统、个人资料或已有同名程序文件的目录。" />
+    <InstallUISequence>
+      <Custom Action="ResolveGetJobFolder" Before="CostInitialize">WIX_UPGRADE_DETECTED OR Installed</Custom>
+    </InstallUISequence>
     <!-- Windows Installer rebuilds the uninstall entry on a repair as well. -->
     <SetProperty Id="ARPINSTALLLOCATION" Value="[INSTALLDIR]" After="CostFinalize" Sequence="execute">
       NOT Installed OR REINSTALL
@@ -44,28 +119,40 @@
       }
     ]]></CustomAction>
     <InstallExecuteSequence>
+      <Custom Action="ResolveGetJobFolder" Before="CostInitialize">WIX_UPGRADE_DETECTED OR Installed</Custom>
+      <Custom Action="CheckGetJobFolder" After="CostFinalize">1</Custom>
+      <Custom Action="RejectGetJobFolder" After="CheckGetJobFolder"><![CDATA[GetJobFolderValid <> "1"]]></Custom>
       <Custom Action="RemoveOwnedAutoStart" Before="InstallFinalize">
         Installed AND REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE AND GETJOB_RUN_VALUE ~= RemoveOwnedAutoStart
       </Custom>
     </InstallExecuteSequence>
-    <?ifdef JpIcon ?>
-      <Icon Id="GetJobIcon" SourceFile="$(var.JpIcon)" />
-      <Property Id="ARPPRODUCTICON" Value="GetJobIcon" />
-    <?endif?>
+    <Icon Id="GetJobIcon.exe" SourceFile="$(var.JpIcon)" />
+    <Property Id="ARPPRODUCTICON" Value="GetJobIcon.exe" />
 
     <!-- This is jpackage's directory ID for the existing 'Get Job' Start menu group. -->
     <Directory Id="TARGETDIR" Name="SourceDir" />
+    <DirectoryRef Id="INSTALLDIR">
+      <Component Id="GetJobFolderShortcutComp" Guid="3EF4AA32-646B-4202-95DB-0AE75F3BA454" Win64="yes">
+        <RegistryValue Root="HKCU" Key="Software\Get Job (Noncommercial Trial)\GetJob\UninstallEntry"
+                       Name="folderShortcut" Type="integer" Value="1" KeyPath="yes" />
+        <Shortcut Id="UninstallInFolder" Name="卸载 GetJob" Target="[System64Folder]msiexec.exe"
+                  Icon="GetJobIcon.exe" IconIndex="0" Arguments="/x [ProductCode] /norestart"
+                  Description="卸载 Get Job（请先退出软件；简历、配置、密钥和登录资料会保留）" />
+      </Component>
+    </DirectoryRef>
     <DirectoryRef Id="dir5a1250a65e033f82a6c0dee1cc258816">
       <Component Id="GetJobUninstallShortcutComp" Guid="B867590C-CE84-4AF3-ABD8-90B629F0133B" Win64="yes">
         <RegistryValue Root="HKCU" Key="Software\Get Job (Noncommercial Trial)\GetJob\UninstallEntry"
                        Name="installed" Type="integer" Value="1" KeyPath="yes" />
         <Shortcut Id="UninstallGetJobShortcut" Name="卸载 GetJob" Target="[System64Folder]msiexec.exe"
+                  Icon="GetJobIcon.exe" IconIndex="0"
                   Arguments="/x [ProductCode] /norestart" Description="卸载 Get Job 应用程序（请先退出，保留个人资料）" />
       </Component>
     </DirectoryRef>
     <Feature Id="DefaultFeature" Title="!(loc.MainFeatureTitle)" Level="1">
       <ComponentGroupRef Id="Shortcuts" />
       <ComponentRef Id="GetJobUninstallShortcutComp" />
+      <ComponentRef Id="GetJobFolderShortcutComp" />
       <ComponentGroupRef Id="Files" />
       <ComponentGroupRef Id="FileAssociations" />
     </Feature>
