@@ -228,6 +228,7 @@ export function JobRadar({ desk, compare, onCompare, onCompareView, open, add, i
             <FitPill fit={matchJob(job, data.preferences)} />
             <span className={'ws-pill' + (job.stage === 'rejected' ? ' ws-pill-red' : '')}>{JOB_STAGES[job.stage]}</span>
             <ApplicationSignalPill signal={jobApplicationSignal(job, attempts.get(job.id))} />
+            {job.sourceClosed && <span className="ws-pill ws-pill-warm">平台已关闭</span>}
             {rejectedSiblings.length > 0 && (canSkipRejectedRole(job, data.manualActions)
               ? <span className="ws-pill ws-pill-red">同司同类已被拒 · 建议跳过</span>
               : <span className="ws-pill ws-pill-warm">同司其他岗位已被拒 · 保留跟进</span>)}
@@ -236,7 +237,7 @@ export function JobRadar({ desk, compare, onCompare, onCompareView, open, add, i
           {job.description && <p className="ws-clamp ws-muted">{job.description}</p>}
           <div className="ws-job-footer">
             <Checkbox checked={checked} disabled={!checked && compare.length >= 3} onChange={() => onCompare(job.id)} aria-label={'对比 ' + job.title}>对比</Checkbox>
-            {['inbox', 'saved'].includes(job.stage) && <Button type="button" variant="ghost" size="sm" aria-pressed={job.stage === 'saved'} onClick={() => updateSaved(job)}>
+            {!job.sourceClosed && ['inbox', 'saved'].includes(job.stage) && <Button type="button" variant="ghost" size="sm" aria-pressed={job.stage === 'saved'} onClick={() => updateSaved(job)}>
               <Bookmark aria-hidden="true" />{job.stage === 'saved' ? '已收藏' : '收藏'}
             </Button>}
             <Button type="button" variant="ghost" size="sm" className="ws-details-button" onClick={() => open(job.id)} aria-label={'查看 ' + job.title}>详情<ArrowRight aria-hidden="true" /></Button>
@@ -267,7 +268,7 @@ export function CompareJobs({ jobs, desk, open, remove, close }: { jobs: Job[]; 
           <dt>办公方式</dt><dd>{WORKPLACES[job.workplace]}</dd>
           <dt>经验 / 学历</dt><dd>{job.experience || '未注明'} / {job.degree || '未注明'}</dd>
           <dt>技能</dt><dd>{job.skills || '未注明'}</dd>
-          <dt>进度</dt><dd>{JOB_STAGES[job.stage]}</dd>
+          <dt>进度</dt><dd>{JOB_STAGES[job.stage]}{job.sourceClosed && ' · 平台已关闭'}</dd>
         </dl>
         <div className="ws-actions">
           <FitPill fit={matchJob(job, desk.data.preferences)} />

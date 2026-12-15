@@ -1,7 +1,8 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
+import { useSearchParams } from 'next/navigation'
 import {
   AlertTriangle,
   Ban,
@@ -30,8 +31,15 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { API_BASE } from '@/lib/api'
+import { BossCapacity, BossLastRun, BossSignals, bossBlock, type BossQuota, type BossReport } from '@/app/components/BossStatus'
+import DeliveryReviewDialog from '@/app/components/DeliveryReviewDialog'
+import PageHeader from '@/app/components/PageHeader'
+import JevReview from './JevReview'
+import BlindComparison from './BlindComparison'
+import { initialView, ObservationDetail, ObservationRadar, type RoundSummary } from './ObservationRadar'
 import {
-  actionLabel, candidateLink, canSelectCandidate, jdLabel, scoreLabel, transferCandidate, unscoredLabels, type CandidateItem,
+  actionLabel, candidateLink, canReviewCandidate, currentMinimum, deliveryRequest, isClosedCandidate, jdLabel,
+  matchIssue, sameSelection, scoreLabel, transferCandidate, unscoredLabels, type CandidateItem,
 } from '@/lib/candidate-pool'
 import { workspaceJobHash } from '@/lib/job-advice'
 import { exportCsvFile } from '@/lib/utils'
@@ -39,7 +47,7 @@ import { localDateKey } from '@/lib/workspace'
 import { commitWorkspace } from '@/lib/workspace-store'
 
 type PlatformFilter = 'all' | 'boss' | 'liepin' | '51job' | 'zhilian'
-type DecisionFilter = 'all' | 'PENDING' | 'DELIVERED' | 'INTERCEPTED' | 'UNSCORED'
+type DecisionFilter = 'all' | 'PENDING' | 'DELIVERED' | 'INTERCEPTED' | 'UNSCORED' | 'SKIP_CLOSED'
 type PacePreset = 'recovery' | 'conservative' | 'balanced' | 'fast'
 
 const PAGE_SIZE = 25
@@ -53,7 +61,7 @@ function draftError(reply: { success?: unknown; message?: unknown } | null, fall
   return reply?.success === false && typeof reply.message === 'string' && reply.message.trim() ? reply.message : fallback
 }
 
-interface RiskStatus {
+interface RiskStatus extends BossQuota {
   healthLevel: 'healthy' | 'caution' | 'alert'
   healthLabel: string
   healthSummary: string
@@ -117,6 +125,8 @@ interface AnalyticsData {
 }
 
 interface ProfileData {
+  previewReserve?: number
+  maxCardClicksPerHour?: number
   minScore: number
   pacePreset: PacePreset
   autoRouteResume: boolean
@@ -141,6 +151,7 @@ const PLATFORM_META: Record<string, { label: string; cls: string }> = {
 }
 
 const DECISION_META: Record<string, { label: string; cls: string }> = {
+  SKIP_CLOSED: { label: '岗位已关闭', cls: 'bg-muted text-muted-foreground' },
   MATCH: { label: 'AI达标', cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' },
   SKIP_AI: { label: 'AI 未达标', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' },
   SKIP_AI_REJECT: { label: 'AI 判定不符，未给分', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' },
@@ -158,14 +169,6 @@ const PACE_OPTIONS: Array<{ value: PacePreset; label: string; desc: string }> = 
   { value: 'fast', label: '高效冲刺', desc: '4–10s · 详情≤110/时 · 35条/时' },
 ]
 
-function scoreTone(score: number) {
-  if (score >= 82) return 'bg-emerald-600 text-white'
-  if (score >= 70) return 'bg-teal-600 text-white'
-  if (score >= 55) return 'bg-amber-500 text-white'
-  return 'bg-slate-400 text-white dark:bg-slate-700'
-}
-
-
 function splitTags(raw?: string): string[] {
   if (!raw) return []
   return raw
@@ -175,9 +178,9 @@ function splitTags(raw?: string): string[] {
 }
 
 
-function exportStatus(item: CandidateItem) {
+function exportStatus(item: CandidateItem, minimum: number | null) {
   if (item.delivered === 1) return actionLabel(item)
-  return unscoredLabels[item.decision] || DECISION_META[item.decision]?.label || item.decision
+  return matchIssue(item, minimum) || unscoredLabels[item.decision] || DECISION_META[item.decision]?.label || item.decision
 }
 
 function spreadsheetText(value: string) {
@@ -204,13 +207,22 @@ function downloadBlob(filename: string, content: string, mime: string) {
 }
 
 export default function CandidatesPoolPage() {
-  const [platform, setPlatform] = useState<PlatformFilter>('all')
-  const [decision, setDecision] = useState<DecisionFilter>('all')
+  return <Suspense fallback={<p role="status">正在读取本机候选岗位…</p>}><CandidateRoute /></Suspense>
+}
 
-  useEffect(() => {
-    const p = new URLSearchParams(window.location.search).get('platform')
-    if (p === 'boss' || p === 'liepin' || p === '51job' || p === 'zhilian') setPlatform(p)
-  }, [])
+function CandidateRoute() {
+  const params = useSearchParams()
+  return params.get('blind') === '1' ? <BlindComparison /> : <CandidateList key={params.toString()} params={params} />
+}
+
+function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> }) {
+  const p = params.get('platform')
+  const id = params.get('candidateId')
+  const [platform, setPlatform] = useState<PlatformFilter>(p === 'boss' || p === 'liepin' || p === '51job' || p === 'zhilian' ? p : 'all')
+  const [decision, setDecision] = useState<DecisionFilter>(params.get('verify') === '1' ? 'DELIVERED' : 'all')
+  const [view, setView] = useState(params.get('radar') === 'ROUND' ? { ...initialView, radar: 'ROUND', sort: 'SEEN' } : initialView)
+  const [round, setRound] = useState<RoundSummary | null>(null)
+  const [target, setTarget] = useState(id && /^[1-9]\d{0,14}$/.test(id) ? id : '')
   const [minScoreFilter, setMinScoreFilter] = useState<number>(0)
   const [queryText, setQueryText] = useState('')
   const [onlyDoubleRest, setOnlyDoubleRest] = useState(false)
@@ -220,6 +232,7 @@ export default function CandidatesPoolPage() {
   const [candidates, setCandidates] = useState<CandidateItem[]>([])
   const [analytics, setAnalytics] = useState<AnalyticsData | null>(null)
   const [riskStatus, setRiskStatus] = useState<RiskStatus | null>(null)
+  const [bossStatus, setBossStatus] = useState<{ isRunning?: boolean; lastRun?: BossReport } | null>(null)
   const [ackBusy, setAckBusy] = useState(false)
   const [profile, setProfile] = useState<ProfileData>({
     minScore: 70,
@@ -236,8 +249,11 @@ export default function CandidatesPoolPage() {
   })
 
   const [loading, setLoading] = useState(false)
-  // 勾选的是当时核对过的稿件，列表刷新不能替用户接受其他窗口的新稿。
-  const [selectedDrafts, setSelectedDrafts] = useState(new Map<number, string>())
+  const [minimum, setMinimum] = useState<number | null>(null)
+  const [savingPolicy, setSavingPolicy] = useState(false)
+  // 保留勾选时的整份快照。刷新或全选不能自动接受新稿、换附件或缩减批次。
+  const [selectedDrafts, setSelectedDrafts] = useState(new Map<number, CandidateItem>())
+  const [reviewing, setReviewing] = useState<CandidateItem[] | null>(null)
   const [expandedId, setExpandedId] = useState<number | null>(null)
   const [insightBusyId, setInsightBusyId] = useState<number | null>(null)
   const [greetingDrafts, setGreetingDrafts] = useState<Record<number, { text: string; original: string }>>({})
@@ -267,6 +283,8 @@ export default function CandidatesPoolPage() {
   }
 
   const loadAll = useCallback(async function refresh() {
+    // 保存结束后由下方 effect 按最新筛选重读，期间不让焦点或轮询带回旧门槛。
+    if (savingPolicy) return
     currentRequest.current?.abort()
     const controller = new AbortController()
     currentRequest.current = controller
@@ -274,7 +292,12 @@ export default function CandidatesPoolPage() {
     const { signal } = controller
     setLoading(true)
     try {
-      const params = new URLSearchParams({ platform, page: String(page), size: String(PAGE_SIZE) })
+      const params = new URLSearchParams({ platform, page: String(page), size: String(PAGE_SIZE), review: 'true' })
+      if (view.radar !== 'ALL') params.set('radar', view.radar)
+      if (target) params.set('candidateId', target)
+      if (view.roundId) params.set('roundId', view.roundId)
+      if (view.sort !== 'SCORE') params.set('sort', view.sort)
+      if (view.signal !== 'ALL') params.set('signal', view.signal)
       if (decision !== 'all') params.set('decision', decision)
       if (minScoreFilter > 0) params.set('minScore', String(minScoreFilter))
       if (queryText.trim()) params.set('q', queryText.trim())
@@ -283,11 +306,13 @@ export default function CandidatesPoolPage() {
 
       const read = async (path: string) => {
         const response = await fetch(`${API_BASE}/api/${path}`, { cache: 'no-store', signal })
+        if (response.status === 409 && view.roundId && path.startsWith('match/candidates?')) throw new Error('ROUND_EXPIRED')
         return response.ok ? response.json() : null
       }
-      const [pool, stats, preferences, schedule, risk] = await Promise.all([
+      const [pool, stats, preferences, schedule, risk, boss] = await Promise.all([
         read(`match/candidates?${params}`), read(`match/analytics?platform=${platform}`),
-        read('match/profile'), read('match/schedule'), read('risk/status'),
+        read('match/profile'), read('match/schedule'), read('risk/status').catch(() => null),
+        platform === 'boss' || platform === 'all' ? read('boss/status') : null,
       ])
       if (signal.aborted) return
       // 保存期间发出的旧列表不能覆盖刚写入的草稿。
@@ -298,15 +323,17 @@ export default function CandidatesPoolPage() {
       const items: CandidateItem[] = pool.items
       setLoadFailed(false)
       setCandidates(items)
+      setRound(pool.round ?? null)
       setTotal(pool.total)
       setPage(pool.page)
-      const eligible = new Set(items.filter(canSelectCandidate).map(item => item.id))
-      setSelectedDrafts(prev => new Map([...prev].filter(([id]) => eligible.has(id))))
+      setMinimum(currentMinimum(pool.minScore))
       setAnalytics(stats?.data ?? null)
       if (preferences?.data) {
         const data = preferences.data
         setProfile({
-          minScore: data.minScore ?? 70,
+          minScore: pool.minScore,
+          previewReserve: data.previewReserve,
+          maxCardClicksPerHour: data.maxCardClicksPerHour,
           pacePreset: data.pacePreset || 'balanced',
           autoRouteResume: data.autoRouteResume !== false,
           crossPlatformDedup: data.crossPlatformDedup !== false,
@@ -315,17 +342,23 @@ export default function CandidatesPoolPage() {
         })
       }
       if (schedule?.data) setSchedStatus(schedule.data)
-      if (risk?.data) setRiskStatus(risk.data)
-    } catch {
+      setRiskStatus(risk?.data ?? null)
+      setBossStatus(boss)
+    } catch (failure) {
       if (signal.aborted) return
+      setMinimum(null)
       setSelectedDrafts(new Map())
       setCandidates([])
       setTotal(0)
+      setRound(null)
       setLoadFailed(true)
+      if (failure instanceof Error && failure.message === 'ROUND_EXPIRED') {
+        showNotice('所选轮次已过期或不存在。请点「查看最近一轮」重新核对。', true)
+      }
     } finally {
       if (!signal.aborted) setLoading(false)
     }
-  }, [platform, decision, minScoreFilter, queryText, onlyDoubleRest, hideRedFlags, page])
+  }, [platform, decision, minScoreFilter, queryText, onlyDoubleRest, hideRedFlags, page, savingPolicy, view, target, showNotice])
 
   useEffect(() => {
     void loadAll()
@@ -334,12 +367,17 @@ export default function CandidatesPoolPage() {
 
   // 队列运行时每 5 秒自动刷新进度与新抓到的候选岗
   useEffect(() => {
-    if (!schedStatus.running) return
-    const t = setInterval(() => void loadAll(), 5000)
-    return () => clearInterval(t)
-  }, [schedStatus.running, loadAll])
+    const refresh = () => void loadAll()
+    const t = schedStatus.running || bossStatus?.isRunning ? setInterval(refresh, 5000) : undefined
+    const next = Math.min(...[riskStatus?.cardRetryAt, riskStatus?.deliveryRetryAt].filter((v): v is number => !!v && v > Date.now()))
+    const retry = !t && Number.isFinite(next) ? setTimeout(refresh, next - Date.now() + 500) : undefined
+    window.addEventListener('focus', refresh)
+    return () => { clearInterval(t); clearTimeout(retry); window.removeEventListener('focus', refresh) }
+  }, [schedStatus.running, bossStatus?.isRunning, riskStatus, loadAll])
 
   const updateSettings = async (patch: Partial<ProfileData>) => {
+    if (savingPolicy) return
+    setSavingPolicy(true)
     try {
       const res = await fetch(`${API_BASE}/api/match/profile`, {
         method: 'PUT',
@@ -348,22 +386,26 @@ export default function CandidatesPoolPage() {
       })
       const json = await res.json()
       if (res.ok && json?.success && json.data) {
-        setProfile({
-          minScore: json.data.minScore ?? 70,
-          pacePreset: (json.data.pacePreset || 'balanced') as PacePreset,
-          autoRouteResume: json.data.autoRouteResume !== false,
-          crossPlatformDedup: json.data.crossPlatformDedup !== false,
-          todayDeliveredCount: json.data.todayDeliveredCount ?? 0,
-          versions: json.data.versions || [],
-        })
-        showNotice('策略设置已保存并立即对四平台生效。')
+        showNotice('策略已保存。')
+      } else {
+        showNotice('保存策略设置失败，请核实本机设置。', true)
       }
     } catch {
       showNotice('保存策略设置失败。', true)
+    } finally {
+      currentRequest.current?.abort()
+      setMinimum(null)
+      setSavingPolicy(false)
     }
   }
 
+  const targets = platform === 'all' ? Object.keys(PLATFORM_META) : [platform]
+  const scopeLabel = platform === 'all' ? '全平台' : PLATFORM_META[platform].label
+  const scanLabel = platform === 'all' ? '全平台抓岗预览' : `${scopeLabel} 抓岗预览`
   const handleRunAll = async (mode: 'scan' | 'deliver') => {
+    if (mode === 'deliver' && !window.confirm(
+      `确定启动自动投递？\n范围：${targets.map(p => PLATFORM_META[p].label).join('、')}。\n按已保存的条件重新找岗并联系招聘方，不按下方筛选或勾选执行。\n只想投所选岗位，请取消并使用「定向投递」。`
+    )) return
     setQueueBusy(true)
     try {
       const res = await fetch(`${API_BASE}/api/match/run-all`, {
@@ -371,7 +413,7 @@ export default function CandidatesPoolPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mode,
-          platforms: platform === 'all' ? ['boss', 'liepin', '51job', 'zhilian'] : [platform],
+          platforms: targets,
           maxPerKeyword: 20,
         }),
       })
@@ -383,7 +425,7 @@ export default function CandidatesPoolPage() {
         showNotice(json?.message || '启动失败', true)
       }
     } catch {
-      showNotice('启动全平台队列失败。', true)
+      showNotice('未能确认队列是否启动。请先刷新查看运行状态，不要重复提交。', true)
     } finally {
       setQueueBusy(false)
     }
@@ -402,8 +444,9 @@ export default function CandidatesPoolPage() {
   }
 
   const visibleCandidates = candidates
-  const deliverableItems = useMemo(() => candidates.filter(canSelectCandidate), [candidates])
+  const deliverableItems = useMemo(() => candidates.filter(item => canReviewCandidate(item, minimum)), [candidates, minimum])
   const selection = deliverableItems.filter(item => selectedDrafts.has(item.id))
+  const incomplete = selection.length !== selectedDrafts.size
   const draftIssue = (item: CandidateItem) => {
     if (savingGreetingId === item.id) return '开场白正在保存'
     if (insightBusyId === item.id) return '正在生成开场白'
@@ -411,11 +454,15 @@ export default function CandidatesPoolPage() {
     if ((edit?.text ?? item.greetingDraft ?? '').length > GREETING_LIMIT) return '开场白超出字数上限'
     if (edit && edit.original !== (item.greetingDraft ?? '')) return '开场白已在别处更新'
     if (edit) return '开场白尚未保存'
-    return selectedDrafts.get(item.id) !== (item.greetingDraft ?? '') ? '开场白已变化，请核对后重新勾选' : ''
+    return !sameSelection(item, selectedDrafts.get(item.id)) ? '岗位、开场白或附件已变化，请核对后重新勾选' : ''
   }
   const blockedDraft = selection.find(draftIssue)
-  const canDeliver = selectedDrafts.size > 0 && selection.length === selectedDrafts.size && !blockedDraft &&
-    !loading && !delivering && !queueBusy && !schedStatus.running
+  const bossBusy = bossStatus?.isRunning ? 'BOSS 正在运行，请等待任务结束' : ''
+  const selectionBlock = selection.some(item => item.platform === 'boss') ? bossBusy || bossBlock(riskStatus) : ''
+  const canDeliver = selectedDrafts.size > 0 && !incomplete && !blockedDraft && !selectionBlock &&
+    !loading && !savingPolicy && !delivering && !queueBusy && !schedStatus.running
+  const canConfirm = canDeliver && reviewing?.length === selection.length &&
+    reviewing.every(item => sameSelection(item, selectedDrafts.get(item.id)))
 
   const handleAckAlert = async () => {
     setAckBusy(true)
@@ -459,7 +506,7 @@ export default function CandidatesPoolPage() {
     const rows = visibleCandidates.map((c) => [
       scoreLabel(c),
       PLATFORM_META[c.platform]?.label || c.platform,
-      exportStatus(c),
+      exportStatus(c, minimum),
       c.companyName,
       c.jobName,
       c.salary || '',
@@ -495,7 +542,7 @@ export default function CandidatesPoolPage() {
         const url = candidateLink(c)
         const link = url ? `[查看](<${url.replace(/\|/g, '%7C')}>)` : '-'
         const cells = [
-          scoreLabel(c), PLATFORM_META[c.platform]?.label || c.platform, exportStatus(c),
+          scoreLabel(c), PLATFORM_META[c.platform]?.label || c.platform, exportStatus(c, minimum),
           c.companyName, c.jobName, c.salary, tagText, c.matchedEvidence,
         ].map(markdownCell)
         return `| ${cells.join(' | ')} | ${link} |`
@@ -506,19 +553,19 @@ export default function CandidatesPoolPage() {
   }
 
   const selectAllPendingMatched = () => {
-    const eligible = deliverableItems.filter(c => c.decision === 'MATCH' && c.score >= profile.minScore)
-    setSelectedDrafts(prev => new Map(eligible.map(c => [c.id, prev.get(c.id) ?? c.greetingDraft ?? ''])))
+    if (incomplete) return
+    setSelectedDrafts(prev => new Map(deliverableItems.map(c => [c.id, prev.get(c.id) ?? c])))
   }
 
   const handleBatchDeliver = async () => {
-    if (!canDeliver) return
-    const expectedGreetings = Object.fromEntries(selectedDrafts)
+    if (!canConfirm || !reviewing) return
+    setReviewing(null)
     setDelivering(true)
     try {
       const res = await fetch(`${API_BASE}/api/match/deliver-selected`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ candidateIds: [...selectedDrafts.keys()], expectedGreetings }),
+        body: JSON.stringify(deliveryRequest(reviewing)),
       })
       const json = await res.json()
       if (res.ok && json?.success) {
@@ -549,7 +596,7 @@ export default function CandidatesPoolPage() {
       const json = await res.json()
       if (res.ok && json?.success) {
         showNotice(`已将「${companyName}」加入四平台共享黑名单（同步拦截 ${json.data?.updatedCandidates ?? 0} 条待投记录）。`)
-        setSelectedDrafts(prev => new Map([...prev].filter(([id]) => candidates.find(c => c.id === id)?.companyName !== companyName)))
+        setSelectedDrafts(new Map())
         void loadAll()
       } else {
         showNotice(json?.message || '拉黑失败', true)
@@ -570,7 +617,7 @@ export default function CandidatesPoolPage() {
   const acceptSavedDraft = (updated: CandidateItem) => {
     draftRevision.current++
     setCandidates(prev => prev.map(item => item.id === updated.id ? { ...item, ...updated } : item))
-    setSelectedDrafts(prev => prev.has(updated.id) ? new Map(prev).set(updated.id, updated.greetingDraft ?? '') : prev)
+    setSelectedDrafts(prev => prev.has(updated.id) ? new Map(prev).set(updated.id, updated) : prev)
     clearEdit(updated.id)
   }
 
@@ -665,35 +712,30 @@ export default function CandidatesPoolPage() {
   const totals = analytics?.totals
 
   return (
-    <div className="mx-auto max-w-6xl space-y-5 p-4 md:p-6">
+    <div className="space-y-4">
+      {reviewing && <DeliveryReviewDialog items={reviewing} disabled={!canConfirm}
+        onCancel={() => setReviewing(null)} onConfirm={() => void handleBatchDeliver()} />}
       {/* 顶部标题与一键全平台队列操作 */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="flex items-center gap-2 text-2xl font-bold tracking-tight">
-            <Layers className="h-6 w-6 text-primary" />
-            跨平台候选总池与漏斗分析
-          </h1>
-          <p className="mt-1 text-sm text-muted-foreground">
-            统一汇总 BOSS / 猎聘 / 51job / 智联抓岗打分结果，自动跨平台去重、一键拉黑、AI 定制开场白与批量勾选投递。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
+      <PageHeader title="候选岗位" icon={<Layers />} workspaceSection="个人求职 / 候选总池与漏斗"
+        subtitle={<span id="queue-scope">{scopeLabel}自动投递会重新找岗，不按下方筛选或勾选执行。只投所选岗位请用「定向投递」。</span>}
+        actions={<>
           <Button
             type="button"
             variant="outline"
-            disabled={queueBusy || delivering || schedStatus.running}
+            disabled={queueBusy || delivering || savingPolicy || schedStatus.running || (platform === 'boss' && !!(bossBusy || bossBlock(riskStatus, true, profile.previewReserve)))}
             onClick={() => void handleRunAll('scan')}
           >
             <Sparkles className="mr-1.5 h-4 w-4 text-orange-500" />
-            {platform === 'all' ? '全平台一键抓岗' : `抓取 ${PLATFORM_META[platform]?.label}`}
+            {scanLabel}
           </Button>
           <Button
             type="button"
-            disabled={queueBusy || delivering || schedStatus.running}
+            aria-describedby="queue-scope"
+            disabled={queueBusy || delivering || schedStatus.running || (platform === 'boss' && !!(bossBusy || bossBlock(riskStatus)))}
             onClick={() => void handleRunAll('deliver')}
           >
             <Play className="mr-1.5 h-4 w-4" />
-            按额度定量巡航
+            启动自动投递
           </Button>
           {schedStatus.running && (
             <Button type="button" variant="destructive" onClick={() => void handleStopAll()}>
@@ -701,11 +743,10 @@ export default function CandidatesPoolPage() {
               全部停止
             </Button>
           )}
-          <Button type="button" variant="ghost" size="icon" onClick={() => void loadAll()} title="刷新">
+          <Button type="button" variant="ghost" size="icon" disabled={savingPolicy} onClick={() => void loadAll()} title="刷新" aria-label="刷新岗位和额度">
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
           </Button>
-        </div>
-      </div>
+        </>} />
 
       {/* 账号风控与健康度实时护航条（v2.4.0） */}
       {riskStatus && (
@@ -727,19 +768,9 @@ export default function CandidatesPoolPage() {
               <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-600" />
             )}
             <span className="font-semibold">{riskStatus.healthLabel}</span>
-            <span>{riskStatus.healthSummary}</span>
-            <span className="rounded-full border bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
-              本小时投递 {riskStatus.hourlyCount}/{riskStatus.hourlyLimit}
-            </span>
-            <span className="rounded-full border bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
-              详情点击 {riskStatus.hourlyCardClicks ?? 0}/{riskStatus.hourlyCardClickLimit ?? 45}
-            </span>
-            <span className="rounded-full border bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
-              安全时段 {riskStatus.activeHoursEnabled ? `${riskStatus.activeStart}–${riskStatus.activeEnd}` : '未限'}
-            </span>
-            <span className="rounded-full border bg-background/80 px-2 py-0.5 text-[11px] font-medium text-foreground">
-              AI异常：{riskStatus.aiFailClosed ? '保守跳过' : '转人工核实'}
-            </span>
+            {(riskStatus.activeAlert || !riskStatus.withinActiveHours) && <span>{riskStatus.healthSummary}</span>}
+            {(platform === 'all' || platform === 'boss') && <BossCapacity quota={riskStatus} reserve={profile.previewReserve} />}
+            <span>今日已操作 {riskStatus.todayDelivered}/{riskStatus.dailyLimit}</span>
           </div>
           <div className="flex items-center gap-2">
             {riskStatus.activeAlert && (
@@ -755,6 +786,25 @@ export default function CandidatesPoolPage() {
               全局策略与护号
             </Link>
           </div>
+          {(platform === 'all' || platform === 'boss') && profile.maxCardClicksPerHour != null && (
+            <label id="reserve" className="flex flex-wrap items-center gap-2">BOSS 预留投递复核
+              <select className="min-h-8 rounded-lg border bg-background px-2 text-foreground" value={profile.previewReserve ?? 0}
+                disabled={savingPolicy || queueBusy || !!bossBusy || schedStatus.running}
+                onChange={e => void updateSettings({ previewReserve: Number(e.target.value) })}>
+                {Array.from({ length: Math.min(999, profile.maxCardClicksPerHour) + 1 }, (_, value) =>
+                  <option key={value} value={value}>{value ? `${value} 次` : '不预留'}</option>)}
+              </select>
+              {bossBlock(riskStatus, true, profile.previewReserve) && <span>{bossBlock(riskStatus, true, profile.previewReserve)}</span>}
+            </label>
+          )}
+          {platform === 'all' && bossBlock(riskStatus) && <p className="w-full">全平台任务仍按各平台条件检查，BOSS 暂不能投递。仅沟通额度用完时仍可抓岗预览。</p>}
+          {bossStatus?.lastRun && <div className="w-full text-foreground"><BossLastRun report={bossStatus.lastRun} /></div>}
+        </div>
+      )}
+      {!riskStatus && !loading && (platform === 'all' || platform === 'boss') && (
+        <div className="space-y-3 rounded-xl border bg-card px-4 py-3">
+          <BossCapacity quota={null} />
+          <BossLastRun report={bossStatus?.lastRun} />
         </div>
       )}
 
@@ -783,7 +833,15 @@ export default function CandidatesPoolPage() {
         </div>
       )}
 
-      {/* 全局策略控制条：AI 门槛 + 风控节奏 + 多简历路由 + 跨平台去重 */}
+      {bossBusy && <p role="status" className="text-sm text-primary">BOSS 任务进行中 · 每 5 秒刷新候选岗位和余量</p>}
+      {schedStatus.lastSummary && !schedStatus.running && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{schedStatus.lastSummary}</p>}
+      <details className="group rounded-xl border bg-card">
+        <summary className="cursor-pointer px-4 py-3 text-sm font-medium">
+          筛选策略与漏斗分析 <span className="ml-2 text-xs font-normal text-muted-foreground">
+            门槛 {minimum ?? '—'} 分 · 达标待投 {totals?.matchPending ?? '—'} · 已操作 {totals?.delivered ?? '—'}
+          </span>
+        </summary>
+        <div className="space-y-3 px-3 pb-3">
       <Card>
         <CardContent className="grid gap-4 pt-5 md:grid-cols-4">
           <div>
@@ -793,16 +851,18 @@ export default function CandidatesPoolPage() {
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => void updateSettings({ minScore: Math.max(40, profile.minScore - 5) })}
+                disabled={savingPolicy || loading || minimum === null || minimum <= 40}
+                onClick={() => minimum !== null && void updateSettings({ minScore: Math.max(40, minimum - 5) })}
               >
                 -5
               </Button>
-              <span className="min-w-[60px] text-center text-base font-bold text-primary">{profile.minScore} 分</span>
+              <span className="min-w-[60px] text-center text-base font-bold text-primary">{minimum ?? '—'} 分</span>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => void updateSettings({ minScore: Math.min(95, profile.minScore + 5) })}
+                disabled={savingPolicy || loading || minimum === null || minimum >= 95}
+                onClick={() => minimum !== null && void updateSettings({ minScore: Math.min(95, minimum + 5) })}
               >
                 +5
               </Button>
@@ -817,6 +877,7 @@ export default function CandidatesPoolPage() {
                   key={opt.value}
                   type="button"
                   title={opt.desc}
+                  disabled={savingPolicy || loading}
                   onClick={() => void updateSettings({ pacePreset: opt.value })}
                   className={`rounded-md border px-2.5 py-1 text-xs font-medium transition ${
                     profile.pacePreset === opt.value
@@ -835,6 +896,7 @@ export default function CandidatesPoolPage() {
               <input
                 type="checkbox"
                 className="h-4 w-4 accent-primary"
+                disabled={savingPolicy || loading}
                 checked={profile.autoRouteResume}
                 onChange={(e) => void updateSettings({ autoRouteResume: e.target.checked })}
               />
@@ -846,6 +908,7 @@ export default function CandidatesPoolPage() {
               <input
                 type="checkbox"
                 className="h-4 w-4 accent-primary"
+                disabled={savingPolicy || loading}
                 checked={profile.crossPlatformDedup}
                 onChange={(e) => void updateSettings({ crossPlatformDedup: e.target.checked })}
               />
@@ -897,7 +960,7 @@ export default function CandidatesPoolPage() {
               </CardTitle>
               <CardDescription className="text-xs">命中率按已评分岗位计算；评分失败、资料不足和规则拦截不计入分母。操作记录不等同于已收件。</CardDescription>
             </div>
-            <Button type="button" variant="ghost" size="sm" onClick={() => setShowFunnelTables((v) => !v)}>
+            <Button type="button" variant="ghost" size="sm" aria-label="展开或收起平台对比" aria-expanded={showFunnelTables} onClick={() => setShowFunnelTables((v) => !v)}>
               {showFunnelTables ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
             </Button>
           </div>
@@ -953,7 +1016,7 @@ export default function CandidatesPoolPage() {
                   {(analytics?.byKeyword || []).length === 0 ? (
                     <tr>
                       <td colSpan={5} className="px-3 py-6 text-center text-muted-foreground">
-                        暂无数据，点击右上角「全平台一键抓岗」即可生成关键词命中排行。
+                        当前范围暂无关键词统计。可使用上方「{scanLabel}」查看匹配结果，不会发送消息。
                       </td>
                     </tr>
                   ) : (
@@ -974,7 +1037,19 @@ export default function CandidatesPoolPage() {
         )}
       </Card>
 
+        </div>
+      </details>
       {/* 筛选 + 批量定向投递栏 */}
+      <div className="flex flex-wrap justify-between gap-2 text-sm">
+        <a href="/candidates?blind=1" target="_blank" rel="noopener noreferrer" className="font-medium text-primary hover:underline">先盲标，再对照 Jev ↗</a>
+        <Link href="/#verify" prefetch={false} className="text-primary hover:underline">回到今天 · 核实操作结果</Link>
+      </div>
+      <ObservationRadar summary={round} view={view} change={next => { changePage(); setView(next) }} />
+      {target && <div className="flex flex-wrap items-center gap-3 rounded-xl border bg-card p-3 text-sm">
+        正在核对候选 #{target} · 先核对岗位，再转入进度记录实际结果。
+        <Link href="/#verify" prefetch={false} className="text-primary">回到今天核实</Link>
+        <Button size="sm" variant="outline" onClick={() => { changePage(); setTarget(''); window.history.replaceState(null, '', '/candidates') }}>查看全部候选</Button>
+      </div>}
       <Card>
         <CardContent className="space-y-3 pt-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -983,7 +1058,8 @@ export default function CandidatesPoolPage() {
                 <button
                   key={pk}
                   type="button"
-                  onClick={() => { if (pk !== platform) { changePage(); setPlatform(pk) } }}
+                  aria-pressed={platform === pk}
+                  onClick={() => { if (pk !== platform) { changePage(); setPlatform(pk); if (decision === 'SKIP_CLOSED') setDecision('all') } }}
                   className={`rounded-md border px-2.5 py-1 transition ${
                     platform === pk
                       ? 'border-primary bg-primary/10 font-semibold text-primary'
@@ -1000,11 +1076,13 @@ export default function CandidatesPoolPage() {
                 { key: 'DELIVERED', label: '已有操作' },
                 { key: 'UNSCORED', label: '未评分待核实' },
                 { key: 'INTERCEPTED', label: '已拦截' },
+                ...((platform === 'all' || platform === 'boss') ? [{ key: 'SKIP_CLOSED', label: '岗位已关闭' }] : []),
               ] as Array<{ key: DecisionFilter; label: string }>).map((d) => (
                 <button
                   key={d.key}
                   type="button"
-                  onClick={() => { if (d.key !== decision) { changePage(); setDecision(d.key); if (d.key === 'UNSCORED') setMinScoreFilter(0) } }}
+                  aria-pressed={d.key === decision}
+                  onClick={() => { if (d.key !== decision) { changePage(); setDecision(d.key); if (d.key === 'UNSCORED' || d.key === 'SKIP_CLOSED') setMinScoreFilter(0) } }}
                   className={`rounded-md border px-2.5 py-1 transition ${
                     decision === d.key
                       ? 'border-primary bg-primary/10 font-semibold text-primary'
@@ -1030,7 +1108,7 @@ export default function CandidatesPoolPage() {
               <select
                 aria-label="最低匹配分"
                 value={minScoreFilter}
-                disabled={decision === 'UNSCORED'}
+                disabled={decision === 'UNSCORED' || decision === 'SKIP_CLOSED'}
                 onChange={(e) => { changePage(); setMinScoreFilter(Number(e.target.value)) }}
                 className="h-8 rounded-md border bg-background px-2 text-xs"
               >
@@ -1071,8 +1149,8 @@ export default function CandidatesPoolPage() {
               <Button type="button" size="sm" variant="outline" disabled={page >= pageCount || loading} onClick={() => changePage(page + 1)}>下一页</Button>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Button type="button" size="sm" variant="outline" disabled={delivering} onClick={selectAllPendingMatched}>
-                全选本页达标待投 (≥{profile.minScore}分)
+              <Button type="button" size="sm" variant="outline" disabled={delivering || loading || savingPolicy || incomplete || !deliverableItems.length} onClick={selectAllPendingMatched}>
+                全选本页达标待投 (≥{minimum ?? '—'}分)
               </Button>
               {selectedDrafts.size > 0 && (
                 <Button type="button" size="sm" variant="ghost" disabled={delivering} onClick={() => setSelectedDrafts(new Map())}>
@@ -1084,7 +1162,7 @@ export default function CandidatesPoolPage() {
                 size="sm"
                 disabled={!canDeliver}
                 aria-describedby={blockedDraft ? 'selected-draft-warning' : undefined}
-                onClick={() => void handleBatchDeliver()}
+                onClick={() => setReviewing(selection)}
               >
                 <Send className="mr-1.5 h-3.5 w-3.5" />
                 跨平台批量定向投递 ({selectedDrafts.size})
@@ -1103,6 +1181,11 @@ export default function CandidatesPoolPage() {
               </Button>
             </div>
           </div>
+          {!loading && minimum === null && <p role="status" className="text-xs">未能核实当前门槛，定向操作已暂停，请刷新。</p>}
+          {!loading && incomplete && <p role="status" className="text-xs text-amber-800 dark:text-amber-300">
+            所选岗位已移除、未达当前门槛或材料不可用。本批未启动，请取消勾选后重新核对。
+          </p>}
+          {selectionBlock && <p role="status" className="text-xs font-medium text-amber-800 dark:text-amber-300">本批未启动：{selectionBlock}。可取消勾选 BOSS 后处理其他平台。</p>}
           {blockedDraft && <div id="selected-draft-warning" role="status"
             className="mt-3 flex flex-wrap items-center gap-2 text-xs text-amber-800 dark:text-amber-300">
             <span className="min-w-0 [overflow-wrap:anywhere]">「{blockedDraft.companyName} · {blockedDraft.jobName}」{draftIssue(blockedDraft)}。请先处理或取消勾选，本批尚未投递。</span>
@@ -1119,6 +1202,8 @@ export default function CandidatesPoolPage() {
         <div role="alert" className="rounded-lg border p-5 text-sm">
           暂时无法读取候选岗位，请确认本地服务和访问授权。
           <Button type="button" variant="outline" size="sm" onClick={() => void loadAll()}>重新加载</Button>
+          {view.roundId && <Button type="button" variant="outline" size="sm"
+            onClick={() => { changePage(); setView({ ...view, roundId: '' }); setNotice(null) }}>查看最近一轮</Button>}
         </div>
       ) : loading && !visibleCandidates.length ? (
         <p role="status" className="py-6 text-center text-sm text-muted-foreground">正在筛选岗位…</p>
@@ -1133,7 +1218,8 @@ export default function CandidatesPoolPage() {
           {visibleCandidates.map((item) => {
             const pMeta = PLATFORM_META[item.platform] || { label: item.platform, cls: 'bg-muted text-foreground' }
             const dMeta = DECISION_META[item.decision] || { label: unscoredLabels[item.decision] || item.decision, cls: 'bg-muted text-muted-foreground' }
-            const canSelect = canSelectCandidate(item)
+            const canSelect = canReviewCandidate(item, minimum)
+            const issue = matchIssue(item, minimum)
             const checked = selectedDrafts.has(item.id)
             const expanded = expandedId === item.id
             const edit = greetingDrafts[item.id]
@@ -1154,12 +1240,12 @@ export default function CandidatesPoolPage() {
                         <input
                           type="checkbox"
                           aria-label={`选择 ${item.companyName} · ${item.jobName}`}
-                          disabled={delivering}
+                          disabled={delivering || loading || savingPolicy}
                           checked={checked}
                           onChange={() => setSelectedDrafts(prev => {
                             const next = new Map(prev)
                             if (next.has(item.id)) next.delete(item.id)
-                            else next.set(item.id, saved)
+                            else next.set(item.id, item)
                             return next
                           })}
                           className="mt-1 h-4 w-4 cursor-pointer accent-primary"
@@ -1167,14 +1253,14 @@ export default function CandidatesPoolPage() {
                       )}
                       <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className={`rounded px-1.5 py-0.5 text-[11px] font-bold ${scoreTone(item.score)}`}>
+                          <span className={`rounded px-1.5 py-0.5 text-[11px] font-bold ${canSelect ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
                             {scoreLabel(item)}
                           </span>
                           <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${pMeta.cls}`}>
                             {pMeta.label}
                           </span>
-                          <span className={`rounded px-1.5 py-0.5 text-[11px] ${dMeta.cls}`}>
-                            {dMeta.label}
+                          <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${issue ? 'bg-muted text-muted-foreground' : dMeta.cls}`}>
+                            {issue || dMeta.label}
                           </span>
                           {item.resumeLabel && (
                             <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[11px] text-primary">
@@ -1198,14 +1284,18 @@ export default function CandidatesPoolPage() {
                           ))}
                         </div>
                         <div className="flex flex-wrap items-baseline gap-2">
-                          <span className="text-sm font-semibold text-foreground">{item.jobName}</span>
-                          {item.salary && <span className="text-sm font-semibold text-primary">{item.salary}</span>}
+                          <h2 className="text-base font-semibold text-foreground">{item.jobName}</h2>
+                          {item.salary && <span className="text-base font-semibold text-primary">{item.salary}</span>}
                           <span className="text-muted-foreground">
                             {item.companyName}
                             {item.location ? ` · ${item.location}` : ''}
                             {item.keyword ? ` · 搜索词：${item.keyword}` : ''}
                           </span>
                         </div>
+                        <ObservationDetail item={item} />
+                        <BossSignals item={item} />
+                        {item.deliveryReview?.blockedReason && !isClosedCandidate(item) &&
+                          <p className="text-xs text-amber-800 dark:text-amber-300">暂停定向操作：{item.deliveryReview.blockedReason}</p>}
                         <details className="max-w-2xl text-muted-foreground">
                           <summary className="cursor-pointer text-primary">
                             {jdLabel(item)}{item.jdSource !== 'DETAIL' && ' · 建议核实原文'}
@@ -1232,6 +1322,7 @@ export default function CandidatesPoolPage() {
                         size="sm"
                         variant="outline"
                         onClick={() => handleAddToPipeline(item)}
+                        disabled={isClosedCandidate(item) && item.delivered !== 1}
                         title="一键写入本地求职进度看板"
                       >
                         <BookmarkPlus className="mr-1 h-3.5 w-3.5 text-teal-600" />
@@ -1295,6 +1386,7 @@ export default function CandidatesPoolPage() {
                     </div>
                   </div>
 
+                  {minimum !== null && <JevReview key={`${item.id}:${item.updatedAt ?? ''}`} item={item} threshold={minimum} />}
                   {/* 展开的 AI 深度诊断与可编辑定制开场白 */}
                   {expanded && (
                     <div className="mt-3 space-y-3 rounded-lg border bg-muted/30 p-3.5 [overflow-wrap:anywhere]">

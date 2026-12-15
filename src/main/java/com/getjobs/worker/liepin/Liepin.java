@@ -1,6 +1,7 @@
 package com.getjobs.worker.liepin;
 
 import com.getjobs.worker.utils.PlaywrightUtil;
+import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.LiepinService;
 import com.getjobs.application.entity.LiepinEntity;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -177,8 +178,9 @@ public class Liepin {
         for (int idx = 0; idx < candidates.size(); idx++) {
             if (shouldStop() || safetyGuard.isTripped()) break;
             com.getjobs.application.entity.JobMatchCandidateEntity item = candidates.get(idx);
-            if (item == null || !com.getjobs.application.service.ResumeMatchService.isAllowedPlatformJobUrl("liepin", item.getJobUrl())) {
-                continue;
+            if (!DeliverySelection.readyForItem(resumeMatchService, candidates, idx, "liepin")) {
+                info("岗位、门槛或材料已变化，暂停本批并请重新核对");
+                break;
             }
             com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
                     safetyGuard.checkBeforeDelivery(item.getCompanyName(), item.getJobName(), rejectedRoles);
@@ -205,12 +207,18 @@ public class Liepin {
                 }
                 Locator chatBtn = detailPage.locator("button:has-text('聊一聊'), a:has-text('聊一聊'), button:has-text('立即沟通')").first();
                 if (chatBtn.count() > 0 && chatBtn.isVisible()) {
-                    chatBtn.click();
-                    PlaywrightUtil.sleep(2);
-                    sent++;
-                    if (resumeMatchService != null && item.getId() != null) {
-                        resumeMatchService.markCandidateAction(item);
+                    if (shouldStop() || safetyGuard.isTripped() || !resumeMatchService.isSelectionCurrent(item)
+                            || !DeliverySelection.matchesTarget(item, detailPage.url()) || chatBtn.isDisabled() || shouldStop()) {
+                        info("岗位或材料已变化、按钮不可用或任务已停止，未点击，暂停本批");
+                        break;
                     }
+                    chatBtn.click();
+                    sent++;
+                    if (!resumeMatchService.markCandidateAction(item)) {
+                        info("已点击但未能记录，请在原平台核实，暂停本批");
+                        break;
+                    }
+                    PlaywrightUtil.sleep(2);
                     safetyGuard.recordDeliverySuccess();
                     safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, this::info);
                 } else {
@@ -223,7 +231,11 @@ public class Liepin {
                 }
             } finally {
                 if (detailPage != null) {
-                    try { detailPage.close(); } catch (Exception ignored) {}
+                    try {
+                        detailPage.close();
+                    } catch (com.microsoft.playwright.PlaywrightException closeError) {
+                        log.warn("关闭定向岗位详情失败：{}", closeError.getClass().getSimpleName());
+                    }
                 }
             }
         }

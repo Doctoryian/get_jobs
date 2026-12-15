@@ -35,7 +35,7 @@ import java.util.function.Consumer;
  * - 支持全 4 平台（BOSS / 猎聘 / 51job / 智联）串行抓岗打分（scan）与定量自动投递（deliver）；
  * - 支持桌面端与网页端一键「全平台队列巡航」与跨平台批量勾选定向投递；
  * - 与手动投递共用 ResumeMatchService 单点每日额度记账，绝不重复累加或超额；
- * - 完成后自动推送包含 Top 8 高分待投 JD 清单与拦截汇总的微信/飞书/企微日报。
+ * - 按通知配置推送本轮变化和候选池累计数字，岗位详情留在本机。
  */
 @Slf4j
 @Service
@@ -80,15 +80,22 @@ public class ScheduledDeliveryService {
     private final JobStartGate jobStartGate;
 
     private volatile QueueRun activeQueue;
+    private record LastRun(String time, String summary) {}
+    private volatile LastRun unsavedRun;
 
     // 停止信号随本批传到平台线程；下一批启动不能重置上一批的信号。
     private static final class QueueRun {
         volatile String label;
         volatile boolean stopped;
+        boolean started;
 
         QueueRun(String label) {
             this.label = label;
         }
+    }
+
+    static int dailyLimit(ConfigService config) {
+        return clampInt(parseInt(config.getConfigValue(KEY_DAILY_LIMIT), 15), 1, 80);
     }
 
     public ScheduleConfig loadConfig() {
@@ -98,7 +105,7 @@ public class ScheduledDeliveryService {
         boolean weekdaysOnly = !"false".equalsIgnoreCase(defaultStr(configService.getConfigValue(KEY_WEEKDAYS_ONLY), "true"));
         List<String> platforms = parsePlatforms(defaultStr(configService.getConfigValue(KEY_PLATFORMS), "boss,liepin,51job,zhilian"));
         if (platforms.isEmpty()) platforms = List.of("boss");
-        int dailyLimit = clampInt(parseInt(configService.getConfigValue(KEY_DAILY_LIMIT), 15), 1, 80);
+        int dailyLimit = dailyLimit(configService);
         String rawMode = defaultStr(configService.getConfigValue(KEY_MODE), "scan").trim().toLowerCase(Locale.ROOT);
         String mode = "deliver".equals(rawMode) ? "deliver" : "scan";
         return new ScheduleConfig(enabled, times, weekdaysOnly, platforms, dailyLimit, mode);
@@ -122,8 +129,9 @@ public class ScheduledDeliveryService {
         String label = getActiveQueueLabel();
         map.put("running", !label.isEmpty());
         map.put("activeQueueLabel", label);
-        map.put("lastRunAt", defaultStr(configService.getConfigValue(KEY_LAST_RUN_AT), ""));
-        map.put("lastSummary", defaultStr(configService.getConfigValue(KEY_LAST_SUMMARY), ""));
+        LastRun fallback = unsavedRun;
+        map.put("lastRunAt", fallback != null ? fallback.time() : defaultStr(configService.getConfigValue(KEY_LAST_RUN_AT), ""));
+        map.put("lastSummary", fallback != null ? fallback.summary() : defaultStr(configService.getConfigValue(KEY_LAST_SUMMARY), ""));
         return map;
     }
 
@@ -155,7 +163,7 @@ public class ScheduledDeliveryService {
         return activeQueue;
     }
 
-    private void dispatchReserved(QueueRun run, Runnable task) {
+    private void dispatchReserved(QueueRun run, Consumer<String> statusListener, Runnable task) {
         try {
             CompletableFuture.runAsync(() -> {
                 try {
@@ -163,7 +171,23 @@ public class ScheduledDeliveryService {
                         saveLastRun(LocalDateTime.now().format(TS_FMT), run.label + "：已在启动前停止");
                         return;
                     }
-                    task.run();
+                    CandidateRadar.run(resumeMatchService, () -> {
+                        run.started = true;
+                        task.run();
+                    });
+                } catch (RuntimeException failure) {
+                    // 队列受理后才创建轮次。这里不能让异步失败静默保留上一轮的成功提示。
+                    String message = run.started ? "队列异常中断，请先核实原平台记录，勿重复操作。"
+                            : "未启动：本机观察轮次创建失败，请检查数据目录和磁盘空间。未执行平台操作。";
+                    log.error("[调度队列] {} ({})", message, failure.getClass().getSimpleName());
+                    saveLastRun(LocalDateTime.now().format(TS_FMT), message);
+                    if (statusListener != null) {
+                        try {
+                            statusListener.accept(message);
+                        } catch (RuntimeException callbackFailure) {
+                            log.warn("[调度队列] 未能更新窗口状态：{}", callbackFailure.getClass().getSimpleName());
+                        }
+                    }
                 } finally {
                     activeQueue = null;
                 }
@@ -255,10 +279,12 @@ public class ScheduledDeliveryService {
             Consumer<String> statusListener
     ) {
         String safeMode = "deliver".equalsIgnoreCase(mode) ? "deliver" : "scan";
-        List<String> targets = (requestedPlatforms == null || requestedPlatforms.isEmpty())
-                ? ORDERED_PLATFORMS
-                : parsePlatforms(String.join(",", requestedPlatforms));
-        if (targets.isEmpty()) targets = ORDERED_PLATFORMS;
+        // 只有明确调用默认队列时才用全平台。不能把指定范围的拼写错误扩大为全平台任务。
+        List<String> targets = requestedPlatforms == null ? ORDERED_PLATFORMS : requestedPlatforms.stream()
+                .map(p -> p == null ? "" : p.trim().toLowerCase(Locale.ROOT)).distinct().toList();
+        if (targets.isEmpty() || !VALID_PLATFORMS.containsAll(targets)) {
+            throw new IllegalArgumentException("请选择有效的招聘平台");
+        }
         int limit = (dailyLimitOverride != null && dailyLimitOverride > 0)
                 ? clampInt(dailyLimitOverride, 1, 80)
                 : loadConfig().dailyLimit();
@@ -268,51 +294,39 @@ public class ScheduledDeliveryService {
         String label = (triggerLabel == null || triggerLabel.isBlank())
                 ? ("scan".equals(safeMode) ? "全平台抓岗打分" : "全平台定量投递")
                 : triggerLabel;
-        final List<String> finalTargets = targets;
         QueueRun run = reserveQueue(label);
         if (run == null) return false;
-        dispatchReserved(run, () -> executeQueueRun(run, safeMode, finalTargets, limit, scanCap, label, statusListener));
+        dispatchReserved(run, statusListener, () -> executeQueueRun(run, safeMode, targets, limit, scanCap, label, statusListener));
         return true;
     }
 
     /** 跨平台批量勾选定向投递：自动按平台分组串行投递，杜绝单线程浏览器冲突。 */
-    public Map<String, Object> startSelectedBatchDelivery(Map<Long, String> expectedGreetings, Consumer<String> statusListener) {
-        if (expectedGreetings == null || expectedGreetings.isEmpty()) {
-            throw new IllegalArgumentException("请至少勾选一个待投递岗位");
-        }
+    public Map<String, Object> startSelectedBatchDelivery(DeliverySelection selection, Consumer<String> statusListener) {
         QueueRun run = reserveQueue("定向投递：核对所选岗位");
         if (run == null) {
             throw new IllegalStateException("当前已有投递或抓岗任务在运行，请先停止或等待完成");
         }
         Map<String, List<JobMatchCandidateEntity>> grouped;
         try {
-            grouped = prepareSelection(expectedGreetings);
+            grouped = prepareSelection(selection);
         } catch (RuntimeException | Error failure) {
             activeQueue = null;
             throw failure;
         }
         int accepted = grouped.values().stream().mapToInt(List::size).sum();
-        dispatchReserved(run, () -> executeSelectedBatch(run, grouped, statusListener));
-        return Map.of("accepted", accepted, "skipped", expectedGreetings.size() - accepted,
+        dispatchReserved(run, statusListener, () -> executeSelectedBatch(run, selection, grouped, statusListener));
+        return Map.of("accepted", accepted, "skipped", 0,
                 "platforms", List.copyOf(grouped.keySet()));
     }
 
-    private Map<String, List<JobMatchCandidateEntity>> prepareSelection(Map<Long, String> expectedGreetings) {
-        List<JobMatchCandidateEntity> all = resumeMatchService.findCandidatesByIds(List.copyOf(expectedGreetings.keySet()));
+    private Map<String, List<JobMatchCandidateEntity>> prepareSelection(DeliverySelection selection) {
         Map<String, List<JobMatchCandidateEntity>> grouped = new LinkedHashMap<>();
-        for (JobMatchCandidateEntity c : all) {
-            if (c == null || (c.getDelivered() != null && c.getDelivered() == 1)) {
-                continue;
-            }
-            String p = c.getPlatform() != null ? c.getPlatform().trim().toLowerCase(Locale.ROOT) : "";
-            if (!VALID_PLATFORMS.contains(p) || !ResumeMatchService.isAllowedPlatformJobUrl(p, c.getJobUrl())) {
-                continue;
-            }
-            ResumeMatchService.checkGreeting(c, expectedGreetings.get(c.getId()));
-            grouped.computeIfAbsent(p, k -> new ArrayList<>()).add(c);
+        for (var row : selection.resolve(resumeMatchService, null)) {
+            grouped.computeIfAbsent(row.getPlatform(), k -> new ArrayList<>()).add(row);
         }
-        if (grouped.isEmpty()) {
-            throw new IllegalArgumentException("所选岗位已操作、未达标、缺少有效链接或不再存在，请刷新候选池");
+        if (grouped.containsKey("boss")) {
+            String blocked = bossJobService.startBlock(false);
+            if (blocked != null) throw new IllegalStateException("BOSS：" + blocked + "。本批未启动，可取消勾选 BOSS 后重试");
         }
         return grouped;
     }
@@ -327,11 +341,16 @@ public class ScheduledDeliveryService {
         };
     }
 
-    private void executeSelectedBatch(QueueRun run, Map<String, List<JobMatchCandidateEntity>> grouped, Consumer<String> statusListener) {
+    private void executeSelectedBatch(QueueRun run, DeliverySelection selection,
+                                      Map<String, List<JobMatchCandidateEntity>> grouped, Consumer<String> statusListener) {
         String startedAt = LocalDateTime.now().format(TS_FMT);
         List<String> notes = new ArrayList<>();
         int totalSent = 0;
+        // 运行结果需要暂停后续平台，但不能回写为用户对当前执行器发出的停止信号。
+        boolean paused = false;
         try {
+            // 入队到获得执行权之间，任一岗位失效都不能让剩余岗位自动开始。
+            if (!run.stopped) selection.resolve(resumeMatchService, null);
             Consumer<JobProgressMessage> logCb = pm -> {
                 log.info("[跨平台定向投递][{}] {}", pm.getPlatform(), pm.getMessage());
                 if (statusListener != null) {
@@ -351,26 +370,40 @@ public class ScheduledDeliveryService {
                 String pName = ResumeMatchService.platformLabel(p);
                 run.label = String.format("定向投递 %d/%d：%s（%d个）", idx, totalPlatforms, pName, batch.size());
                 if (!playwrightManager.isLoggedIn(p)) {
-                    notes.add(pName + ":未登录跳过");
-                    continue;
+                    notes.add(pName + "未登录，已暂停后续操作");
+                    paused = true;
+                    break;
                 }
                 if (run.stopped) {
                     notes.add("用户已手动中止后续平台");
                     break;
                 }
+                var previous = "boss".equals(p) ? bossJobService.lastRun() : null;
                 int sent = worker(p).executeSelectedDelivery(batch, logCb, () -> run.stopped);
                 totalSent += sent;
-                notes.add(pName + ":操作" + sent + "/" + batch.size());
+                var report = "boss".equals(p) ? bossJobService.lastRun() : null;
+                boolean fresh = report != null && report != previous;
+                notes.add(pName + ":" + (fresh ? report.brief() : "操作" + sent + "/" + batch.size()));
+                // 最后一条文字已点击时，附件仍可能因材料变化而暂停。
+                if (sent < batch.size() || (fresh && report.stopReason() != null)) {
+                    notes.add(run.stopped ? "用户已手动中止后续平台" : "已暂停后续平台，请重新核对");
+                    paused = true;
+                    break;
+                }
             }
             String summary = String.format("跨平台定向任务%s：已操作 %d 个岗位（%s）。请在原平台核实投递结果。",
-                    run.stopped ? "已停止" : "结束", totalSent, String.join("；", notes));
+                    run.stopped || paused ? "已停止" : "结束", totalSent, String.join("；", notes));
             saveLastRun(startedAt, summary);
             if (statusListener != null) statusListener.accept(summary);
             sendNotificationSafe("[GetJob 定向投递] " + summary);
+        } catch (org.springframework.dao.OptimisticLockingFailureException stale) {
+            String message = "排队期间岗位、门槛或材料已变化，本批已暂停，请重新核对。";
+            saveLastRun(startedAt, message);
+            if (statusListener != null) statusListener.accept(message);
         } catch (Exception e) {
-            String err = "跨平台定向投递异常：" + e.getMessage();
+            String err = "跨平台定向投递异常，请先核实平台操作记录。";
             saveLastRun(startedAt, err);
-            log.error("[跨平台定向投递] 异常", e);
+            log.error("[跨平台定向投递] 异常：{}", e.getClass().getSimpleName());
         }
     }
 
@@ -443,6 +476,12 @@ public class ScheduledDeliveryService {
         return null;
     }
 
+    private String outcome(String platform, com.getjobs.worker.boss.Boss.RunReport previous, String fallback) {
+        if (!"boss".equals(platform)) return fallback;
+        var report = bossJobService.lastRun();
+        return report == null || report == previous ? fallback : report.brief();
+    }
+
     private void executeQueueRun(
             QueueRun run,
             String mode,
@@ -472,7 +511,7 @@ public class ScheduledDeliveryService {
             sendNotificationSafe(String.format(
                     "[GetJob 任务启动] %s｜模式：%s｜平台：%s｜今日余量：%d/%d",
                     triggerLabel,
-                    "deliver".equals(mode) ? "自动定量投递" : "四平台抓岗与 AI 打分",
+                    "deliver".equals(mode) ? "自动定量投递" : "抓岗预览",
                     String.join("/", platforms.stream().map(ResumeMatchService::platformLabel).toList()),
                     remaining,
                     dailyLimit
@@ -499,7 +538,7 @@ public class ScheduledDeliveryService {
                 idx++;
                 String pName = ResumeMatchService.platformLabel(platform);
                 run.label = String.format("%s %d/%d：%s",
-                        "scan".equals(mode) ? "全平台抓岗" : "全平台投递", idx, orderedRunPlatforms.size(), pName);
+                        "scan".equals(mode) ? "抓岗预览" : "自动投递", idx, orderedRunPlatforms.size(), pName);
 
                 if ("deliver".equals(mode)) {
                     remaining = Math.max(0, dailyLimit - resumeMatchService.getTodayDeliveredCount(today));
@@ -522,15 +561,16 @@ public class ScheduledDeliveryService {
                     notes.add(pName + ":任务占用跳过");
                     continue;
                 }
+                var previous = "boss".equals(platform) ? bossJobService.lastRun() : null;
                 if ("scan".equals(mode)) {
                     int matched = service.executeDeliveryWithOptions(true, null, scanMaxPerKeyword, logCb, () -> run.stopped);
                     totalRunScannedMatches += matched;
-                    notes.add(pName + ":达标" + matched + "个");
+                    notes.add(pName + ":" + outcome(platform, previous, "达标" + matched + "个"));
                 } else {
                     int sent = service.executeDeliveryWithOptions(false, remaining, null, logCb, () -> run.stopped);
                     // 各平台已计入今日额度，此处只做汇总。
                     totalRunDelivered += sent;
-                    notes.add(pName + ":操作" + sent + "个");
+                    notes.add(pName + ":" + outcome(platform, previous, "操作" + sent + "个"));
                 }
             }
 
@@ -548,19 +588,30 @@ public class ScheduledDeliveryService {
             String digest = buildWeChatDigest(summary, mode);
             sendNotificationSafe(digest);
         } catch (Exception e) {
-            String err = triggerLabel + " 异常：" + e.getMessage();
+            String err = triggerLabel + " 异常中断，请先核实原平台记录，勿重复操作。";
             saveLastRun(startedAt, err);
             if (statusListener != null) statusListener.accept(err);
-            log.error("[调度队列] 执行异常", e);
+            log.error("[调度队列] 执行异常：{}", e.getClass().getSimpleName());
         }
     }
 
-    /** 构造微信高分 JD 精选日报（含 Top 8 待投岗位清单与拦截漏斗汇总）。 */
-    @SuppressWarnings("unchecked")
+    /** 只发本轮增量与库存计数；不把本机地址、简历标签或匹配依据放进通知。 */
     public String buildWeChatDigest(String summary, String mode) {
-        StringBuilder sb = new StringBuilder();
-        sb.append("[GetJob 日报] ").append(summary);
+        StringBuilder sb = new StringBuilder("[GetJob 日报] ").append(summary);
         try {
+            var counts = resumeMatchService.roundSummary(CandidateRadar.currentId());
+            if (counts.get("id") instanceof Number id && id.longValue() > 0) {
+                sb.append(String.format("\n第 %d 轮观察 %s 个岗位：新发现 %s｜有变化（含复开）%s｜重见 %s｜已关闭 %s｜状态待核实 %s",
+                        id.longValue(), counts.get("observed"), counts.get("newCount"), counts.get("changed"),
+                        counts.get("repeated"), counts.get("closed"), counts.get("uncertain")));
+                if (CandidateRadar.actionCountIncomplete()) {
+                    sb.append("\n本轮操作统计不完整，请用「打开待核实」对照原平台，勿重复发送。");
+                } else {
+                    sb.append("\n本轮发起操作 ").append(counts.get("actions")).append(" 个，结果请在原平台核实。");
+                }
+            } else {
+                sb.append("\n暂无可核对的观察轮次。");
+            }
             Map<String, Object> analytics = resumeMatchService.getAnalytics("all");
             if (analytics.get("totals") instanceof Map<?, ?> totals) {
                 sb.append(String.format(
@@ -574,33 +625,10 @@ public class ScheduledDeliveryService {
                         totals.get("matchPending")
                 ));
             }
-            List<JobMatchCandidateEntity> top = resumeMatchService.getTopPendingCandidates(8);
-            if (!top.isEmpty()) {
-                sb.append("\n\n精选高分待投 Top ").append(top.size()).append("：");
-                int i = 1;
-                for (JobMatchCandidateEntity c : top) {
-                    String sal = (c.getSalary() != null && !c.getSalary().isBlank()) ? (" · " + c.getSalary()) : "";
-                    String resumeTag = (c.getResumeLabel() != null && !c.getResumeLabel().isBlank()) ? (" [" + c.getResumeLabel() + "]") : "";
-                    String ev = (c.getMatchedEvidence() != null && !c.getMatchedEvidence().isBlank())
-                            ? ("\n   亮点：" + (c.getMatchedEvidence().length() > 48 ? c.getMatchedEvidence().substring(0, 48) + "…" : c.getMatchedEvidence()))
-                            : "";
-                    sb.append(String.format("\n%d. [%d分][%s] %s · %s%s%s%s",
-                            i++,
-                            c.getScore() != null ? c.getScore() : 0,
-                            ResumeMatchService.platformLabel(c.getPlatform()),
-                            c.getCompanyName(),
-                            c.getJobName(),
-                            sal,
-                            resumeTag,
-                            ev
-                    ));
-                }
-                sb.append("\n\n打开 http://127.0.0.1:9527/candidates 一键勾选投递或查看 AI 定制开场白。");
-            } else if ("scan".equals(mode)) {
-                sb.append("\n暂无达标待投岗位。先在候选总池核实未评分岗位，再查看拦截原因。");
-            }
-        } catch (Exception e) {
-            log.debug("拼装微信日报明细跳过: {}", e.getMessage());
+            sb.append("\n在电脑打开 Get Job → 候选岗位 → 岗位变化雷达，按轮次查看；本人跟进记录见原浏览器「今天」。");
+        } catch (RuntimeException failure) {
+            sb.append("\n部分统计无法读取，请在电脑核实；缺失项不计作零。");
+            log.warn("读取本机日报明细失败：{}", failure.getClass().getSimpleName());
         }
         return sb.toString();
     }
@@ -615,8 +643,17 @@ public class ScheduledDeliveryService {
     }
 
     private void saveLastRun(String ts, String summary) {
-        configService.updateConfig(KEY_LAST_RUN_AT, ts);
-        configService.updateConfig(KEY_LAST_SUMMARY, summary);
+        // 数据库不可写时仍要让当前进程的状态接口显示本次结果，不回退到旧成功记录。
+        unsavedRun = new LastRun(ts, summary);
+        try {
+            if (configService.updateConfig(KEY_LAST_SUMMARY, summary) && configService.updateConfig(KEY_LAST_RUN_AT, ts)) {
+                unsavedRun = null;
+            } else {
+                log.warn("[调度队列] 运行摘要未完整保存，本次结果仅在当前进程可见");
+            }
+        } catch (RuntimeException failure) {
+            log.warn("[调度队列] 运行摘要写入失败：{}", failure.getClass().getSimpleName());
+        }
     }
 
     public static List<String> parseTimes(String raw) {

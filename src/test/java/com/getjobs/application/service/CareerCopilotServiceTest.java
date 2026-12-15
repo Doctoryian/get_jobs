@@ -69,6 +69,29 @@ class CareerCopilotServiceTest {
     }
 
     @Test
+    void invalidProviderOutputCannotBecomeARealAnswerOrScore() {
+        for (String raw : List.of("not-json", "{}", "{\"error\":\"mock failure\"}", "  ")) {
+            assertThrows(IllegalStateException.class, () -> CareerCopilotService.parseEvaluateAnswerResponse(raw));
+            assertThrows(IllegalStateException.class, () -> CareerCopilotService.parseHrReplyResponse(raw, "问候"));
+            assertThrows(IllegalStateException.class, () -> CareerCopilotService.parseInterviewQuestionsResponse(raw, null));
+            assertThrows(IllegalStateException.class, () -> CareerCopilotService.parseTailorResponse(raw, null));
+        }
+        for (String score : List.of("null", "true", "\"72\"", "90.5", "-1", "101")) {
+            assertThrows(IllegalStateException.class,
+                    () -> CareerCopilotService.parseEvaluateAnswerResponse("{\"score\":" + score + "}"));
+        }
+        for (int score : List.of(0, 100)) {
+            var actual = CareerCopilotService.parseEvaluateAnswerResponse("{\"score\":" + score + ",\"starCheck\":{}}");
+            assertEquals(score, actual.get("score"));
+            assertEquals(Map.of(), actual.get("starCheck"), "没有证据的 STAR 项不表示已通过或未通过");
+        }
+        assertThrows(IllegalStateException.class,
+                () -> CareerCopilotService.parseHrReplyResponse("{\"replies\":[{\"content\":false}]}", "问候"));
+        assertThrows(IllegalStateException.class,
+                () -> CareerCopilotService.parseInterviewQuestionsResponse("{\"questions\":[{\"question\":{}}]}", null));
+    }
+
+    @Test
     void aiServiceRetryableStatusAndScoreCacheAndFailClosedDefault() {
         assertTrue(AiService.isRetryableStatus(429));
         assertTrue(AiService.isRetryableStatus(500));

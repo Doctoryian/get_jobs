@@ -4,6 +4,7 @@ import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
 import com.baomidou.mybatisplus.core.mapper.BaseMapper;
 import com.baomidou.mybatisplus.core.metadata.TableInfoHelper;
+import com.getjobs.application.entity.BossJobDataEntity;
 import com.getjobs.application.entity.JobMatchCandidateEntity;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -15,7 +16,7 @@ import java.util.List;
 import java.util.Map;
 
 @Mapper
-public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEntity> {
+public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEntity>, CandidateObservationQueries {
 
     // 旧版曾在评分出错时用门槛分放行。只识别旧版的固定文案，不凭分数猜测，不改写原始记录。
     String LEGACY_FAILURE = """
@@ -25,8 +26,20 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
               OR (decision = 'SKIP_AI' AND risk_reason LIKE 'AI调用异常已保守跳过：%')
             ))
             """;
-    String READ_DECISION = "(CASE WHEN " + LEGACY_FAILURE + " THEN 'SCORE_FAILED' ELSE decision END)";
-    String READ_SCORE = "(CASE WHEN " + LEGACY_FAILURE + " THEN 0 ELSE score END)";
+    // 只用固定状态常量和平台编号关联。列表、分页、统计、定向操作共用同一判定，不抹去历史评分。
+    String CLOSED_BOSS = """
+            (platform = 'boss' AND coalesce(nullif(encrypt_id, ''),
+                CASE WHEN posting_key LIKE 'id:%' THEN substr(posting_key, 4)
+                     WHEN job_url LIKE 'https://www.zhipin.com/job_detail/%.html%'
+                     THEN substr(job_url, length('https://www.zhipin.com/job_detail/') + 1,
+                          instr(job_url, '.html') - length('https://www.zhipin.com/job_detail/') - 1) END)
+             IN (SELECT encrypt_id FROM boss_data WHERE encrypt_id <> '' AND trim(recruitment_status) IN ('"""
+            + String.join("','", BossJobDataEntity.CLOSED_LABELS) + "')))";
+    String READ_DECISION = "(CASE WHEN " + CLOSED_BOSS + " THEN 'SKIP_CLOSED' WHEN "
+            + LEGACY_FAILURE + " THEN 'SCORE_FAILED' ELSE decision END)";
+    // 旧过滤记录用 10、15 等内部值排序，闭岗后也不能把它们标成历史匹配分。
+    String READ_SCORE = "(CASE WHEN " + LEGACY_FAILURE + " OR (" + CLOSED_BOSS
+            + " AND decision NOT IN ('MATCH', 'SKIP_AI')) THEN 0 ELSE score END)";
 
     static void selectPoolFields(QueryWrapper<JobMatchCandidateEntity> view) {
         var info = TableInfoHelper.getTableInfo(JobMatchCandidateEntity.class);
@@ -46,6 +59,11 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
         q.apply(READ_DECISION + " = {0}", decision);
     }
 
+    static void filterPending(LambdaQueryWrapper<JobMatchCandidateEntity> q, int minimum) {
+        filterDecision(q.eq(JobMatchCandidateEntity::getDelivered, 0), "MATCH");
+        q.between(JobMatchCandidateEntity::getScore, minimum, 100);
+    }
+
     static void filterScored(LambdaQueryWrapper<JobMatchCandidateEntity> q, int minimum) {
         q.apply(READ_DECISION + " IN ('MATCH', 'SKIP_AI') AND score >= {0}", minimum);
     }
@@ -53,7 +71,7 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
     static void filterUnscored(LambdaQueryWrapper<JobMatchCandidateEntity> q, boolean unscored) {
         String choices = "('SCORE_FAILED','NEEDS_REVIEW','MISSING_INFO','NO_AI')";
         if (unscored) q.apply(READ_DECISION + " IN " + choices);
-        else q.ne(JobMatchCandidateEntity::getDecision, "MATCH").apply(READ_DECISION + " NOT IN " + choices);
+        else q.apply(READ_DECISION + " NOT IN ('MATCH','SCORE_FAILED','NEEDS_REVIEW','MISSING_INFO','NO_AI')");
     }
 
     static void filterTags(LambdaQueryWrapper<JobMatchCandidateEntity> query, boolean onlyDoubleRest, boolean hideRedFlags) {
@@ -64,6 +82,10 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
             query.apply("trim(coalesce(red_flag_tags, ''), ' ,，') = ''");
         }
     }
+
+    // 候选查询引用观察表；从空库启动、尚未配置 BOSS 时也必须能读取其他平台。
+    @Update("CREATE TABLE IF NOT EXISTS boss_data " + BossJobDataMapper.BOSS_DATA_COLUMNS)
+    void ensureBossObservationTable();
 
     @Update("""
             CREATE TABLE IF NOT EXISTS gj_job_match_candidate (

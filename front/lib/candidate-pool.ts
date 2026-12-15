@@ -1,6 +1,6 @@
 import { reviewedSource } from './resume-identity.ts'
 import {
-  addJobs, createJob, extractJobFields, JD_SOURCES, normalizeLink, TRACE_KINDS,
+  addJobs, bossPostingId, createJob, extractJobFields, JD_SOURCES, normalizeLink, TRACE_KINDS,
   type DeliveryTrace, type Platform, type Workspace,
 } from './workspace.ts'
 
@@ -28,7 +28,27 @@ export interface CandidateItem {
   redFlagTags?: string
   delivered: number
   deliveryTrace?: DeliveryTrace | null
+  createdAt?: string
+  radar?: {
+    roundId: number; observedAt: string; lastOpenAt?: string
+    kind: 'NEW' | 'CHANGED' | 'REOPENED' | 'CLOSED' | 'REPEAT' | 'UNKNOWN' | 'ACTION_ONLY'
+    previousSalary?: string; previousJd?: string; recordedSalary?: string; recordedJd?: string
+    repostOf?: number; actionPending?: boolean
+  } | null
   updatedAt?: string
+  encryptId?: string
+  deliveryReview?: {
+    revision?: string | null
+    message?: string | null
+    repeatMessage?: string | null
+    imageName?: string | null
+    imageSize?: number
+    blockedReason?: string | null
+  } | null
+  bossFacts?: {
+    activity?: string | null; observedAt?: string | null; status?: string | null; closed: boolean
+    blacklistReason?: string | null; outsourcingReason?: string | null
+  }
 }
 
 const domains = { boss: 'zhipin.com', liepin: 'liepin.com', '51job': '51job.com', zhilian: 'zhaopin.com' }
@@ -37,17 +57,66 @@ export const unscoredLabels: Record<string, string> = {
 }
 
 export function candidateLink(item: CandidateItem) {
+  if (item.platform === 'boss') {
+    const id = bossPostingId(item.jobUrl ?? '')
+    if (!id || (item.encryptId && id !== item.encryptId)) return ''
+  }
   const safe = normalizeLink(item.jobUrl ?? '')
   if (!safe || !Object.hasOwn(domains, item.platform)) return ''
   const host = new URL(safe).hostname
   return host.endsWith(`.${domains[item.platform]}`) ? safe : ''
 }
 
-export function canSelectCandidate(item: CandidateItem) {
-  return item.decision === 'MATCH' && item.delivered === 0 && !!candidateLink(item)
+export function isClosedCandidate(item: CandidateItem) {
+  return item.decision === 'SKIP_CLOSED' || item.bossFacts?.closed === true
+}
+
+export function currentMinimum(value: unknown) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 40 && value <= 95 ? value : null
+}
+
+function validScore(score: number) {
+  return Number.isInteger(score) && score >= 0 && score <= 100
+}
+
+// 历史 MATCH 不随设置改写，展示、导出和勾选都要再用本次查询的门槛判断。
+export function matchIssue(item: CandidateItem, minimum: number | null) {
+  if (isClosedCandidate(item)) return '岗位已关闭'
+  if (item.decision !== 'MATCH') return ''
+  if (!validScore(item.score)) return '分数待核实'
+  const threshold = currentMinimum(minimum)
+  if (threshold === null) return '门槛待核实'
+  return item.score < threshold ? '低于当前门槛' : ''
+}
+
+export function canSelectCandidate(item: CandidateItem, minimum: number | null) {
+  return item.decision === 'MATCH' && item.delivered === 0 && !matchIssue(item, minimum) &&
+    !item.bossFacts?.blacklistReason && !item.bossFacts?.outsourcingReason && !!candidateLink(item)
+}
+
+export function canReviewCandidate(item: CandidateItem, minimum: number | null) {
+  const review = item.deliveryReview
+  return canSelectCandidate(item, minimum) && Number.isSafeInteger(item.id) && item.id > 0 &&
+    !review?.blockedReason && /^[a-f0-9]{64}$/.test(review?.revision ?? '') &&
+    (item.platform !== 'boss' || !!review?.message?.trim())
+}
+
+export function sameSelection(item: CandidateItem, selected?: CandidateItem) {
+  return selected?.id === item.id && (selected.greetingDraft ?? '') === (item.greetingDraft ?? '') &&
+    !!item.deliveryReview?.revision && selected.deliveryReview?.revision === item.deliveryReview.revision
+}
+
+export function deliveryRequest(items: CandidateItem[]) {
+  return {
+    candidateIds: items.map(item => item.id),
+    expectedGreetings: Object.fromEntries(items.map(item => [item.id, item.greetingDraft ?? ''])),
+    expectedReviews: Object.fromEntries(items.map(item => [item.id, item.deliveryReview?.revision])),
+  }
 }
 
 export function scoreLabel(item: CandidateItem) {
+  if (!validScore(item.score)) return '未评分'
+  if (isClosedCandidate(item)) return item.score > 0 ? `历史 ${item.score} 分` : '不再评分'
   return item.decision === 'MATCH' || item.decision === 'SKIP_AI' ? `${item.score} 分` : '未评分'
 }
 
@@ -67,6 +136,7 @@ function sameMaterials(previous: DeliveryTrace, next: DeliveryTrace) {
 }
 
 export function transferCandidate(data: Workspace, item: CandidateItem, now: string) {
+  if (isClosedCandidate(item) && item.delivered !== 1) throw new Error('岗位已关闭，不再加入投递待办。')
   if (!Object.hasOwn(domains, item.platform) || !Number.isSafeInteger(item.id) || item.id < 1) {
     throw new Error('岗位来源或编号无效，未转入进度。')
   }

@@ -14,6 +14,15 @@ import java.time.LocalDateTime;
 @Data
 @TableName("boss_data")
 public class BossJobDataEntity {
+    // 只认平台的明确状态，不从 JD 文案、登录过期或缺少沟通按钮推断已关闭。
+    public static final java.util.List<String> CLOSED_LABELS = java.util.List.of(
+            "已关闭", "职位已关闭", "该职位已关闭", "岗位已关闭", "该岗位已关闭", "职位已下线",
+            "该职位已下线", "已下线", "职位已失效", "该职位已失效", "招聘已结束", "停止招聘", "已停止招聘");
+
+    public static boolean isClosedStatus(String status) {
+        return status != null && CLOSED_LABELS.contains(status.strip());
+    }
+
     @TableId(type = IdType.AUTO)
     private Long id;
 

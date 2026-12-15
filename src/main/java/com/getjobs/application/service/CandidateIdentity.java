@@ -22,6 +22,28 @@ final class CandidateIdentity {
 
     private CandidateIdentity() {}
 
+    /** 定向操作只认能独立定位到一个岗位的详情页，列表和搜索链接不能靠查询参数冒充详情。 */
+    static String detailKey(String platform, String url) {
+        if (!ResumeMatchService.isAllowedPlatformJobUrl(platform, url)) return null;
+        URI uri = URI.create(url.trim());
+        if (!uri.normalize().equals(uri) || uri.getPort() != -1) return null;
+        if ("boss".equals(platform) && !"www.zhipin.com".equalsIgnoreCase(uri.getHost())) return null;
+        var pattern = DETAIL_PATHS.get(platform);
+        if (pattern == null) return null;
+        var match = pattern.matcher(uri.getRawPath());
+        String id = match.find() ? match.group(1) : null;
+        if (id == null && !("51job".equals(platform) && "/pc/jobdetail".equals(uri.getRawPath()))) return null;
+        boolean parameter = false;
+        for (String part : uri.getRawQuery() == null ? new String[0] : uri.getRawQuery().split("&")) {
+            if (!part.regionMatches(true, 0, "jobId=", 0, 6)) continue;
+            String value = part.substring(6);
+            if (parameter || !value.matches("[\\w-]{1,128}") || (id != null && !id.equals(value))) return null;
+            parameter = true;
+            id = value;
+        }
+        return id == null || id.length() > 128 ? null : "id:" + id;
+    }
+
     static String key(JobMatchCandidateEntity job, String platformId) {
         String id = "boss".equals(job.getPlatform()) ? job.getEncryptId() : platformId;
         if (id != null && id.trim().matches("[\\w-]{1,128}")) return "id:" + id.trim();

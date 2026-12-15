@@ -3,6 +3,7 @@ package com.getjobs.application.controller;
 import com.getjobs.application.entity.LiepinConfigEntity;
 import com.getjobs.application.entity.LiepinOptionEntity;
 import com.getjobs.application.service.CookieService;
+import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.LiepinService;
 import com.getjobs.worker.manager.PlaywrightManager;
 import com.getjobs.worker.service.LiepinJobService;
@@ -143,20 +144,12 @@ public class LiepinController {
         if (liepinJobService.isRunning()) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "猎聘任务已在运行中，请稍候"));
         }
-        java.util.List<Long> ids = new java.util.ArrayList<>();
-        if (body != null && body.get("candidateIds") instanceof java.util.List<?> raw) {
-            for (Object o : raw) {
-                if (o instanceof Number n) ids.add(n.longValue());
-                else if (o != null) { try { ids.add(Long.parseLong(o.toString().trim())); } catch (NumberFormatException ignored) {} }
-            }
-        }
-        var candidates = resumeMatchService.findCandidatesByIds(ids).stream()
-                .filter(c -> "liepin".equalsIgnoreCase(c.getPlatform())
-                        && (c.getDelivered() == null || c.getDelivered() == 0)
-                        && com.getjobs.application.service.ResumeMatchService.isAllowedPlatformJobUrl("liepin", c.getJobUrl()))
-                .toList();
-        if (candidates.isEmpty()) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "所选猎聘岗位均已投递或缺少合法岗位链接"));
+        final java.util.List<com.getjobs.application.entity.JobMatchCandidateEntity> candidates;
+        try {
+            candidates = DeliverySelection.parse(body).resolve(resumeMatchService, "liepin");
+        } catch (IllegalArgumentException | org.springframework.dao.OptimisticLockingFailureException stale) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message",
+                    "所选岗位、门槛或投递材料已变化，请刷新核对后重新勾选"));
         }
         CompletableFuture.runAsync(() -> liepinJobService.executeSelectedDelivery(candidates, pm ->
                 log.info("[{}][selected] {}", pm.getPlatform(), pm.getMessage())));

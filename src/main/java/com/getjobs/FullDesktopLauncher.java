@@ -124,8 +124,8 @@ public final class FullDesktopLauncher {
     private static final Color SUBTLE_ROW_BG = new Color(248, 250, 252);
     private static final Color TEXT_PRIMARY = new Color(15, 23, 42);
     private static final Color TEXT_MUTED = new Color(71, 85, 105);
-    private static final Color TEAL_PRIMARY = new Color(13, 148, 136);
-    private static final Color TEAL_HOVER = new Color(15, 118, 110);
+    private static final Color TEAL_PRIMARY = new Color(15, 118, 100);
+    private static final Color TEAL_HOVER = new Color(11, 93, 81);
     private static final Color TEAL_SOFT = new Color(240, 253, 250);
     private static final Color TEAL_BORDER = new Color(153, 246, 228);
     private static final Color ORANGE_ACCENT = new Color(234, 88, 12);
@@ -202,7 +202,7 @@ public final class FullDesktopLauncher {
             int port = resolvePort();
             String accessCode = resolveAccessCode(dataDir);
             URI homeUrl = URI.create("http://127.0.0.1:" + port + "/");
-            String version = System.getProperty("getjobs.desktop.version", "2.5.3");
+            String version = System.getProperty("getjobs.desktop.version", "2.6.0");
 
             AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
             AtomicReference<ControlWindow> windowRef = new AtomicReference<>();
@@ -249,6 +249,7 @@ public final class FullDesktopLauncher {
                 boolean minimized = startMinimized;
                 SwingUtilities.invokeAndWait(() -> {
                     ControlWindow win = new ControlWindow(version, homeUrl, accessCode, dataDir, installDir, shutdown);
+                    win.installSystemTray();
                     windowRef.set(win);
                     if (minimized) {
                         win.startInTray();
@@ -579,6 +580,50 @@ public final class FullDesktopLauncher {
         } catch (Exception ignored) {}
     }
 
+    static JLabel versionBadge(String version) {
+        String caption = "全功能版 v" + version + " · GitHub 手动更新";
+        StatusPill badge = new StatusPill(caption);
+        badge.setTone(caption, new Color(255, 255, 255, 28), new Color(204, 251, 241));
+        return badge;
+    }
+
+    static List<JButton> workspaceShortcuts(Consumer<String> open) {
+        List<JButton> shortcuts = new ArrayList<>();
+        for (String[] target : new String[][]{
+                {"查看本轮结果", "/candidates?radar=ROUND"}, {"打开待核实", "/#verify"}, {"回到今天", "/#today"}}) {
+            var shortcut = new FlatButton(target[0], ButtonStyle.SECONDARY, 7, true);
+            shortcut.setEnabled(false);
+            shortcut.addActionListener(event -> open.accept(target[1]));
+            shortcuts.add(shortcut);
+        }
+        return shortcuts;
+    }
+
+    record BossAvailability(boolean preview, boolean deliver, String caption, String explanation) {}
+
+    static BossAvailability bossAvailability(Map<String, Object> risk) {
+        int cards = ((Number) risk.get("remainingCardClicks")).intValue();
+        int deliveries = ((Number) risk.get("remainingDeliveries")).intValue();
+        boolean alert = Boolean.TRUE.equals(risk.get("activeAlert"));
+        int reserve = risk.get("previewReserve") instanceof Number n ? Math.max(0, n.intValue()) : 0;
+        boolean preview = !alert && cards > reserve;
+        boolean deliver = !alert && cards > 0 && deliveries > 0;
+        String caption = "余量：详情 " + cards + " · 沟通 " + deliveries;
+        if (alert) return new BossAvailability(false, false, "需人工核实", "请先处理人工接管提醒");
+        if (!preview && cards > 0) return new BossAvailability(false, deliver, caption,
+                "预览与投递共用详情额度，已预留 " + reserve + " 次复核；可在候选岗位调整");
+        if (deliver) return new BossAvailability(true, true, caption, "预览不发消息；自动投递会按已保存的条件发起沟通");
+        long cardTime = ((Number) risk.get("cardRetryAt")).longValue();
+        long deliveryTime = ((Number) risk.get("deliveryRetryAt")).longValue();
+        String message = cards == 0 ? "详情额度已用完" : "投递额度已用完，仍可预览";
+        var format = java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
+                .withZone(java.time.ZoneId.systemDefault());
+        if (cards == 0 && cardTime > 0) message += " · 预计 " + format.format(java.time.Instant.ofEpochMilli(cardTime)) + " 可看详情";
+        if (deliveries == 0 && deliveryTime > 0) message += " · 预计 "
+                + format.format(java.time.Instant.ofEpochMilli(Math.max(cardTime, deliveryTime))) + " 可联系";
+        return new BossAvailability(preview, false, caption, message);
+    }
+
     static String readLogTail(Path logFile, int maxLines) {
         if (logFile == null || !Files.isRegularFile(logFile)) {
             return "尚未生成日志文件，服务启动后将自动写入：" + logFile;
@@ -839,6 +884,11 @@ public final class FullDesktopLauncher {
             int tx = (getWidth() - fm.stringWidth(getText())) / 2;
             int ty = (getHeight() - fm.getHeight()) / 2 + fm.getAscent();
             g2.drawString(getText(), tx, ty);
+            if (hasFocus() && isEnabled()) {
+                g2.setColor(fg);
+                g2.setStroke(new BasicStroke(1.5f));
+                g2.drawRoundRect(3, 3, getWidth() - 7, getHeight() - 7, radius, radius);
+            }
             g2.dispose();
         }
     }
@@ -1381,6 +1431,7 @@ public final class FullDesktopLauncher {
         private final FlatButton dedupToggleBtn;
 
         private final FlatButton poolBtn;
+        private final List<JButton> shortcuts;
         private final FlatButton assistantBtn;
         private final FlatButton resumeBtn;
         private final FlatButton aiBtn;
@@ -1467,11 +1518,9 @@ public final class FullDesktopLauncher {
             appTitle.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 20));
             appTitle.setForeground(Color.WHITE);
 
-            StatusPill verPill = new StatusPill("v" + version);
-            verPill.setTone("v" + version, new Color(255, 255, 255, 28), new Color(204, 251, 241));
             titleLine.add(appTitle);
             titleLine.add(Box.createHorizontalStrut(8));
-            titleLine.add(verPill);
+            titleLine.add(versionBadge(version));
 
             headerLiveLabel = new JLabel("● 正在启动本地服务与数据库（约 5 秒），请稍候…");
             headerLiveLabel.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
@@ -1485,9 +1534,9 @@ public final class FullDesktopLauncher {
 
             JPanel headerActions = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 4));
             headerActions.setOpaque(false);
-            scanAllHeaderBtn = new FlatButton("全平台抓岗", ButtonStyle.HEADER_ORANGE, 10);
+            scanAllHeaderBtn = new FlatButton("全平台预览", ButtonStyle.HEADER_GHOST, 10);
             scanAllHeaderBtn.setEnabled(false);
-            scanAllHeaderBtn.setToolTipText("依次扫描全部已登录平台并 AI 打分（绝不投递，完成后推送微信 Top 8 日报）");
+            scanAllHeaderBtn.setToolTipText("依次查看已登录平台的岗位并评分，不向招聘方发送消息");
             scanAllHeaderBtn.addActionListener(e -> startAllPlatformsScan());
             openMainBtn = new FlatButton("启动中…", ButtonStyle.HEADER_PRIMARY, 10);
             openMainBtn.setEnabled(false);
@@ -1529,7 +1578,7 @@ public final class FullDesktopLauncher {
             body.add(Box.createVerticalStrut(11));
 
             // 2.1 四大招聘平台实时状态与操作卡片（2x2 全对称，4 个平台均支持「抓岗打分」）
-            JLabel secPlatforms = sectionHeading("四大招聘平台 · 实时状态与一键操作（全平台均支持「先抓岗 AI 打分，后勾选定向投递」）");
+            JLabel secPlatforms = sectionHeading("招聘平台     预览只评分，不发消息。自动投递按已保存的条件启动；只想联系指定岗位，请选「勾选投递」。");
             body.add(secPlatforms);
             body.add(Box.createVerticalStrut(7));
 
@@ -1564,9 +1613,9 @@ public final class FullDesktopLauncher {
             resumeMetricValue = new JLabel("加载中…");
             scheduleMetricValue = new JLabel("加载中…");
             quotaMetricValue = new JLabel("加载中…");
-            metricsGrid.add(metricBlock("关联简历与路由模式", resumeMetricValue));
-            metricsGrid.add(metricBlock("每日定时定量计划", scheduleMetricValue));
-            metricsGrid.add(metricBlock("风控健康与投递额度", quotaMetricValue));
+            metricsGrid.add(metricBlock("使用的简历", resumeMetricValue));
+            metricsGrid.add(metricBlock("定时计划", scheduleMetricValue));
+            metricsGrid.add(metricBlock("投递用量 · 近一小时 / 今天", quotaMetricValue));
 
             JPanel emergencyRight = new JPanel(new FlowLayout(FlowLayout.RIGHT, 8, 3));
             emergencyRight.setOpaque(false);
@@ -1655,7 +1704,18 @@ public final class FullDesktopLauncher {
             body.add(Box.createVerticalStrut(11));
 
             // 2.3 常用快捷功能栏
-            JLabel secQuick = sectionHeading("快捷入口与本机工具（打开页面时自动复制访问码，按 Ctrl+V 秒解锁）");
+            JPanel secQuick = new JPanel();
+            secQuick.setOpaque(false);
+            secQuick.setAlignmentX(0f);
+            secQuick.setLayout(new BoxLayout(secQuick, BoxLayout.X_AXIS));
+            secQuick.add(sectionHeading("常用工具     需要解锁时，点「复制访问码」后按 Ctrl+V"));
+            secQuick.add(Box.createHorizontalGlue());
+            shortcuts = workspaceShortcuts(path -> openRoute(path, false));
+            for (var shortcut : shortcuts) {
+                secQuick.add(Box.createHorizontalStrut(6));
+                secQuick.add(shortcut);
+            }
+            clampHeight(secQuick);
             body.add(secQuick);
             body.add(Box.createVerticalStrut(7));
 
@@ -1664,11 +1724,11 @@ public final class FullDesktopLauncher {
             quickCard.setBorder(new EmptyBorder(9, 14, 9, 14));
             quickCard.setAlignmentX(0f);
 
-            poolBtn = new FlatButton("候选总池 ↗", ButtonStyle.PRIMARY);
+            poolBtn = new FlatButton("候选岗位 ↗", ButtonStyle.PRIMARY);
             poolBtn.setEnabled(false);
-            poolBtn.setToolTipText("查看跨平台候选总池、福利/红旗标签、漏斗分析与批量勾选投递");
+            poolBtn.setToolTipText("查看 HR 活跃记录、用工风险和筛选原因；可选 Jev 单岗复评");
             poolBtn.addActionListener(e -> openRoute("/candidates", true));
-            assistantBtn = new FlatButton("AI 求职助理 ↗", ButtonStyle.ORANGE);
+            assistantBtn = new FlatButton("AI 求职助理 ↗", ButtonStyle.SECONDARY);
             assistantBtn.setEnabled(false);
             assistantBtn.setToolTipText("单岗零编造改简历、HR 高情商 3 风格回复器、AI 模拟面试官");
             assistantBtn.addActionListener(e -> openRoute("/assistant", true));
@@ -1684,6 +1744,7 @@ public final class FullDesktopLauncher {
             logToggleBtn.setToolTipText("在窗口内展开/收起实时运行日志");
             logToggleBtn.addActionListener(e -> toggleLogDrawer());
             dirBtn = new FlatButton("资料目录", ButtonStyle.SECONDARY);
+            dirBtn.setToolTipText("本机资料：" + dataDir + "；个人进度和消息分类保存在原浏览器");
             dirBtn.addActionListener(e -> openDataDir());
 
             quickCard.add(poolBtn);
@@ -1756,7 +1817,7 @@ public final class FullDesktopLauncher {
             tipBar.setLayout(new BorderLayout());
             tipBar.setBorder(new EmptyBorder(8, 13, 8, 13));
             tipBar.setAlignmentX(0f);
-            feedbackLabel = new JLabel("提示：个人资料独立保存在 " + dataDir + "，升级或卸载程序均不会丢失简历与配置。");
+            feedbackLabel = new JLabel("个人资料保存在本机。点击「资料目录」查看文件；向平台发起沟通后，请核实简历是否送达。");
             feedbackLabel.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
             feedbackLabel.setForeground(new Color(17, 94, 89));
             tipBar.add(feedbackLabel, BorderLayout.CENTER);
@@ -1815,7 +1876,6 @@ public final class FullDesktopLauncher {
             frame.setSize(new Dimension(baseWindowWidth, baseWindowHeight));
             frame.setLocationRelativeTo(null);
 
-            installSystemTray();
             frame.addWindowListener(new WindowAdapter() {
                 @Override
                 public void windowClosing(WindowEvent e) {
@@ -1903,12 +1963,13 @@ public final class FullDesktopLauncher {
             this.context = ctx;
             this.backendReady = true;
             SwingUtilities.invokeLater(() -> {
-                headerLiveLabel.setText("● 本地服务已就绪 · " + homeUrl.getHost() + ":" + homeUrl.getPort() + " · 类人自然节律与合规防风控护栏已开启");
+                headerLiveLabel.setText("● 本机服务已就绪   ·   " + homeUrl.getHost() + ":" + homeUrl.getPort());
                 openMainBtn.setText("打开工作台 ↗");
                 openMainBtn.setEnabled(true);
                 uninstallBtn.setEnabled(Files.isRegularFile(installDir.resolve("app/.package")));
                 scanAllHeaderBtn.setEnabled(true);
                 poolBtn.setEnabled(true);
+                shortcuts.forEach(button -> button.setEnabled(true));
                 assistantBtn.setEnabled(true);
                 resumeBtn.setEnabled(true);
                 aiBtn.setEnabled(true);
@@ -2001,6 +2062,8 @@ public final class FullDesktopLauncher {
             private final StatusPill statusPill;
             private final FlatButton configBtn;
             private final FlatButton scanBtn;
+            private final FlatButton selectBtn;
+            private final JLabel capacity = new JLabel();
             private final FlatButton actionBtn;
             private boolean loggedIn = false;
             private boolean running = false;
@@ -2021,23 +2084,34 @@ public final class FullDesktopLauncher {
                 statusPill = new StatusPill("● 等待启动…");
                 statusPill.setTone("● 等待启动…", STATUS_BLUE_BG, STATUS_BLUE_FG);
                 top.add(nameLbl, BorderLayout.WEST);
+                capacity.setFont(new Font("Microsoft YaHei UI", Font.PLAIN, 12));
+                capacity.setForeground(TEXT_MUTED);
+                capacity.setHorizontalAlignment(JLabel.CENTER);
+                top.add(capacity, BorderLayout.CENTER);
                 top.add(statusPill, BorderLayout.EAST);
 
                 JPanel actions = new JPanel();
                 actions.setLayout(new BoxLayout(actions, BoxLayout.X_AXIS));
                 actions.setOpaque(false);
 
-                configBtn = new FlatButton("配置页 ↗", ButtonStyle.SECONDARY, 8);
+                configBtn = new FlatButton("设置 ↗", ButtonStyle.SECONDARY, 8);
                 configBtn.setEnabled(false);
                 configBtn.addActionListener(e -> openRoute(route, true));
                 actions.add(configBtn);
                 actions.add(Box.createHorizontalStrut(8));
 
-                scanBtn = new FlatButton("抓岗打分", ButtonStyle.ORANGE, 8);
+                scanBtn = new FlatButton("抓岗预览", ButtonStyle.SECONDARY, 8);
                 scanBtn.setEnabled(false);
                 scanBtn.setToolTipText("仅抓取 " + title + " 岗位并 AI 评分（不投递），完成后在候选总池勾选投递");
                 scanBtn.addActionListener(e -> startPlatformScan(key, title));
                 actions.add(scanBtn);
+                actions.add(Box.createHorizontalStrut(8));
+
+                selectBtn = new FlatButton("勾选投递 ↗", ButtonStyle.SECONDARY, 8);
+                selectBtn.setEnabled(false);
+                selectBtn.setToolTipText("打开该平台候选列表，核对后手动勾选；打开列表不会投递");
+                selectBtn.addActionListener(e -> openRoute("/candidates?platform=" + key, true));
+                actions.add(selectBtn);
                 actions.add(Box.createHorizontalStrut(8));
 
                 actionBtn = new FlatButton("等待启动…", ButtonStyle.SECONDARY, 8);
@@ -2052,6 +2126,18 @@ public final class FullDesktopLauncher {
 
             void setConfigEnabled(boolean enabled) {
                 configBtn.setEnabled(enabled);
+                selectBtn.setEnabled(enabled);
+            }
+
+            void applyBossCapacity(BossAvailability state) {
+                capacity.setText(state.caption());
+                capacity.setToolTipText(state.explanation());
+                capacity.setForeground(state.deliver() ? TEXT_MUTED : STATUS_ORANGE_FG);
+                if (running || !loggedIn) return;
+                if (!state.preview()) scanBtn.setEnabled(false);
+                if (!state.deliver()) actionBtn.setEnabled(false);
+                scanBtn.setToolTipText(state.preview() ? "只查看岗位并评分，不发送消息" : state.explanation());
+                if (!state.deliver()) actionBtn.setToolTipText(state.explanation());
             }
 
             void updateState(
@@ -2093,10 +2179,10 @@ public final class FullDesktopLauncher {
                         actionBtn.setToolTipText("另一平台或队列正在使用受控浏览器，请先点击「停止」再切换");
                         scanBtn.setEnabled(false);
                     } else {
-                        actionBtn.setText("开始投递");
+                        actionBtn.setText("自动投递");
                         actionBtn.setButtonStyle(ButtonStyle.PRIMARY);
                         actionBtn.setEnabled(true);
-                        actionBtn.setToolTipText("一键启动自动投递（外包拦截 + 跨平台去重 + AI 匹配护栏）");
+                        actionBtn.setToolTipText("按已保存的筛选条件和投递设置运行，会向招聘方发起操作");
                         scanBtn.setEnabled(true);
                     }
                 } else {
@@ -2224,17 +2310,19 @@ public final class FullDesktopLauncher {
                 Map<String, Object> sched = schedSvc.getStatusMap();
                 boolean enabled = Boolean.TRUE.equals(sched.get("enabled"));
                 String timesText = String.valueOf(sched.getOrDefault("timesText", "09:30"));
-                String modeStr = "deliver".equals(sched.get("mode")) ? "定量投递" : "抓岗打分";
+                String modeStr = "deliver".equals(sched.get("mode")) ? "自动投递" : "仅预览";
                 int todayCount = (sched.get("todayDeliveredCount") instanceof Number n) ? n.intValue() : 0;
                 int dailyLimit = (sched.get("dailyLimit") instanceof Number n) ? n.intValue() : 15;
                 int pendingHigh = (prof.get("pendingHighScoreCount") instanceof Number n) ? n.intValue() : 0;
-                String schedText = enabled ? (timesText + " · " + modeStr) : "未开启（可一键启用）";
+                String schedText = enabled ? (timesText + " · " + modeStr) : "未开启 · " + modeStr;
 
                 AccountRiskService riskSvc = ctx.getBean(AccountRiskService.class);
                 int hourlyLimit = DeliverySafetyGuard.PacePreset.parse(pace).maxPerHour;
                 Map<String, Object> risk = riskSvc.buildStatusSnapshot(todayCount, dailyLimit, hourlyLimit, pendingHigh, pace);
                 String healthLevel = String.valueOf(risk.getOrDefault("healthLevel", "healthy"));
-                String healthLabel = String.valueOf(risk.getOrDefault("healthLabel", "风控健康"));
+                risk.put("previewReserve", prof.getOrDefault("previewReserve", 0));
+                BossAvailability availability = bossAvailability(risk);
+                var lastBossRun = bossSvc.lastRun();
                 int hourlyCount = (risk.get("hourlyCount") instanceof Number n) ? n.intValue() : 0;
                 boolean hasAlert = Boolean.TRUE.equals(risk.get("activeAlert"));
                 long alertId = (risk.get("alertId") instanceof Number n) ? n.longValue() : 0L;
@@ -2242,7 +2330,7 @@ public final class FullDesktopLauncher {
                 String alertReason = String.valueOf(risk.getOrDefault("alertReason", ""));
                 String alertAt = String.valueOf(risk.getOrDefault("alertAt", ""));
 
-                String quotaText = healthLabel + " · 时" + hourlyCount + "/" + hourlyLimit + " · 日" + todayCount + "/" + dailyLimit;
+                String quotaText = hourlyCount + " / " + hourlyLimit + "     ·     " + todayCount + " / " + dailyLimit;
 
                 final String finalPendingKey = pendingKey;
                 final String finalPendingLbl = pendingLbl;
@@ -2256,6 +2344,7 @@ public final class FullDesktopLauncher {
                     boolean busyLock = anyRun || finalPendingKey != null;
                     bossCard.updateState(bReady, warming, bLogin, bRun, busyLock && !bRun,
                             "boss".equals(finalPendingKey) ? finalPendingLbl : null);
+                    bossCard.applyBossCapacity(availability);
                     liepinCard.updateState(lReady, warming, lLogin, lRun, busyLock && !lRun,
                             "liepin".equals(finalPendingKey) ? finalPendingLbl : null);
                     job51Card.updateState(jReady, warming, jLogin, jRun, busyLock && !jRun,
@@ -2263,7 +2352,8 @@ public final class FullDesktopLauncher {
                     zhilianCard.updateState(zReady, warming, zLogin, zRun, busyLock && !zRun,
                             "zhilian".equals(finalPendingKey) ? finalPendingLbl : null);
 
-                    scanAllHeaderBtn.setEnabled(!busyLock && !warming && anyLoggedIn);
+                    scanAllHeaderBtn.setEnabled(!busyLock && !warming && anyLoggedIn
+                            && (availability.preview() || lLogin || jLogin || zLogin));
                     stopAllBtn.setEnabled(anyRun && !"ALL_STOP".equals(finalPendingKey));
                     stopAllBtn.setText("ALL_STOP".equals(finalPendingKey) ? "停止中…" : "全部停止");
 
@@ -2275,7 +2365,8 @@ public final class FullDesktopLauncher {
                     quotaMetricValue.setForeground("alert".equals(healthLevel) ? DANGER_RED
                             : ("caution".equals(healthLevel) ? ORANGE_ACCENT : STATUS_GREEN_FG));
                     quotaMetricValue.setToolTipText(String.valueOf(risk.getOrDefault("healthSummary", "")));
-                    poolBtn.setText(pendingHigh > 0 ? ("候选总池 (" + pendingHigh + ") ↗") : "候选总池 ↗");
+                    poolBtn.setText(pendingHigh > 0 ? ("候选岗位 (" + pendingHigh + ") ↗") : "候选岗位 ↗");
+                    progressTextLabel.setToolTipText(lastBossRun == null ? null : lastBossRun.summary());
 
                     toggleScheduleBtn.setText(enabled ? "暂停定时" : "开启定时");
                     toggleScheduleBtn.setButtonStyle(enabled ? ButtonStyle.SECONDARY : ButtonStyle.PRIMARY);
@@ -2317,12 +2408,19 @@ public final class FullDesktopLauncher {
                                 "浏览器引擎预热提醒：" + initErr + "（点击平台操作时会自动重试）",
                                 false, 0);
                     } else {
-                        String readyMsg = pendingHigh > 0
-                                ? ("● 全部就绪：待投高分候选 " + pendingHigh + " 个，可进「候选总池」勾选投递或「AI 求职助理」改简历/模拟面试。")
-                                : "● 全部就绪：四平台均支持「抓岗打分」与「全平台一键巡航」，合规防风控护栏与跨平台去重已生效。";
-                        setBannerState(STATUS_GREEN_BG, new Color(134, 239, 172), STATUS_GREEN_FG,
-                                readyMsg,
-                                false, 100);
+                        String readyMsg = pendingHigh > 0 ? "有 " + pendingHigh + " 个达标候选，打开「候选岗位」核对后勾选投递。"
+                                : "先登录招聘平台，再用「抓岗预览」查看岗位。预览不会发出消息。";
+                        if (!availability.deliver()) {
+                            setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
+                                    "BOSS · " + availability.explanation(), false, 0);
+                        } else if (lastBossRun != null) {
+                            String summary = "上次 BOSS " + lastBossRun.brief();
+                            boolean paused = lastBossRun.stopReason() != null;
+                            setBannerState(paused ? STATUS_ORANGE_BG : TEAL_SOFT, paused ? new Color(253, 186, 116) : TEAL_BORDER,
+                                    paused ? STATUS_ORANGE_FG : TEAL_HOVER, summary, false, 100);
+                        } else {
+                            setBannerState(TEAL_SOFT, TEAL_BORDER, TEAL_HOVER, readyMsg, false, 100);
+                        }
                         if (!browserWarmupDoneNotified) {
                             browserWarmupDoneNotified = true;
                             if (frame.isVisible()) {
@@ -2331,7 +2429,10 @@ public final class FullDesktopLauncher {
                         }
                     }
                 });
-            } catch (Exception ignored) {
+            } catch (Exception failure) {
+                SwingUtilities.invokeLater(() -> {
+                    if (!shuttingDownUi) setFeedback("状态刷新失败，显示上一次结果。请检查本机服务后重试。");
+                });
             } finally {
                 refreshInFlight.set(false);
             }
@@ -2399,8 +2500,8 @@ public final class FullDesktopLauncher {
             pendingActionPlatform = "ALL_SCAN";
             pendingActionLabel = "启动全平台抓岗…";
             setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
-                    "正在启动全平台顺序抓岗打分（绝不投递，完成后自动推送微信 Top 8 日报）…", true, -1);
-            setFeedback("已启动全平台一键抓岗，可点击下方「实时日志」或「候选总池与漏斗 ↗」查看实时结果。");
+                    "正在按顺序抓岗预览。仅评分，不向招聘方发消息。", true, -1);
+            setFeedback("可点击「实时日志」或「候选岗位」查看运行结果。");
             actionExecutor.execute(() -> {
                 boolean started = ctx.getBean(ScheduledDeliveryService.class).startQueueRun(
                         "scan",
@@ -2419,6 +2520,20 @@ public final class FullDesktopLauncher {
             });
         }
 
+        private void startBossTask(ConfigurableApplicationContext ctx, boolean preview, Consumer<JobProgressMessage> callback) {
+            try {
+                if (!ctx.getBean(BossJobService.class).startAsync(preview, preview ? 20 : null, null, callback)) {
+                    setFeedback("已有 BOSS 任务或工作台正在退出，本次未启动。");
+                }
+            } catch (RuntimeException failure) {
+                setFeedback("BOSS 任务未能启动，请检查本机服务后重试。");
+            } finally {
+                pendingActionPlatform = null;
+                pendingActionLabel = null;
+                refreshLiveState();
+            }
+        }
+
         private void startPlatformScan(String key, String label) {
             ConfigurableApplicationContext ctx = this.context;
             if (ctx == null || !backendReady || pendingActionPlatform != null) return;
@@ -2428,10 +2543,13 @@ public final class FullDesktopLauncher {
                     "正在启动 " + label + " 抓岗与 AI 打分（仅预览不投递），期间请勿重复点击…", true, -1);
             setFeedback("正在启动 " + label + " 抓岗打分，完成后可在「候选总池与漏斗 ↗」或平台页勾选投递。");
             Consumer<JobProgressMessage> cb = msg -> SwingUtilities.invokeLater(() -> setFeedback("[" + label + " 抓岗] " + msg.getMessage()));
+            if ("boss".equals(key)) {
+                startBossTask(ctx, true, cb);
+                return;
+            }
             CompletableFuture.runAsync(() -> {
                 try {
                     switch (key) {
-                        case "boss" -> ctx.getBean(BossJobService.class).executeDeliveryWithOptions(true, null, 20, cb);
                         case "liepin" -> ctx.getBean(LiepinJobService.class).executeScan(20, cb);
                         case "51job" -> ctx.getBean(Job51JobService.class).executeScan(20, cb);
                         case "zhilian" -> ctx.getBean(ZhilianJobService.class).executeScan(20, cb);
@@ -2454,13 +2572,16 @@ public final class FullDesktopLauncher {
             pendingActionPlatform = key;
             pendingActionLabel = "启动中…";
             setBannerState(STATUS_ORANGE_BG, new Color(253, 186, 116), STATUS_ORANGE_FG,
-                    "正在启动 " + label + " 自动投递（外包拦截 + 跨平台去重 + AI 门槛），请稍候…", true, -1);
+                    "正在按已保存的条件启动 " + label + " 自动投递，请稍候…", true, -1);
             setFeedback("正在启动 " + label + " 自动投递，其他平台已自动锁定防冲突。");
             Consumer<JobProgressMessage> cb = msg -> SwingUtilities.invokeLater(() -> setFeedback("[" + label + "] " + msg.getMessage()));
+            if ("boss".equals(key)) {
+                startBossTask(ctx, false, cb);
+                return;
+            }
             CompletableFuture.runAsync(() -> {
                 try {
                     switch (key) {
-                        case "boss" -> ctx.getBean(BossJobService.class).executeDelivery(cb);
                         case "liepin" -> ctx.getBean(LiepinJobService.class).executeDelivery(cb);
                         case "51job" -> ctx.getBean(Job51JobService.class).executeDelivery(cb);
                         case "zhilian" -> ctx.getBean(ZhilianJobService.class).executeDelivery(cb);
@@ -2616,6 +2737,7 @@ public final class FullDesktopLauncher {
 
         private void setFeedback(String text) {
             feedbackLabel.setText(text);
+            feedbackLabel.setToolTipText(text);
         }
 
         private void updateTrayIconTone(String tone) {

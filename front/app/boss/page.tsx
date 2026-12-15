@@ -6,7 +6,7 @@ import { useState, useEffect, useRef, useCallback } from 'react'
 import Image from 'next/image'
 import { createSSEWithBackoff } from '@/lib/sse'
 import { createPortal } from 'react-dom'
-import { BiBriefcase, BiSave, BiSearch, BiMoney, BiBuilding, BiTrash, BiPlus, BiPlay, BiStop, BiLogOut, BiImage, BiUpload, BiZoomIn, BiX } from 'react-icons/bi'
+import { BiBriefcase, BiSave, BiSearch, BiMoney, BiBuilding, BiTrash, BiPlus, BiLogOut, BiImage, BiUpload, BiZoomIn, BiX } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -15,6 +15,7 @@ import { Select } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
+import type { BossQuota, BossReport } from '@/app/components/BossStatus'
 import AnalysisContent from '@/app/boss/analysis/AnalysisContent'
 import { API_BASE } from '@/lib/api'
 
@@ -131,6 +132,12 @@ export default function BossPage() {
   const [isLoggedIn, setIsLoggedIn] = useState(false)
   const [isDelivering, setIsDelivering] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
+  const [quota, setQuota] = useState<BossQuota | null>(null)
+  const [lastRun, setLastRun] = useState<BossReport>()
+  const [runMessage, setRunMessage] = useState('')
+  const [dirty, setDirty] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const statusRevision = useRef(0)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   // title 可选：这个弹框既用于保存结果，也用于投递启动失败等提示
@@ -166,14 +173,27 @@ export default function BossPage() {
   }, [showResumePreview])
 
   const syncDeliveryStatus = useCallback(async () => {
+    const version = ++statusRevision.current
+    void fetch('/api/risk/status', { cache: 'no-store' })
+      .then(response => response.ok ? response.json() : null)
+      .then(value => { if (version === statusRevision.current) setQuota(value?.data ?? null) })
+      .catch(() => { if (version === statusRevision.current) setQuota(null) })
     try {
       const response = await fetch(`${API_BASE}/api/boss/status`, { cache: 'no-store' })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json()
+      if (version !== statusRevision.current) return
       if (typeof data?.isRunning === 'boolean') {
         setIsDelivering(data.isRunning)
+        if (typeof data.isLoggedIn === 'boolean') {
+          setIsLoggedIn(data.isLoggedIn)
+          setCheckingLogin(false)
+        }
+        setLastRun(data.lastRun)
+        if (!data.isRunning && data.lastRun) setRunMessage('')
       }
     } catch (error) {
+      if (version === statusRevision.current) setRunMessage('运行状态暂时无法刷新，已保留上次状态，请勿重复启动。')
       console.warn('[Boss] 投递状态刷新失败，保留上次状态', error)
     }
   }, [])
@@ -245,10 +265,23 @@ export default function BossPage() {
     return () => window.clearInterval(timer)
   }, [isDelivering, syncDeliveryStatus])
 
-  const fetchAllData = useCallback(async () => {
+  useEffect(() => {
+    const next = Math.min(...[quota?.cardRetryAt, quota?.deliveryRetryAt].filter((time): time is number => !!time && time > Date.now()))
+    if (!Number.isFinite(next) || isDelivering) return
+    const timer = window.setTimeout(() => void syncDeliveryStatus(), next - Date.now() + 500)
+    return () => window.clearTimeout(timer)
+  }, [quota, isDelivering, syncDeliveryStatus])
+
+  const fetchAllData = useCallback(async (blacklistOnly = false) => {
     try {
       const response = await fetch(`${API_BASE}/api/boss/config`)
+      if (!response.ok) throw new Error('配置暂不可用')
       const data = await response.json()
+      if (blacklistOnly) {
+        if (Array.isArray(data.blacklist)) setBlacklist(data.blacklist.map((item: BlacklistItem) =>
+          ({ ...item, type: item.type === 'boss' ? 'company' : item.type })))
+        return
+      }
 
       const fetchedResumeImage: ResumeImageInfo = data.resumeImage?.exists
         ? data.resumeImage
@@ -414,6 +447,7 @@ export default function BossPage() {
         setBlacklist(normalizedBlacklist)
       }
     } catch (error) {
+      setRunMessage('BOSS 配置读取失败，请检查本机服务后刷新。')
       console.error('Failed to fetch data:', error)
     } finally {
       setLoading(false)
@@ -431,6 +465,8 @@ export default function BossPage() {
   }
 
   const handleSave = async (silent: boolean = false, overrides?: Partial<BossConfig>) => {
+    if (saving) return
+    setSaving(true)
     try {
       // 组装要保存的负载：多选使用括号列表
       const payload: BossConfig = {
@@ -455,16 +491,17 @@ export default function BossPage() {
       })
 
       if (response.ok) {
+        setDirty(false)
         // 统一保存 Cookie（Boss）
+        let cookiesSaved = false
         try {
-          await fetch(`${API_BASE}/api/cookie/save?platform=boss`, { method: 'POST' })
+          cookiesSaved = (await fetch(`${API_BASE}/api/cookie/save?platform=boss`, { method: 'POST' })).ok
         } catch (e) {
           console.warn('保存 Cookie 失败（Boss）:', e)
         }
 
-        fetchAllData()
         if (!silent) {
-          setSaveResult({ success: true, message: '保存成功，配置与Cookie已更新。' })
+          setSaveResult({ success: true, message: cookiesSaved ? '配置已保存。' : '配置已保存，但登录状态未能保存，请检查平台登录。' })
           setShowSaveDialog(true)
         }
       } else {
@@ -482,6 +519,8 @@ export default function BossPage() {
         setSaveResult({ success: false, message: '保存失败：网络或服务异常。' })
         setShowSaveDialog(true)
       }
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -563,7 +602,7 @@ export default function BossPage() {
 
       if (response.ok) {
         setNewBlacklistKeyword('')
-        fetchAllData()
+        void fetchAllData(true)
       } else {
         // 添加失败：不弹框
         console.warn('添加黑名单失败：后端返回非 2xx 状态')
@@ -581,7 +620,7 @@ export default function BossPage() {
       })
 
       if (response.ok) {
-        fetchAllData()
+        void fetchAllData(true)
       } else {
         // 删除失败：不弹框
         console.warn('删除黑名单失败：后端返回非 2xx 状态')
@@ -593,7 +632,9 @@ export default function BossPage() {
   }
 
   const handleStartDelivery = async () => {
+    if (dirty || saving || isDelivering) return
     try {
+      statusRevision.current++
       setIsDelivering(true)
       const response = await fetch(`${API_BASE}/api/boss/start`, {
         method: 'POST',
@@ -601,7 +642,7 @@ export default function BossPage() {
       const data = await response.json()
 
       if (data.success) {
-        // 启动成功：不弹框，进度通过 SSE 推送
+        setRunMessage('自动投递请求已受理，正在等待运行结果。')
       } else if (data.status === 'running') {
         setIsDelivering(true)
       } else {
@@ -633,17 +674,15 @@ export default function BossPage() {
       const data = await response.json()
 
       if (data.success) {
-        // 停止成功：不弹框
-        setIsDelivering(false)
+        setRunMessage('已请求停止，正在等待本轮退出。')
+        void syncDeliveryStatus()
       } else {
-        // 停止失败：也要将状态设置为未投递（因为可能任务已经结束）
-        console.warn('停止失败：', data.message)
-        setIsDelivering(false)
+        setRunMessage(data.message || '未能确认任务已停止，请刷新状态。')
+        void syncDeliveryStatus()
       }
     } catch (error) {
       console.error('Failed to stop delivery:', error)
-      // 停止失败：也要将状态设置为未投递
-      setIsDelivering(false)
+      setRunMessage('停止请求未获确认，请刷新运行状态。')
     }
   }
 
@@ -677,34 +716,17 @@ export default function BossPage() {
     <div className="space-y-6">
       <PageHeader
         icon={<BiBriefcase className="text-2xl" />}
-        title="Boss直聘配置"
-        subtitle="配置Boss直聘平台的求职参数"
+        title="BOSS 直聘"
+        subtitle={checkingLogin ? '正在检查登录状态…' : isLoggedIn ? '查看剩余额度，选择预览或发起沟通。' : '请先在浏览器登录 BOSS，登录后会自动更新状态。'}
         iconClass="text-white"
         accentBgClass="bg-teal-500"
         actions={
-          <div className="flex items-center gap-2">
-            {checkingLogin ? (
-              <Button size="sm" disabled className="rounded-full bg-gray-300 text-gray-600 cursor-not-allowed px-4 shadow">
-                <BiPlay className="mr-1" /> 检查登录中...
-              </Button>
-            ) : !isLoggedIn ? (
-              <Button size="sm" disabled className="rounded-full bg-gray-300 text-gray-600 cursor-not-allowed px-4 shadow">
-                <BiPlay className="mr-1" /> 请先登录Boss
-              </Button>
-            ) : isDelivering ? (
-              <Button onClick={handleStopDelivery} size="sm" className="rounded-full bg-gradient-to-r from-red-500 to-rose-600 hover:from-red-600 hover:to-rose-700 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
-                <BiStop className="mr-1" /> 停止投递
-              </Button>
-            ) : (
-              <Button onClick={handleStartDelivery} size="sm" className="rounded-full bg-gradient-to-r from-teal-500 to-green-500 hover:from-teal-600 hover:to-green-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
-                <BiPlay className="mr-1" /> 开始投递
-              </Button>
-            )}
-            <Button onClick={() => setShowLogoutDialog(true)} size="sm" className="rounded-full bg-gradient-to-r from-red-500 to-pink-500 hover:from-red-600 hover:to-pink-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
-              <BiLogOut className="mr-1" /> 退出登录
+          <div className="flex flex-wrap items-center gap-2">
+            <Button onClick={() => setShowLogoutDialog(true)} size="sm" variant="ghost" disabled={!isLoggedIn || isDelivering}>
+              <BiLogOut className="mr-1" />退出登录
             </Button>
-            <Button onClick={() => handleSave(false)} size="sm" className="rounded-full bg-gradient-to-r from-blue-500 to-indigo-500 hover:from-blue-600 hover:to-indigo-600 text-white px-4 shadow-lg hover:shadow-xl transition-all duration-300 hover:scale-105">
-              <BiSave className="mr-1" /> 保存配置
+            <Button onClick={() => handleSave(false)} size="sm" disabled={saving}>
+              <BiSave className="mr-1" />{saving ? '保存中…' : '保存配置'}
             </Button>
           </div>
         }
@@ -721,27 +743,14 @@ export default function BossPage() {
             platform="boss"
             isLoggedIn={isLoggedIn}
             isDelivering={isDelivering}
-            onConfigUpdated={() => void fetchAllData()}
-            onDeliveryStateChange={() => void syncDeliveryStatus()}
+            onDeliveryStateChange={() => { statusRevision.current++; setIsDelivering(true) }}
+            boss={{ quota, lastRun, dirty: dirty || saving, debugging: config.debugger === 1,
+              start: handleStartDelivery, stop: handleStopDelivery, refresh: syncDeliveryStatus }}
           />
-          {/* 平台说明 */}
-          <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
-            <CardHeader>
-              <CardTitle className="flex items-center gap-2">
-                <BiBriefcase className="text-primary" />
-                Boss直聘平台说明
-              </CardTitle>
-              <CardDescription>登录与投递操作提示</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <div className="space-y-4">
-                <p className="text-sm text-muted-foreground">请在浏览器标签页中登录 Boss 直聘平台，登录成功后系统会自动检测登录状态。</p>
-                <p className="text-sm text-muted-foreground">登录成功后，点击“开始投递”按钮启动自动投递任务。</p>
-                <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
-              </div>
-            </CardContent>
-          </Card>
-
+          {runMessage && <p role="status" className="text-sm text-muted-foreground">{runMessage}</p>}
+          <fieldset disabled={saving} className="min-w-0 space-y-5" onChangeCapture={event => {
+            if (!(event.target instanceof HTMLInputElement && event.target.type === 'file')) setDirty(true)
+          }}>
           {/* 投递行为 */}
           <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
             <CardHeader>
@@ -753,6 +762,13 @@ export default function BossPage() {
             </CardHeader>
             <CardContent>
               <div className="space-y-4">
+                <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
+                  <label className="flex items-center gap-2"><input type="checkbox" className="size-4 accent-primary"
+                    checked={config.enableAi === 1} onChange={e => setConfig({ ...config, enableAi: e.target.checked ? 1 : 0 })} />自动投递前用 AI 评分</label>
+                  <label className="flex items-center gap-2"><input type="checkbox" className="size-4 accent-primary"
+                    checked={config.debugger === 1} onChange={e => setConfig({ ...config, debugger: e.target.checked ? 1 : 0 })} />调试模式（只预览）</label>
+                </div>
+                {config.enableAi !== 1 && <p className="text-sm text-amber-800 dark:text-amber-300">自动投递未开启 AI 门槛，只按平台与本机规则筛选。抓岗预览仍会按配置请求匹配评分。</p>}
                 <div className="space-y-2 rounded-lg border bg-muted/20 p-4">
                   <Label htmlFor="sayHi">自定义打招呼语</Label>
                   <textarea
@@ -778,7 +794,7 @@ export default function BossPage() {
                     role="switch"
                     aria-checked={config.allowRepeatChat === 1}
                     aria-label="向已沟通 Boss 再次发送消息"
-                    onClick={() => setConfig(prev => ({ ...prev, allowRepeatChat: prev.allowRepeatChat === 1 ? 0 : 1 }))}
+                        onClick={() => { setDirty(true); setConfig(prev => ({ ...prev, allowRepeatChat: prev.allowRepeatChat === 1 ? 0 : 1 })) }}
                     className={`relative inline-flex h-7 w-12 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 ${config.allowRepeatChat === 1 ? 'bg-primary' : 'bg-muted-foreground/40'}`}
                   >
                     <span aria-hidden="true" className={`pointer-events-none block h-5 w-5 rounded-full bg-background shadow-lg ring-0 transition-transform ${config.allowRepeatChat === 1 ? 'translate-x-5' : 'translate-x-0.5'}`} />
@@ -879,7 +895,7 @@ export default function BossPage() {
                     disabled={!resumeImage.exists}
                     aria-checked={config.sendImgResume === 1}
                     aria-label="自动发送图片简历"
-                    onClick={() => setConfig({ ...config, sendImgResume: config.sendImgResume === 1 ? 0 : 1 })}
+                      onClick={() => { setDirty(true); setConfig({ ...config, sendImgResume: config.sendImgResume === 1 ? 0 : 1 }) }}
                     className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 ${
                       config.sendImgResume === 1 ? 'bg-primary' : 'bg-muted-foreground/40'
                     } ${resumeImage.exists ? 'cursor-pointer' : 'cursor-not-allowed opacity-50'}`}
@@ -955,7 +971,7 @@ export default function BossPage() {
                 <MultiSelect
                   options={options.industry}
                   selected={selectedIndustry}
-                    onChange={setSelectedIndustry}
+                  onChange={values => { setDirty(true); setSelectedIndustry(values) }}
                     placeholder="选择公司行业"
                   />
                   <p className="text-xs text-muted-foreground">可多选</p>
@@ -994,7 +1010,7 @@ export default function BossPage() {
                 <MultiSelect
                   options={options.salary}
                   selected={selectedSalary}
-                  onChange={setSelectedSalary}
+                  onChange={values => { setDirty(true); setSelectedSalary(values) }}
                   placeholder="选择薪资待遇"
                 />
                 <p className="text-xs text-muted-foreground">选项来源：字典表 type=salary（可多选）</p>
@@ -1004,7 +1020,7 @@ export default function BossPage() {
                 <MultiSelect
                   options={options.experience}
                   selected={selectedExperience}
-                  onChange={setSelectedExperience}
+                  onChange={values => { setDirty(true); setSelectedExperience(values) }}
                   placeholder="选择工作经验"
                 />
               </div>
@@ -1028,7 +1044,7 @@ export default function BossPage() {
                 <MultiSelect
                   options={options.degree}
                   selected={selectedDegree}
-                  onChange={setSelectedDegree}
+                  onChange={values => { setDirty(true); setSelectedDegree(values) }}
                   placeholder="选择学历要求"
                 />
               </div>
@@ -1038,7 +1054,7 @@ export default function BossPage() {
                 <MultiSelect
                   options={options.scale}
                   selected={selectedScale}
-                  onChange={setSelectedScale}
+                  onChange={values => { setDirty(true); setSelectedScale(values) }}
                   placeholder="选择公司规模"
                 />
               </div>
@@ -1048,7 +1064,7 @@ export default function BossPage() {
                 <MultiSelect
                   options={options.stage}
                   selected={selectedStage}
-                  onChange={setSelectedStage}
+                  onChange={values => { setDirty(true); setSelectedStage(values) }}
                   placeholder="选择融资阶段"
                 />
               </div>
@@ -1056,6 +1072,7 @@ export default function BossPage() {
           </CardContent>
         </Card>
 
+          </fieldset>
         {/* 黑名单管理 */}
         <Card className="animate-in fade-in slide-in-from-bottom-8 duration-700">
           <CardHeader>

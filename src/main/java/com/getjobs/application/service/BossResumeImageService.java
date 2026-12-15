@@ -72,6 +72,21 @@ public class BossResumeImageService {
         return findCurrentImagePath();
     }
 
+    /** 定向操作使用核对过的同一份字节，不能在校验后再按文件名打开一次。 */
+    public synchronized Optional<ImageSnapshot> snapshot() throws IOException {
+        var current = getCurrentImagePath();
+        if (current.isEmpty()) return Optional.empty();
+        var info = toInfo(current.get());
+        if (info.size() <= 0 || info.size() > MAX_FILE_SIZE) throw new IOException("图片大小无效");
+        try (var input = Files.newInputStream(current.get())) {
+            byte[] bytes = input.readNBytes((int) MAX_FILE_SIZE + 1);
+            if (bytes.length != info.size()) throw new IOException("图片已变化，请重新核对");
+            return Optional.of(new ImageSnapshot(info.fileName(), info.contentType(), bytes, DeliverySelection.digest(bytes)));
+        }
+    }
+
+    public record ImageSnapshot(String name, String contentType, byte[] bytes, String digest) {}
+
     public Map<String, Object> getMetadata() {
         return getCurrentImage()
                 .map(info -> Map.<String, Object>of(

@@ -109,6 +109,13 @@ public final class ResumeAdviceIntegration {
                             "source", "manual", "sourceApplied", false)))), "new version accepted by B4");
             check("PREPARED".equals(trial.path("run").path("state").asText())
                     && trial.path("run").path("startedAt").isNull(), "new round is still just a preview");
+            for (String terms : List.of("处理 1,200 单、ERP", "未掌握 Java、ERP", "没有参与：SQL、ERP", "未接触过 SQL 或 ERP、Java")) {
+                var protectedVersion = status(201, send(browser, origin, RESUMES + source + "/versions",
+                        Map.of("confirmed", true, "label", "边界核对", "fields", Map.of("skills", terms))), "protected base");
+                var guarded = status(200, send(browser, origin, PREVIEW,
+                        input(source, protectedVersion.path("id").asText(), "ERP\nJava")), "ambiguous scope compared");
+                check(guarded.path("changes").isEmpty(), "numbers, units and negated skill scopes must stay intact");
+            }
         }
         try (var app = open(database, code)) {
             HttpClient browser = client();

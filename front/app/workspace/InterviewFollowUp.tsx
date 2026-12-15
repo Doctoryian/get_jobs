@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { ACTION_CHANNELS, INTERVIEW_LIMITS, INTERVIEW_STATES, manualActionKey, saveInterview, setInterviewApplication,
   type InterviewDraft, type InterviewRound, type InterviewState, type InterviewTask, type Job, type interviewAgenda } from '@/lib/workspace'
 import { AreaField, Message, SelectField, TextField, errorText, todayName, uuid, type Desk } from './ui'
+import { StoryEditor } from './InterviewStories'
 
 const appointment = ({ date, time }: { date: string; time: string }) => time ? `${date} ${time}` : date
 
@@ -118,6 +119,7 @@ export function InterviewRounds({ job, desk }: { job: Job; desk: Desk }) {
             <summary>改期历史 · {round.reschedules.length} 次</summary>
             <p className="ws-muted">原安排：{round.reschedules.map(appointment).join(' → ')}</p>
           </details>}
+          <StoryEditor desk={desk} jobId={job.id} round={round} />
         </li>
       })}
     </ul>}

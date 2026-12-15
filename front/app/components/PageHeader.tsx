@@ -29,7 +29,7 @@ export default function PageHeader({
 }: {
   icon: ReactNode
   title: string
-  subtitle?: string
+  subtitle?: ReactNode
   workspaceSection?: string
   iconClass?: string
   accentBgClass?: string

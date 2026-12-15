@@ -16,6 +16,7 @@ import {
 import { ApplicationSignalPill, FitPill } from './JobRadar'
 import { ResumePreviewContent } from './CareerMaterials'
 import { InterviewReminders, InterviewRounds } from './InterviewFollowUp'
+import { StoryLibrary } from './InterviewStories'
 import { ManualActionLog, type ManualActionHandoff } from './ManualActions'
 import { jobAdviceHref, jobAttachmentHref, offerDecisionHref, workspaceJobHref } from './navigation'
 import { AreaField, Checkbox, CopyButton, Dialog, Empty, Message, SelectField, TextField, errorText, todayName, uuid, type Desk } from './ui'
@@ -158,7 +159,7 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
   const materialChanged = !!selection.id && !sameResumeMaterial(selection.material, resume)
   const associationChanged = job.resumeId !== selection.originalResumeId
   const canCheckMaterials = !!resume && !materialChanged && !associationChanged
-  const canPrepareAttachment = !desk.demo && job.stage !== 'closed' && job.stage !== 'rejected' && canCheckMaterials && !!reviewedSource(resume.id)
+  const canPrepareAttachment = !desk.demo && !job.sourceClosed && job.stage !== 'closed' && job.stage !== 'rejected' && canCheckMaterials && !!reviewedSource(resume.id)
   const evidence = resume ? resumeEvidence(job, resume) : []
   const pitch = buildPitch(job, resume)
   const url = desk.demo ? '' : normalizeLink(job.url)
@@ -208,7 +209,9 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
       desk.change(before => {
         const currentJob = before.jobs.find(x => x.id === job.id)
         if (!currentJob) throw new Error('这条岗位记录已被移除。')
-        const progress = mergeJobProgress(currentJob, openedProgress, draft, desk.today)
+        const progress = mergeJobProgress(currentJob, openedProgress,
+          job.sourceClosed ? { ...draft, followUp: openedProgress.followUp } : draft, desk.today)
+        if (job.sourceClosed) return { ...before, jobs: before.jobs.map(x => x.id === job.id ? progress : x) }
         const current = before.resumes.find(row => row.id === selection.id)
         reviewAgain = !!selection.id && !sameResumeMaterial(selection.material, current)
         retainAssociation = currentJob.resumeId !== selection.originalResumeId
@@ -218,7 +221,8 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
           prep: retainAssociation ? x.prep : current && !reviewAgain ? prep : resumeIndependentPrep(prep),
         } : x) }
       })
-      desk.notify(retainAssociation ? '已保存求职进度，保留了在别处更新的关联简历和准备清单。'
+      desk.notify(job.sourceClosed ? '已保存求职进度，保留原跟进日期和准备清单。'
+        : retainAssociation ? '已保存求职进度，保留了在别处更新的关联简历和准备清单。'
         : reviewAgain ? '已保存求职进度；简历有变化，请重新核对材料。' : '求职进度与准备清单已保存。')
       close()
     } catch (e) { setError(errorText(e)) }
@@ -230,11 +234,13 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
         <div><h3 ref={promptRef} tabIndex={-1}>所选简历预览</h3><p>这是工作台文本版本，可在浏览器另存为 PDF，不是你导入的原始附件。</p></div>
         <Button type="button" variant="outline" onClick={() => { setMode('details'); requestAnimationFrame(() => previewRef.current?.focus()) }}><ArrowLeft aria-hidden="true" />返回投递准备</Button>
       </div>
-      {resume ? <ResumePreviewContent row={resume} notify={desk.notify} /> : <p className="ws-muted">这份简历已被移除，请返回重新选择。</p>}
+      {job.sourceClosed ? <Message>BOSS 已显示岗位关闭，已暂停投递准备。</Message>
+        : resume ? <ResumePreviewContent row={resume} notify={desk.notify} /> : <p className="ws-muted">这份简历已被移除，请返回重新选择。</p>}
     </div>}
       {mode === 'external' && <div className="ws-stack">
-      <h3 ref={promptRef} tabIndex={-1}>核对渠道，然后自行投递</h3>
+      <h3 ref={promptRef} tabIndex={-1}>{job.sourceClosed ? '仅核实岗位状态，不建议投递' : '核对渠道，然后自行投递'}</h3>
       <p>将打开 <strong className="ws-break">{host}</strong>。Get Jobs 不会发送简历、填写表单或将此岗位标成已投递。</p>
+      {job.sourceClosed ? <Message>本机最近一次确认该岗位已关闭。打开链接不会恢复跟进或投递准备。</Message> : <>
       {rejectedRoleClues.length > 0 && <Message error>同公司另一岗位「{rejectedRoleClues[0].job.title}」已被拒绝。
         {maySkipRejectedRole ? '建议先跳过，避免重复投递。' : '本岗位另有进展，请先核实原渠道的记录。'}</Message>}
       {signal && <p className="ws-muted">本机提示：{APPLICATION_SIGNALS[signal]}。请先核对原渠道记录，避免重复投递。</p>}
@@ -244,16 +250,18 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
         : '简历有变化，建议先返回重新核对。'}</p>
         : <p className="ws-muted">当前未选简历。可以先打招呼或查看岗位；投递前请在原渠道核对实际附件。</p>}
       <p className="ws-muted">确认网站和公司一致；实际操作后，可回来记录打招呼或投递结果。</p>
+      </>}
       <div className="ws-actions">
         <Button type="button" variant="outline" onClick={() => { setMode('details'); requestAnimationFrame(() => launchRef.current?.focus()) }}><ArrowLeft aria-hidden="true" />返回详情</Button>
         {url && <Button asChild><a href={url} target="_blank" rel="noopener noreferrer" onClick={() => {
-          setHandoff({ resumeLabel: canCheckMaterials ? resume?.name ?? '' : '' }); setMode('details')
+          if (!job.sourceClosed) setHandoff({ resumeLabel: canCheckMaterials ? resume?.name ?? '' : '' })
+          setMode('details')
         }}>确认打开原渠道<ArrowUpRight aria-hidden="true" /></a></Button>}
       </div>
     </div>}
     {mode === 'delete' && <div className="ws-stack">
       <h3 ref={promptRef} tabIndex={-1}>删除这条工作台记录？</h3>
-      <p>同时移除该岗位的备注、准备清单、面试记录和本地跟进。不会删除平台记录。</p>
+      <p>同时移除该岗位的备注、准备清单、消息分类、面试记录与复盘故事、本地跟进。不会删除平台记录。</p>
       {desk.data.manualActions?.some(row => row.jobId === job.id) && <p className="ws-muted">人工操作历史仍会保留，可在日报查看。</p>}
       {error && <Message error>{error}</Message>}
       <div className="ws-actions">
@@ -267,6 +275,7 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
       </div>
     </div>}
     <div className="ws-stack" hidden={mode !== 'details'}>
+      {job.sourceClosed && <Message>BOSS 已显示岗位关闭。已暂停投递准备和普通跟进提醒，保留操作记录、面试与邀约。</Message>}
       <div className="ws-heading ws-detail-heading">
         <div className="ws-actions"><span className="ws-pill ws-pill-green">{job.salary || '薪资未注明'}</span>
           <span className="ws-pill"><MapPin size={14} aria-hidden="true" />{job.location || '地点待确认'}</span>
@@ -275,7 +284,7 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
         </div>
         <div className="ws-actions">
           <Button type="button" variant="outline" onClick={edit}><Pencil aria-hidden="true" />编辑资料</Button>
-          {url && <Button type="button" ref={launchRef} onClick={() => setMode('external')}>前往原渠道<ArrowUpRight aria-hidden="true" /></Button>}
+          {url && <Button type="button" ref={launchRef} onClick={() => setMode('external')}>{job.sourceClosed ? '核实原渠道状态' : '前往原渠道'}<ArrowUpRight aria-hidden="true" /></Button>}
         </div>
       </div>
       {job.stage !== 'closed' && job.stage !== 'rejected' && rejectedRoleClues.length > 0 && (
@@ -321,7 +330,7 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
       )}
       <nav className="ws-detail-jump" aria-label="岗位详情快捷定位">
         <button type="button" onClick={() => jumpTo('jd-sec-overview')}>岗位与匹配</button>
-        <button type="button" onClick={() => jumpTo('jd-sec-prep')}>投递准备</button>
+        {!job.sourceClosed && <button type="button" onClick={() => jumpTo('jd-sec-prep')}>投递准备</button>}
         <button type="button" onClick={() => jumpTo('jd-sec-followup')}>跟进记录</button>
         {!desk.demo && <button type="button" onClick={() => jumpTo('jd-sec-manual')}>人工留痕</button>}
         <button type="button" onClick={() => jumpTo('jd-sec-interviews')}>面试轮次</button>
@@ -366,7 +375,7 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
       {mode === 'details' && clues.length > 0 && <div className="ws-panel"><CrossSourceNotes clues={clues} demo={desk.demo} /></div>}
       <form className="ws-stack" onSubmit={submit}>
         <div className="ws-detail-grid">
-          <section className="ws-panel ws-stack" id="jd-sec-prep">
+          {!job.sourceClosed && <section className="ws-panel ws-stack" id="jd-sec-prep">
             <h3><ShieldCheck size={18} aria-hidden="true" />投递前准备</h3>
             <SelectField label="关联简历版本" options={{ '': '未选择简历', ...Object.fromEntries(desk.data.resumes.map(r => [r.id, r.name])) }}
               value={resume?.id ?? ''} onChange={e => chooseResume(e.target.value)} />
@@ -400,13 +409,14 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
               <div className="ws-pre ws-document">{pitch}</div>
               <CopyButton text={pitch} label="复制投递文案" notify={desk.notify} />
             </details>}
-          </section>
+          </section>}
           <section className="ws-panel ws-stack" id="jd-sec-followup">
             <h3><CalendarClock size={18} aria-hidden="true" />跟进记录</h3>
             {job.sourceApplied && <p className="ws-muted">历史来源已标为投递；此处进度由你维护。</p>}
             {job.appliedOn && <p className="ws-muted">本地投递记录日期：{job.appliedOn}</p>}
             <SelectField label="求职进度" name="stage" options={JOB_STAGES} defaultValue={openedProgress.stage} />
-            <TextField ref={followUpRef} label="下一次跟进" type="date" name="followUp" defaultValue={openedProgress.followUp} />
+            <TextField ref={followUpRef} label={job.sourceClosed ? '原跟进日期（已暂停）' : '下一次跟进'}
+              readOnly={!!job.sourceClosed} type="date" name="followUp" defaultValue={openedProgress.followUp} />
             <AreaField label="跟进备注" name="note" rows={3} maxLength={1600} defaultValue={openedProgress.note} placeholder="记录已确认的信息、准备要点或下一步要问的问题。" />
             <p className="ws-muted">在原渠道提交后再选择「已投递」。提醒显示在工作台，不会发送消息。</p>
           </section>
@@ -417,7 +427,7 @@ export function JobDetails({ job, desk, close, edit, focusFollowUp }: {
           <Button type="button" variant="ghost" onClick={() => { setMode('delete'); setError('') }}><Trash2 aria-hidden="true" />删除本地记录</Button>
         </div>
       </form>
-      {!desk.demo && <div id="jd-sec-manual"><ManualActionLog desk={desk} job={job} handoff={handoff} dismissHandoff={() => {
+      {!desk.demo && <div id="jd-sec-manual"><ManualActionLog desk={desk} job={job} handoff={job.sourceClosed ? undefined : handoff} dismissHandoff={() => {
         setHandoff(undefined); requestAnimationFrame(() => launchRef.current?.focus())
       }} /></div>}
       <div id="jd-sec-interviews"><InterviewRounds job={job} desk={desk} /></div>
@@ -457,6 +467,7 @@ export function Pipeline({ desk, open, openFollowUp, goRadar }: {
       ]} />
     </section>
     <InterviewReminders agenda={interviewAgenda(tracked, desk.today)} today={desk.today} open={open} />
+    <StoryLibrary desk={desk} open={open} />
     <section className="ws-panel ws-stack">
       <h3><CalendarClock size={19} aria-hidden="true" />今天与逾期 <span className="ws-pill">{due.length} 项</span></h3>
       {due.length ? <ul className="ws-lines">
@@ -491,7 +502,7 @@ export function Pipeline({ desk, open, openFollowUp, goRadar }: {
       {jobs.length ? <ul className="ws-lines">
         {jobs.map(job => <li key={job.id}>
           <div className="ws-row-main"><button type="button" className="ws-title-button" onClick={() => open(job.id)}>{job.title}</button><span className="ws-muted">{job.company}</span></div>
-          <div className="ws-actions"><span className="ws-pill">{JOB_STAGES[job.stage]}</span><span className="ws-muted">{job.followUp ? todayName(job.followUp, desk.today) : '未设跟进'}</span>
+          <div className="ws-actions"><span className="ws-pill">{JOB_STAGES[job.stage]}</span><span className="ws-muted">{job.sourceClosed ? '平台已关闭 · 暂停跟进' : job.followUp ? todayName(job.followUp, desk.today) : '未设跟进'}</span>
             <Button type="button" size="sm" variant="outline" onClick={() => open(job.id)}>更新进度</Button></div>
         </li>)}
       </ul> : <Empty icon={ClipboardList} title={tracked.length ? '没有符合条件的记录' : '还没有跟进记录'}

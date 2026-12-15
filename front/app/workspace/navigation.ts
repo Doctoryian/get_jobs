@@ -29,10 +29,10 @@ export type WorkspaceView = keyof typeof workspaceViews
 export const workspaceViewOrder: readonly WorkspaceView[] = ['today', 'radar', 'pipeline', 'materials', 'channels']
 
 export const platformTools = [
-  { path: '/boss', label: 'BOSS 直聘' },
-  { path: '/liepin', label: '猎聘' },
-  { path: '/51job', label: '前程无忧' },
-  { path: '/zhilian', label: '智联招聘' },
+  { path: '/boss', label: 'BOSS 直聘', mark: 'BOSS', short: 'B' },
+  { path: '/liepin', label: '猎聘', mark: '猎聘', short: '猎' },
+  { path: '/51job', label: '前程无忧', mark: '51job', short: '51' },
+  { path: '/zhilian', label: '智联招聘', mark: '智联', short: '智' },
 ] as const
 
 type ToolPath = typeof platformTools[number]['path'] | '/env-config' | '/ai-config' | '/candidates' | '/assistant'

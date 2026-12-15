@@ -14,6 +14,53 @@ class FullDesktopLauncherLogTailTest {
     @TempDir
     Path tempDir;
 
+    @Test void shortcutsOnlyNavigateToTheMatchingLocalViewsAfterStartup() throws Exception {
+        javax.swing.SwingUtilities.invokeAndWait(() -> {
+            var paths = new java.util.ArrayList<String>();
+            var tools = FullDesktopLauncher.workspaceShortcuts(paths::add);
+            assertEquals(java.util.List.of("查看本轮结果", "打开待核实", "回到今天"),
+                    tools.stream().map(javax.swing.JButton::getText).toList());
+            for (var tool : tools) {
+                assertFalse(tool.isEnabled());
+                tool.doClick(0);
+                tool.setEnabled(true);
+                tool.doClick(0);
+            }
+            assertEquals(java.util.List.of("/candidates?radar=ROUND", "/#verify", "/#today"), paths);
+            var version = FullDesktopLauncher.versionBadge("2.6.0");
+            assertEquals("全功能版 v2.6.0 · GitHub 手动更新", version.getText());
+        });
+    }
+
+    @Test void desktopDistinguishesViewingFromContactAndShowsWhichLimitIsBinding() {
+        var risk = new java.util.HashMap<String, Object>();
+        risk.put("remainingCardClicks", 3);
+        risk.put("remainingDeliveries", 0);
+        risk.put("deliveryRetryAt", 1_800_000_000_000L);
+        risk.put("cardRetryAt", 0L);
+        var preview = FullDesktopLauncher.bossAvailability(risk);
+        assertTrue(preview.preview());
+        assertFalse(preview.deliver());
+        assertTrue(preview.explanation().contains("仍可预览"));
+        risk.put("remainingDeliveries", 4);
+        risk.put("deliveryRetryAt", 0L);
+        assertTrue(FullDesktopLauncher.bossAvailability(risk).deliver());
+        risk.put("previewReserve", 3);
+        assertFalse(FullDesktopLauncher.bossAvailability(risk).preview());
+        assertTrue(FullDesktopLauncher.bossAvailability(risk).deliver());
+        assertTrue(FullDesktopLauncher.bossAvailability(risk).explanation().contains("预留 3 次"));
+        risk.put("remainingCardClicks", 0);
+        risk.put("cardRetryAt", 1_800_000_012_000L);
+        var full = FullDesktopLauncher.bossAvailability(risk);
+        assertFalse(full.preview());
+        assertFalse(full.deliver());
+        assertEquals("余量：详情 0 · 沟通 4", full.caption());
+        assertTrue(full.explanation().contains("预计"));
+        risk.put("activeAlert", true);
+        risk.put("remainingCardClicks", 3);
+        assertFalse(FullDesktopLauncher.bossAvailability(risk).preview());
+    }
+
     @Test
     void handlesEmptyAndSmallChineseUtf8LogFiles() throws Exception {
         Path empty = tempDir.resolve("empty.log");

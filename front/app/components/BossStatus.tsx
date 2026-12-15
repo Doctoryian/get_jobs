@@ -1,0 +1,98 @@
+import { Clock3, ExternalLink, ShieldAlert } from 'lucide-react'
+import { isClosedCandidate, type CandidateItem } from '@/lib/candidate-pool'
+
+export type BossQuota = {
+  remainingCardClicks?: number; remainingDeliveries?: number
+  cardRetryAt?: number; deliveryRetryAt?: number; activeAlert?: boolean
+  maxCardsPerKeyword?: number; maxCardClicksPerRun?: number; maxDeliveriesPerRun?: number
+}
+
+export type BossReport = {
+  mode: 'scan' | 'selected' | 'auto'; finishedAt: number
+  inspected: number; details: number; filtered: number; eligible: number; initiated: number
+  imageConfirmed: number; reasons: Record<string, number>; stopReason?: string
+}
+
+function timestamp(time: number) {
+  return new Date(time).toLocaleString('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+  })
+}
+
+export function bossBlock(quota: BossQuota | null | undefined, preview = false, reserve = 0) {
+  if (quota?.activeAlert) return '请先处理人工接管提醒'
+  if (preview && reserve > 0 && quota?.remainingCardClicks && quota.remainingCardClicks <= reserve) {
+    return '已到投递复核预留次数，暂停预览'
+  }
+  const cards = quota?.remainingCardClicks === 0
+  const messages = !preview && quota?.remainingDeliveries === 0
+  if (!cards && !messages) return ''
+  const time = Math.max(cards ? quota?.cardRetryAt || 0 : 0, messages ? quota?.deliveryRetryAt || 0 : 0)
+  const reason = cards && messages ? '详情和投递额度已用完' : cards ? '详情额度已用完' : '投递额度已用完'
+  return time ? `${reason}，预计 ${timestamp(time)} 可重试` : reason
+}
+
+export function BossCapacity({ quota, reserve = 0 }: { quota?: BossQuota | null; reserve?: number }) {
+  if (quota?.remainingCardClicks == null || quota.remainingDeliveries == null) {
+    return <span className="text-xs text-muted-foreground">暂时无法显示 BOSS 余量，启动前由本机服务核实。</span>
+  }
+  const reason = bossBlock(quota)
+  return <section className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs leading-5" aria-label="BOSS 可用额度">
+    <span>近 1 小时详情剩余 <strong className="text-sm tabular-nums">{quota.remainingCardClicks}</strong> 次</span>
+    <span>沟通额度剩余 <strong className="text-sm tabular-nums">{quota.remainingDeliveries}</strong> 次</span>
+    <span>预览与投递共用详情额度 · 已预留 {reserve} 次复核，预览最多再用 {Math.max(0, quota.remainingCardClicks - reserve)} 次</span>
+    {reason && <span className="inline-flex items-center gap-1 font-medium text-amber-800 dark:text-amber-300">
+      <Clock3 className="size-3.5 shrink-0" aria-hidden />{reason}
+    </span>}
+  </section>
+}
+
+export function BossLastRun({ report }: { report?: BossReport | null }) {
+  if (!report) return null
+  const labels = { scan: '仅预览 · 未发送', selected: '勾选投递', auto: '自动投递' }
+  const reasons = Object.entries(report.reasons ?? {})
+  return <div className="space-y-1 border-t pt-3 text-xs leading-5 [overflow-wrap:anywhere]">
+    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <strong>上次 BOSS 任务 · {labels[report.mode]}</strong>
+      <span className="text-muted-foreground">{timestamp(report.finishedAt)}</span>
+      <span>检查 {report.inspected} · 详情 {report.details} · 过滤 {report.filtered} · 可处理 {report.eligible}</span>
+      {report.mode !== 'scan' && <strong>发起沟通 {report.initiated} · 图片确认 {report.imageConfirmed}</strong>}
+    </div>
+    {report.stopReason && <p className="font-medium text-amber-800 dark:text-amber-300">{report.stopReason}</p>}
+    {reasons.length > 0 && <p className="text-muted-foreground">{reasons.map(([label, n]) => `${label} ${n}`).join(' · ')}</p>}
+    {report.initiated > 0 && <p>发起沟通不等于简历送达，请在 BOSS 对话中核实。</p>}
+  </div>
+}
+
+export function BossSignals({ item }: { item: CandidateItem }) {
+  if (item.platform !== 'boss') {
+    return <p className="text-xs text-muted-foreground">HR 活跃未知
+      {(item.decision === 'SKIP_BLACKLIST' || item.bossFacts?.blacklistReason) && ' · 已命中本机黑名单'}
+      {(item.decision === 'SKIP_OUTSOURCING' || item.bossFacts?.outsourcingReason) && ' · 疑似外包，需核实'}
+      {item.companyName?.trim() && <a className="ml-2 text-primary hover:underline" target="_blank" rel="noopener noreferrer"
+        referrerPolicy="no-referrer" href={`https://www.qcc.com/web/search?key=${encodeURIComponent(item.companyName.trim())}`}>去企查查核实</a>}
+    </p>
+  }
+  const facts = item.bossFacts
+  const observed = facts?.observedAt ? Date.parse(facts.observedAt) : NaN
+  const company = item.companyName?.trim()
+  const alerts = [facts?.blacklistReason && `本机规则：${facts.blacklistReason}`,
+    facts?.outsourcingReason && `公司、岗位或 JD 线索：${facts.outsourcingReason}`].filter(Boolean)
+  return <div className="space-y-1 text-xs leading-5 [overflow-wrap:anywhere]">
+    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+      <span className="font-medium text-foreground">HR {facts?.activity ? `采集时：${facts.activity}` : '活跃度未知'}</span>
+      <span className="text-muted-foreground">{Number.isFinite(observed) ? `记录于 ${timestamp(observed)}` : '采集时间未知'}</span>
+      {facts && !facts.blacklistReason && <span className="text-muted-foreground">本机黑名单未命中</span>}
+      {company && <a className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+        href={`https://www.qcc.com/web/search?key=${encodeURIComponent(company)}`}
+        target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer"
+        title="仅在点击时将公司名交给企查查搜索；未自动查询工商资料">
+        去企查查核实<ExternalLink aria-hidden className="size-3" />
+      </a>}
+    </div>
+    {isClosedCandidate(item) && <p className="font-medium text-amber-800 dark:text-amber-300">平台已关闭 · 不再投递或普通跟进，保留面试和历史。</p>}
+    {alerts.length > 0 && <p className="flex items-start gap-1.5 font-medium text-rose-700 dark:text-rose-300">
+      <ShieldAlert className="mt-0.5 size-3.5 shrink-0" aria-hidden />{alerts.join(' · ')}
+    </p>}
+  </div>
+}

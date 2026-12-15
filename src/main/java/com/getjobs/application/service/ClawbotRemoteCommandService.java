@@ -103,7 +103,7 @@ public class ClawbotRemoteCommandService {
                 - 状态：查看 4 平台登录态、风控健康度与待投高分数量
                 - 抓岗：启动全平台抓岗打分巡航（不自动投递，遵守安全时段）
                 - 停止：立刻中止当前运行中的抓岗或投递队列
-                - 日报：获取当前 Top 8 高分待投岗位与拦截漏斗汇总
+                - 日报：查看最近轮次的变化、操作数与候选池累计，岗位详情请在电脑查看
                 - 帮助：显示本指令列表""";
     }
 
@@ -129,7 +129,7 @@ public class ClawbotRemoteCommandService {
         sb.append("平台登录：").append(platforms).append("\n");
         sb.append("投递配额：本小时 ").append(risk.get("hourlyCount")).append("/").append(risk.get("hourlyLimit"))
                 .append(" ｜ 今日 ").append(todayCount).append("/").append(dailyLimit).append("\n");
-        sb.append("待投高分：").append(pendingHigh).append(" 个（回复「日报」查看清单）");
+        sb.append("待投高分：").append(pendingHigh).append(" 个（回复「日报」看汇总，清单见电脑端候选岗位）");
         return sb.toString();
     }
 
@@ -148,7 +148,7 @@ public class ClawbotRemoteCommandService {
         if (!started) {
             return "【GetJob 提示】当前已有抓岗或投递任务正在运行中，回复「停止」可中止当前任务。";
         }
-        return "【GetJob 已启动】已触发全平台抓岗打分巡航（只抓岗不投递），完成后将推送 Top 8 精选日报。";
+        return "【GetJob 已受理】全平台抓岗打分已排队（只抓岗不投递），完成后按通知设置发送本轮变化和候选池汇总。";
     }
 
     private String handleRemoteStop() {

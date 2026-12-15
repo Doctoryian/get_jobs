@@ -1,5 +1,6 @@
 """Exercise the exported candidate pool against local, fictional records only."""
 
+import argparse
 import csv
 import runpy
 from functools import partial
@@ -7,7 +8,7 @@ from http.server import ThreadingHTTPServer
 from io import StringIO
 from pathlib import Path
 from threading import Thread
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -106,14 +107,89 @@ def check_draft(page, helpers, writes):
     page.set_viewport_size({"width": 1280, "height": 920})
 
 
+def check_copilot(page, helpers, origin):
+    """Synthetic partial answers, late responses and a failed score never leak into another question."""
+    button = helpers["button"]
+    questions = [{"id": i, "category": "演练", "question": q, "intent": "", "keyPoints": []}
+                 for i, q in enumerate(["如何验证结果？", "如何定义任务？"], 1)]
+    replies = [{"style": s, "tag": "", "tip": "", "content": s + "的合成回复"} for s in ["简洁", "详细"]]
+    evaluations = []
+
+    def copilot(route):
+        assert route.request.method == "POST"
+        path = urlsplit(route.request.url).path
+        if path.endswith("/hr-reply"):
+            data = {"replies": replies}
+        elif path.endswith("/questions"):
+            data = {"questions": questions}
+        else:
+            assert path.endswith("/evaluate")
+            evaluations.append(route.request.post_data_json)
+            data = {"score": 83, "level": "本题点评", "strengths": [], "weaknesses": [],
+                    "starCheck": {"task": True}, "improvedAnswer": "只属于第一题"}
+            if len(evaluations) == 3:
+                data.pop("score")
+        route.fulfill(json={"success": True, "data": data})
+
+    page.route(origin + "/api/copilot/**", copilot)
+    button(page, "HR 高情商回复器", False).click()
+    hr = page.get_by_label("HR / 面试官发来的原话")
+    hr.fill("哪天能面试？")
+    button(page, "一键起草", False).click()
+    expect(button(page, "复制该版本")).to_have_count(2)
+    expect(page.get_by_text("已起草 2 条回复", exact=False)).to_be_visible()
+    hr.fill("这是一条新消息")
+    expect(button(page, "复制该版本")).to_have_count(0)
+    button(page, "AI 模拟面试官", False).click()
+    button(page, "针对性面试题", False).click()
+    answer = page.get_by_placeholder("按 STAR 结构", exact=False)
+    score = button(page, "提交回答并 STAR 评分")
+    answer.fill("第一题的回答")
+    page.evaluate("""() => {
+        const read = window.fetch
+        window.fetch = (...args) => {
+            const response = read(...args)
+            if (!String(args[0]).endsWith('/evaluate')) return response
+            window.fetch = read
+            return new Promise(resolve => { window.finishScore = () => resolve(response) })
+        }
+    }""")
+    with page.expect_response("**/mock-interview/evaluate"):
+        score.click()
+    button(page, "如何定义任务？", False).click()
+    expect(answer).to_have_value("")
+    answer.fill("第二题的回答")
+    page.evaluate("() => window.finishScore()")
+    expect(score).to_be_enabled()
+    expect(page.get_by_text("只属于第一题")).to_have_count(0)
+    button(page, "如何验证结果？", False).click()
+    expect(answer).to_have_value("第一题的回答")
+    score.click()
+    expect(page.get_by_text("83 分 · 本题点评")).to_be_visible()
+    expect(page.get_by_text("未评价", exact=False)).to_have_count(3)
+    answer.fill("这次已修改回答")
+    expect(page.get_by_text("只属于第一题")).to_have_count(0)
+    score.click()
+    expect(page.get_by_text("点评回答失败", exact=False)).to_be_visible()
+    expect(page.get_by_text("只属于第一题")).to_have_count(0)
+    expect(answer).to_have_value("这次已修改回答")
+    assert all(ev["question"] == questions[0]["question"] for ev in evaluations)
+    button(page, "如何定义任务？", False).click()
+    expect(answer).to_have_value("第二题的回答")
+    page.get_by_label("目标公司", exact=True).fill("另一家合成公司")
+    expect(answer).to_have_count(0)
+    page.unroute(origin + "/api/copilot/**", copilot)
+
+
 def check_selected_drafts(page, helpers, origin):
     """Only synthetic requests reach these page-scoped handlers, never a platform worker."""
     rows = [{"id": i, "companyName": "合成企业", "jobName": name, "platform": "boss", "decision": "MATCH",
              "score": 90, "delivered": 0, "jobUrl": f"https://www.zhipin.com/job_detail/{i}.html",
-             "greetingDraft": "数据库原稿"} for i, name in [(403, "产品运营"), (404, "软件测试")]]
+             "greetingDraft": "数据库原稿", "deliveryReview": {"revision": "a" * 64, "message": "数据库原稿"}}
+            for i, name in [(403, "产品运营"), (404, "软件测试")]]
     submissions, edits = [], []
     page.route("**/api/match/candidates?*", lambda route: route.fulfill(
-        json={"success": True, "items": rows, "total": 2, "count": 2, "page": 1, "size": 25}))
+        json={"success": True, "items": rows, "total": 2, "count": 2, "page": 1, "size": 25, "minScore": 80}))
 
     def save_draft(route):
         data = route.request.post_data_json
@@ -124,6 +200,7 @@ def check_selected_drafts(page, helpers, origin):
             route.fulfill(status=409, json={"success": False, "message": "开场白已在别处更新"})
         else:
             rows[0]["greetingDraft"] = data["greetingDraft"]
+            rows[0]["deliveryReview"].update(message=data["greetingDraft"], revision="c" * 64)
             route.fulfill(json={"success": True, "data": rows[0]})
 
     def submit(route):
@@ -142,6 +219,7 @@ def check_selected_drafts(page, helpers, origin):
     select.first.check()
     expect(deliver).to_be_enabled()
     rows[0]["greetingDraft"] = "勾选后在别处更新"
+    rows[0]["deliveryReview"].update(message=rows[0]["greetingDraft"], revision="b" * 64)
     with page.expect_response("**/api/match/candidates?*"):
         page.get_by_title("刷新", exact=True).click()
     expect(editor).to_have_value("勾选后在别处更新")
@@ -168,6 +246,7 @@ def check_selected_drafts(page, helpers, origin):
     expect(page.get_by_text("模拟保存失败")).to_be_visible()
     expect(deliver).to_be_disabled()
     rows[0]["greetingDraft"] = "另一窗口的新稿"
+    rows[0]["deliveryReview"].update(message=rows[0]["greetingDraft"], revision="d" * 64)
     save.click()
     expect(page.get_by_text("开场白已在别处更新", exact=True)).to_be_visible()
     expect(editor).to_have_value("我的修订")
@@ -198,13 +277,155 @@ def check_selected_drafts(page, helpers, origin):
     page.evaluate("() => window.finishSave()")
     expect(deliver).to_be_enabled()
     assert edits[-1]["expectedGreetingDraft"] == "另一窗口的新稿"
+    deliver.click()
+    review = page.get_by_role("dialog", name="核对定向操作")
+    expect(review).to_contain_text("最终确认稿")
+    expect(review).to_contain_text("数据库原稿")
+    expect(review).to_contain_text("不发送图片")
+    page.keyboard.press("Escape")
+    expect(review).to_have_count(0)
+    assert not submissions
+    page.set_viewport_size({"width": 390, "height": 844})
+    deliver.press("Enter")
+    expect(review).to_be_visible()
+    helpers["assert_width"](page)
     with page.expect_response("**/api/match/deliver-selected"):
-        deliver.click()
+        button(review, "确认启动", False).click()
+    assert submissions[0]["expectedReviews"] == {"403": "c" * 64, "404": "a" * 64}
     assert len(submissions) == 1 and sorted(submissions[0]["candidateIds"]) == [403, 404]
     assert submissions[0]["expectedGreetings"] == {"403": "最终确认稿", "404": "数据库原稿"}
     expect(page.get_by_text("开场白已变化，请重新核对", exact=True)).to_be_visible()
     expect(deliver).to_be_disabled()
     page.set_viewport_size({"width": 390, "height": 844})
+    helpers["assert_width"](page)
+
+
+def check_current_policy(page, helpers, origin, pictures):
+    """A crossed-out row cannot re-enter via all rows, select-all, or a dialog left open."""
+    button = helpers["button"]
+    policy = {"minScore": 80}
+    submissions = []
+    rows = [{"id": i, "platform": "liepin", "companyName": "本地样本", "jobName": f"岗位 {i}",
+             "score": score, "decision": "MATCH", "delivered": 0, "resumeLabel": "分析版",
+             "jobUrl": f"https://www.liepin.com/job/{i}.shtml", "greetingDraft": "不应在原站自动发送",
+             "deliveryReview": {"revision": rev * 64}} for i, score, rev in [(411, 82, "a"), (412, 75, "b"), (413, 90, "c")]]
+
+    def candidates(route):
+        query = parse_qs(urlsplit(route.request.url).query)
+        assert query.get("review") == ["true"] and "minScore" not in query
+        items = [r for r in rows if r["score"] >= policy["minScore"]] if query.get("decision") == ["PENDING"] else rows
+        route.fulfill(json={"success": True, "items": items, "total": len(items), "count": len(items),
+                            "page": 1, "size": 25, **policy})
+
+    def prefs(route):
+        if route.request.method == "PUT":
+            assert route.request.post_data_json == {"minScore": 85}
+            policy.update(route.request.post_data_json)
+        route.fulfill(json={"success": True, "data": {"versions": [], **policy}})
+
+    def record(route):
+        submissions.append(route.request.post_data_json)
+        route.fulfill(status=409, json={"success": False, "message": "材料已变化，本批未启动"})
+
+    page.route(origin + "/api/match/candidates?*", candidates)
+    page.route(origin + "/api/match/profile", prefs)
+    page.route(origin + "/api/liepin/deliver-selected", record)
+    page.goto(origin + "/candidates")
+    choose = page.get_by_role("checkbox", name="选择 本地样本", exact=False)
+    expect(choose).to_have_count(2)
+    expect(page.get_by_text("低于当前门槛", exact=True)).to_have_count(1)
+    assert "低于当前门槛" in download(page, "MD")
+    csv_rows = list(csv.DictReader(StringIO(download(page, "CSV"))))
+    assert [row["状态"] for row in csv_rows] == ["AI达标", "低于当前门槛", "AI达标"]
+    expect(page.locator(".app-page-header h1")).to_have_text("候选岗位")
+    expect(button(page, "启动自动投递")).to_have_accessible_description(
+        "全平台自动投递会重新找岗，不按下方筛选或勾选执行。只投所选岗位请用「定向投递」。")
+    for theme in ("dark", "light"):
+        button(page, "切换深色主题" if theme == "dark" else "切换浅色主题").click()
+        expect(page.locator("html")).to_have_class(theme)
+        for width, height in ((1440, 900), (390, 844), (320, 760)):
+            page.set_viewport_size({"width": width, "height": height})
+            helpers["assert_width"](page)
+            expect(choose).to_have_count(2)
+            if pictures:
+                page.screenshot(path=pictures / f"candidates-{theme}-{width}.png", animations="disabled")
+        page.set_viewport_size({"width": 1280, "height": 920})
+    assert not submissions
+    select_all = button(page, "全选本页达标待投", False)
+    select_all.click()
+    deliver = button(page, "跨平台批量定向投递", False)
+    expect(deliver).to_contain_text("(2)")
+    page.locator("summary").filter(has_text="筛选策略与漏斗分析").click()
+    # A focus refresh must not read the old policy while its replacement is pending.
+    page.evaluate("""() => {
+        const read = window.fetch
+        window.policyReads = 0
+        window.fetch = (url, options) => {
+            if (String(url).includes('/match/candidates?')) window.policyReads++
+            const result = read(url, options)
+            if (!String(url).endsWith('/match/profile') || options?.method !== 'PUT') return result
+            return new Promise(resolve => {
+                window.finishPolicySave = () => { window.fetch = read; resolve(result) }
+            })
+        }
+    }""")
+    with page.expect_response(lambda r: r.url.endswith("/match/profile") and r.request.method == "PUT"):
+        button(page, "+5").click()
+    expect(deliver).to_be_disabled()
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    assert page.evaluate("window.policyReads") == 0
+    page.evaluate("window.finishPolicySave()")
+    expect(select_all).to_contain_text("85分")
+    expect(choose).to_have_count(1)
+    expect(deliver).to_be_disabled()
+    expect(select_all).to_be_disabled()
+    expect(page.get_by_text("本批未启动，请取消勾选后重新核对", exact=False)).to_be_visible()
+    button(page, "取消勾选").click()
+    policy["minScore"] = None
+    button(page, "刷新岗位和额度").click()
+    expect(page.get_by_text("未能核实当前门槛", exact=False)).to_be_visible()
+    expect(choose).to_have_count(0)
+    expect(page.get_by_text("AI达标", exact=True)).to_have_count(0)
+    assert "门槛待核实" in download(page, "MD")
+    policy["minScore"] = 80
+    page.add_init_script("""window.EventSource = class extends EventTarget {
+        constructor() {
+            super()
+            const data = JSON.stringify({liepinLoggedIn:true})
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('connected', {data})))
+        }
+        close() {}
+    }""")
+    page.route(origin + "/api/liepin/config", lambda route: route.fulfill(json={"config": {}, "options": {"city": []}}))
+    page.route(origin + "/api/liepin/status", lambda route: route.fulfill(json={"isRunning": False}))
+    page.goto(origin + "/liepin")
+    button(page, "快速预览本平台候选", False).click()
+    button(page, "全部记录").click()
+    expect(page.get_by_text("低于当前门槛", exact=True)).to_have_count(1)
+    expect(choose).to_have_count(2)
+    button(page, "全选达标未投").click()
+    start = button(page, "精准投递已选", False)
+    start.click()
+    dialog = page.get_by_role("dialog", name="核对定向操作")
+    expect(dialog).to_contain_text("评分参考：分析版")
+    expect(dialog).to_contain_text("发起沟通")
+    expect(dialog).to_contain_text("不发送本机简历或开场白")
+    expect(dialog).not_to_contain_text("不应在原站自动发送")
+    rows[0]["deliveryReview"]["revision"] = "d" * 64
+    with page.expect_response("**/api/match/candidates?*"):
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(button(dialog, "确认启动", False)).to_be_disabled()
+    button(dialog, "返回列表").click()
+    expect(start).to_be_disabled()
+    assert not submissions
+    button(page, "取消勾选").click()
+    choose.first.check()
+    start.click()
+    button(dialog, "确认启动", False).click()
+    expect(page.get_by_text("材料已变化，本批未启动", exact=True)).to_be_visible()
+    assert submissions == [{"candidateIds": [411], "expectedGreetings": {"411": "不应在原站自动发送"},
+                            "expectedReviews": {"411": "d" * 64}}]
+    expect(start).to_be_disabled()
     helpers["assert_width"](page)
 
 
@@ -222,8 +443,11 @@ def check_rejected_siblings(page, helpers, recorded):
     page.reload()
     tab(page, "今天")
     rows = page.get_by_role("list", name="今日必跟进岗位列表").get_by_role("listitem")
-    expect(rows).to_have_count(1)
-    expect(rows).to_contain_text("数据分析师")
+    expect(rows).to_have_count(2)
+    expect(rows.filter(has_text="数据分析师")).to_contain_text("已投未设跟进")
+    expect(rows.filter(has_text=pending["title"])).to_contain_text("结果待核实 · 1 项")
+    expect(rows.filter(has_text=untouched["title"])).to_have_count(0)
+    expect(rows.filter(has_text=rejected["title"])).to_have_count(0)
     expect(page.get_by_text("今日必跟进已全部清零")).to_have_count(0)
     button(page, "使用说明").click()
     tab(dialog(page), "3. 去投递")
@@ -258,11 +482,195 @@ def check_rejected_siblings(page, helpers, recorded):
     assert [row["id"] for row in after["jobs"] if row["stage"] == "closed"] == ["untouched"]
     assert after["manualActions"] == fixture["manualActions"] and after["jobs"][-1] == recorded["jobs"][0]
     tab(page, "今天")
-    expect(rows).to_have_count(1)
+    expect(rows).to_have_count(2)
+    expect(rows.filter(has_text=pending["title"])).to_contain_text("结果待核实 · 1 项")
+    expect(rows.filter(has_text="数据分析师")).to_contain_text("已投未设跟进")
     expect(button(page, "去核实：数据分析工程师", exact=False)).to_be_visible()
     tab(page, "求职进度")
     expect(page.get_by_role("region", name="已投未安排跟进").get_by_role("listitem")).to_have_count(1)
     helpers["assert_width"](page)
+
+
+def check_boss_review(page, helpers, origin):
+    """The only network boundary here is a fake local API; never follow the company link."""
+    button = helpers["button"]
+    job = {"id": 405, "companyName": "合成 & 数据", "jobName": "数据工程师", "platform": "boss",
+           "jobUrl": "https://www.zhipin.com/job_detail/open.html", "jdSummary": "开发 SQL 报表，要求相关经验",
+           "jdSource": "DETAIL", "decision": "MATCH", "score": 95, "delivered": 0,
+           "deliveryReview": {"revision": "b" * 64, "message": "合成问候"},
+           "bossFacts": {"activity": "刚刚活跃", "observedAt": "2025-02-03T10:00:00", "closed": False}}
+    closed = dict(job, id=406, decision="SKIP_CLOSED", jobName="已撤销的职位",
+                  jobUrl="https://www.zhipin.com/job_detail/closed.html",
+                  bossFacts={"closed": True, "blacklistReason": "本机公司名命中", "outsourcingReason": "岗位提到驻场"})
+    quota = {"healthLevel": "caution", "healthLabel": "详情已满", "withinActiveHours": True,
+             "todayDelivered": 2, "dailyLimit": 20, "remainingDeliveries": 8, "remainingCardClicks": 0,
+             "cardRetryAt": page.evaluate("Date.now() + 120000")}
+    calls = []
+    page.route(origin + "/api/risk/status", lambda route: route.fulfill(json={"data": quota}))
+    page.route(origin + "/api/match/profile", lambda route: route.fulfill(json={"data": {"minScore": 80}}))
+    last = {"mode": "scan", "finishedAt": 1766894400000, "inspected": 8, "details": 4, "filtered": 7,
+            "eligible": 1, "initiated": 0, "imageConfirmed": 0, "reasons": {"列表预过滤": 4}}
+    page.route(origin + "/api/boss/status", lambda route: route.fulfill(json={"isRunning": False, "lastRun": last}))
+    page.route(origin + "/api/match/candidates?*", lambda route: route.fulfill(
+        json={"success": True, "items": [job, closed], "total": 2, "count": 2, "page": 1, "size": 25, "minScore": 80}))
+
+    def jev(route):
+        req = route.request
+        step = req.url.rsplit("/", 1)[1]
+        calls.append(step)
+        if step == "status":
+            assert req.method == "GET"
+            return route.fulfill(json={"available": True})
+        data = req.post_data_json
+        state = {"title": job["jobName"], "jd": job["jdSummary"], "criteria": data["criteria"]}
+        assert data["candidateId"] == job["id"]
+        if step == "preview":
+            assert set(data) == {"candidateId", "criteria"}
+            return route.fulfill(json={"preview": state})
+        assert step == "review" and data == {"candidateId": 405, "criteria": "希望做报表，熟悉 SQL",
+                                             "preview": state, "confirmed": True}
+        answers = {key: {"choice": choice, "confidence": 0.85} for key, choice in
+                   {"duties": "strong", "skills": "partial", "employment": "risk", "clarity": "clear"}.items()}
+        if job["score"] == 79:
+            answers["employment"]["choice"] = "direct"
+        route.fulfill(json={"answers": answers, "score": 80, "difference": 80 - job["score"], "verify": job["score"] != 79})
+
+    page.route(origin + "/api/match/jev/*", jev)
+    page.set_viewport_size({"width": 1440, "height": 920})
+    page.goto(origin + "/candidates?platform=boss")
+    expect(page.get_by_text("HR 采集时：刚刚活跃")).to_be_visible()
+    nav = page.get_by_role("navigation", name="应用导航", exact=True)
+    expect(nav.locator("a[aria-current]")).to_have_count(1)
+    expect(nav.locator("a[aria-current]")).to_have_attribute("href", "/candidates")
+    expect(page.get_by_text("记录于 2025", exact=False)).to_be_visible()
+    expect(page.get_by_text("本机规则：本机公司名命中 · 公司、岗位或 JD 线索：岗位提到驻场")).to_be_visible()
+    expect(page.get_by_text("历史 95 分", exact=True)).to_be_visible()
+    link = page.get_by_role("link", name="去企查查核实").first
+    expect(link).to_have_attribute("href", "https://www.qcc.com/web/search?key=" + quote(job["companyName"]))
+    expect(link).to_have_attribute("referrerpolicy", "no-referrer")
+    expect(button(page, "转入进度").last).to_be_disabled()
+    expect(page.get_by_role("checkbox", name="选择 合成", exact=False)).to_have_count(1)
+    page.get_by_role("checkbox", name="选择 合成", exact=False).check()
+    submit = button(page, "跨平台批量定向投递", False)
+    expect(submit).to_be_disabled()
+    expect(button(page, "启动自动投递")).to_be_disabled()
+    expect(page.get_by_text("本批未启动：详情额度已用完，预计", exact=False)).to_be_visible()
+    helpers["assert_width"](page)
+    quota.update(remainingCardClicks=3, cardRetryAt=None)
+    button(page, "刷新岗位和额度").click()
+    expect(submit).to_be_enabled()
+    prompts = []
+    page.once("dialog", lambda dialog: (prompts.append(dialog.message), dialog.dismiss()))
+    button(page, "启动自动投递").click()
+    assert len(prompts) == 1 and "BOSS直聘" in prompts[0] and "不按下方筛选或勾选" in prompts[0]
+    expect(submit).to_be_enabled()
+    page.route(origin + "/api/risk/status", lambda route: route.fulfill(status=503, json={}), times=1)
+    button(page, "刷新岗位和额度").click()
+    expect(page.get_by_text("暂时无法显示 BOSS 余量", exact=False)).to_be_visible()
+    expect(page.get_by_text("上次 BOSS 任务 · 仅预览 · 未发送")).to_be_visible()
+    expect(submit).to_be_enabled()
+    button(page, "刷新岗位和额度").click()
+    expect(page.get_by_role("region", name="BOSS 可用额度")).to_contain_text("剩余 3 次")
+    assert not calls
+    page.set_viewport_size({"width": 390, "height": 844})
+    button(page, "Jev 独立复评").press("Enter")
+    criteria = page.get_by_label("目标职责与已有技能")
+    criteria.fill("希望做报表")
+    button(page, "本机预览外发内容").click()
+    review = button(page, "发送并复评一次")
+    expect(review).to_be_disabled()
+    jd = page.get_by_role("textbox", name="待发送的岗位描述")
+    expect(jd).to_have_value(job["jdSummary"])
+    expect(jd).not_to_be_editable()
+    jd.focus()
+    jd.press("Tab")
+    consent = page.get_by_role("checkbox", name="已核对以上内容", exact=False)
+    expect(consent).to_be_focused()
+    consent.check()
+    criteria.fill("希望做报表，熟悉 SQL")
+    expect(review).to_have_count(0)
+    button(page, "本机预览外发内容").click()
+    expect(review).to_be_disabled()
+    assert calls == ["status", "preview", "preview"]
+    consent.check()
+    review.press("Enter")
+    expect(page.get_by_text("独立复评 80 分")).to_be_visible()
+    expect(page.get_by_text("比原分低 15 分")).to_be_visible()
+    expect(page.get_by_text("先核实劳动合同签约方", exact=False)).to_be_visible()
+    page.get_by_text("查看这次判断的依据").click()
+    expect(page.get_by_text("目标与技能：希望做报表，熟悉 SQL")).to_be_visible()
+    expect(page.get_by_text("95 分", exact=True)).to_be_visible()
+    expect(submit).to_be_enabled()
+    helpers["assert_width"](page)
+    assert calls == ["status", "preview", "preview", "review"]
+    job.update(score=79, decision="SKIP_AI")
+    page.goto(origin + "/candidates")
+    button(page, "Jev 独立复评").click()
+    criteria.fill("希望做报表，熟悉 SQL")
+    button(page, "本机预览外发内容").click()
+    consent.check()
+    review.click()
+    expect(page.get_by_text("比原分高 1 分")).to_be_visible()
+    expect(page.get_by_text("两次判断分处当前 80 分门槛两侧", exact=False)).to_be_visible()
+    expect(page.get_by_text("建议人工核实", exact=True)).to_be_visible()
+    expect(page.get_by_role("checkbox", name="选择 合成", exact=False)).to_have_count(0)
+    assert calls == ["status", "preview", "preview", "review", "status", "preview", "review"]
+    page.once("dialog", lambda dialog: (prompts.append(dialog.message), dialog.dismiss()))
+    button(page, "启动自动投递").click()
+    assert len(prompts) == 2 and all(label in prompts[-1] for label in ("BOSS直聘", "猎聘", "前程无忧", "智联招聘"))
+
+
+def check_closure(page, helpers, recorded, origin):
+    job = dict(recorded["jobs"][0], source="boss", url="https://www.zhipin.com/job_detail/fixture.html",
+               stage="applied", followUp="2025-01-02", prep=["confirmed", "tailored"])
+    action = dict(recorded["manualActions"][0], channel="boss")
+    fixture = dict(recorded, jobs=[job], manualActions=[action])
+    page.evaluate("([key, data]) => localStorage.setItem(key, JSON.stringify(data))", [helpers["KEY"], fixture])
+    path = origin + "/api/match/boss-closed"
+    response = {"success": True, "ids": ["fixture"]}
+    page.route(path, lambda route: route.fulfill(json=response))
+    with page.expect_response(path):
+        page.goto(origin + "/")
+    tab = helpers["tab"]
+    page.set_viewport_size({"width": 1280, "height": 920})
+    tab(page, "求职进度")
+    closed = page.get_by_text("平台已关闭 · 暂停跟进", exact=True)
+    expect(closed).to_be_visible()
+    badge = page.get_by_role("navigation", name="应用导航", exact=True).locator("a[href='#today'] .app-nav-badge")
+    expect(badge).to_have_count(0)
+    assert helpers["state"](page) == fixture
+    helpers["button"](page, "更新进度").click()
+    info = helpers["dialog"](page)
+    expect(info.get_by_label("原跟进日期（已暂停）")).to_have_value(job["followUp"])
+    expect(info.locator("#jd-sec-prep")).to_have_count(0)
+    helpers["button"](info, "核实原渠道状态").click()
+    expect(info.get_by_text("仅核实岗位状态，不建议投递", exact=True)).to_be_visible()
+    expect(info.get_by_text("核对渠道，然后自行投递", exact=True)).to_have_count(0)
+    helpers["button"](info, "返回详情").click()
+    info.get_by_label("跟进备注").fill("等待原面试反馈")
+    helpers["button"](info, "保存进度与准备").click()
+    expect(info).to_have_count(0)
+    fixture["jobs"][0]["note"] = "等待原面试反馈"
+    assert helpers["state"](page) == fixture, "只改闭岗备注不能改动准备清单和历史"
+    tab(page, "今天")
+    rows = page.get_by_role("list", name="今日必跟进岗位列表").get_by_role("listitem")
+    expect(rows).to_have_count(0)
+    page.route(path, lambda route: route.fulfill(status=503, json={}), times=1)
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(page.get_by_text("岗位状态未能刷新", exact=False)).to_be_visible()
+    expect(rows).to_have_count(0)
+    response["ids"] = []
+    page.evaluate("window.dispatchEvent(new Event('focus'))")
+    expect(rows).to_have_count(1)
+    expect(badge).to_have_text("1")
+    assert helpers["state"](page) == fixture, "平台状态是只读投影，不能改写求职记录"
+    response["ids"] = ["fixture"]
+    resume = "rv_00000000-0000-0000-0000-000000000001_00000000-0000-0000-0000-000000000002"
+    with page.expect_response(path):
+        page.goto(f"{origin}/resume-import#resume-attachment?job={job['id']}&resume={resume}")
+    expect(page.get_by_text("该岗位已关闭，已暂停准备投递附件。")).to_be_visible()
+    expect(page.get_by_role("region", name="当前投递材料")).to_have_count(0)
+    assert helpers["state"](page) == fixture
 
 
 def check_platform_status(page, helpers, origin):
@@ -302,8 +710,13 @@ def check_platform_status(page, helpers, origin):
         page.goto(f"{origin}/{platform}")
         keywords = page.get_by_placeholder("如：Java, 后端, Spring") if platform == "zhilian" else page.locator("#keywords")
         expect(keywords).to_have_value("数据, 报表")
-        expect(button(page, "开始投递")).to_be_visible()
+        start = button(page, "开始自动投递" if platform == "boss" else "开始投递")
+        expect(start).to_be_visible()
         keywords.fill("未保存的筛选")
+        if platform == "boss":
+            expect(start).to_be_disabled()
+            expect(button(page, "抓岗预览（不投递）")).to_be_disabled()
+            expect(page.get_by_text("配置尚未保存", exact=False)).to_be_visible()
         page.evaluate("window.dispatchEvent(new Event('focus'))")
         expect(button(page, "停止投递")).to_be_visible()
         with page.expect_response(f"{origin}/api/{platform}/status") as failed:
@@ -311,7 +724,7 @@ def check_platform_status(page, helpers, origin):
         assert failed.value.status == 503
         expect(button(page, "停止投递")).to_be_visible()
         page.clock.fast_forward(4100)
-        expect(button(page, "开始投递")).to_be_visible()
+        expect(start).to_be_visible()
         page.clock.fast_forward(8100)
         expect(keywords).to_have_value("未保存的筛选")
         assert reads.count("config") == 1 and reads.count("status") == 4, (platform, reads)
@@ -328,7 +741,207 @@ def check_platform_status(page, helpers, origin):
             expect(trigger).to_have_attribute("aria-expanded", "false")
 
 
+def check_upgrades(page, helpers, origin, pictures):
+    button = helpers["button"]
+    item = {"id": 820, "companyName": "云杉示例", "jobName": "供应链分析师", "platform": "boss", "salary": "20-25K",
+            "location": "上海", "jdSummary": "负责库存周转与 SQL 报表", "jdSource": "DETAIL", "score": 91,
+            "decision": "MATCH", "delivered": 0, "updatedAt": "2026-12-01T10:00:00", "createdAt": "2026-11-28T09:00:00",
+            "radar": {"roundId": 9, "kind": "CHANGED", "previousSalary": "18-20K", "recordedSalary": "20-25K",
+                      "observedAt": "2026-12-01T10:00:00", "previousJd": "仅负责 SQL 报表",
+                      "recordedJd": "负责库存周转与 SQL 报表", "repostOf": 514},
+            "matchedEvidence": "这里是只能揭晓后看到的依据"}
+    summary = {"id": 9, "newCount": 0, "observed": 1, "changed": 1, "repeated": 0, "closed": 0,
+               "uncertain": 0, "reposts": 1, "actions": 0, "recent": [{"id": 9, "startedAt": "2026-12-01T10:00:00"}]}
+    requests, jev_calls, awaiting_review = [], [], []
+    policy = {"minScore": 85, "maxCardClicksPerHour": 20, "previewReserve": 0}
+
+    def pool(route):
+        requests.append(parse_qs(urlsplit(route.request.url).query))
+        if requests[-1].get("roundId") == ["8"]:
+            return route.fulfill(status=409, json={"success": False, "message": "过期"})
+        route.fulfill(json={"success": True, "items": [item], "page": 1, "total": 1, "minScore": 85, "round": summary})
+
+    def profile(route):
+        if route.request.method == "PUT":
+            assert route.request.post_data_json == {"previewReserve": 3}
+            policy.update(previewReserve=3)
+        route.fulfill(json={"success": True, "data": policy})
+
+    def jev(route):
+        step = route.request.url.rsplit("/", 1)[1]
+        jev_calls.append(step)
+        if step == "status":
+            return route.fulfill(json={"available": True})
+        data = route.request.post_data_json
+        state = {"title": item["jobName"], "jd": item["jdSummary"], "criteria": "合成技能 SQL"}
+        if step == "preview":
+            return route.fulfill(json={"preview": state})
+        assert data == {"confirmed": True, "candidateId": 820, "preview": state, "criteria": state["criteria"]}
+        answers = {k: {"choice": choice, "confidence": 0.9} for k, choice in
+                   {"duties": "strong", "skills": "partial", "employment": "risk", "clarity": "clear"}.items()}
+        awaiting_review.append((route, {"answers": answers, "score": 80, "difference": -11, "verify": True}))
+
+    page.route(origin + "/api/match/candidates?*", pool)
+    page.route(origin + "/api/match/profile", profile)
+    page.route(origin + "/api/match/jev/*", jev)
+    page.route(origin + "/api/risk/status", lambda route: route.fulfill(json={"data": {
+        "remainingCardClicks": 3, "remainingDeliveries": 9, "todayDelivered": 0, "dailyLimit": 20}}))
+    page.goto(origin + "/candidates?platform=boss&radar=ROUND")
+    radar = page.get_by_role("region", name="岗位变化雷达")
+    expect(button(radar, "本轮观察", False)).to_have_attribute("aria-pressed", "true")
+    with page.expect_response("**/api/match/candidates?*"):
+        button(radar, "有变化", False).press("Enter")
+    with page.expect_response("**/api/match/candidates?*"):
+        page.get_by_label("候选排序").select_option("HR")
+    with page.expect_response("**/api/match/candidates?*"):
+        page.get_by_label("招聘信号").select_option("ACTIVE")
+    assert requests[-1]["radar"] == ["CHANGED"] and requests[-1]["sort"] == ["HR"]
+    assert requests[-1]["signal"] == ["ACTIVE"] and requests[-1]["page"] == ["1"]
+    page.get_by_text("对照本轮 JD 变化").click()
+    expect(page.get_by_text("仅负责 SQL 报表", exact=True)).to_be_visible()
+    expect(page.get_by_text("疑似重发 · 与更早的", exact=False)).to_be_visible()
+    page.get_by_label("BOSS 预留投递复核", exact=False).select_option("3")
+    expect(button(page, "BOSS直聘 抓岗预览")).to_be_disabled()
+    expect(button(page, "启动自动投递")).to_be_enabled()
+    expect(page.get_by_text("预览最多再用 0 次", exact=False)).to_be_visible()
+    helpers["assert_width"](page)
+    if pictures:
+        radar.scroll_into_view_if_needed()
+        radar.screenshot(path=pictures / "radar.png", animations="disabled")
+    summary["recent"].append({"id": 8, "startedAt": "2026-11-30T10:00:00"})
+    with page.expect_response("**/api/match/candidates?*"):
+        page.get_by_label("候选排序").select_option("SEEN")
+    page.get_by_label("观察轮次").select_option("8")
+    expect(page.get_by_text("所选轮次已过期或不存在。", exact=False)).to_be_visible()
+    with page.expect_response("**/api/match/candidates?*"):
+        button(page, "查看最近一轮").press("Enter")
+    expect(page.get_by_label("观察轮次")).to_have_value("")
+    assert "roundId" not in requests[-1]
+    requests.clear()
+    fields = ("id", "platform", "jobName", "companyName", "jdSummary", "location", "salary")
+    blind = {k: item[k] for k in fields}
+    page.route(origin + "/api/match/blind-sample?*", lambda route: route.fulfill(
+        json={"success": True, "items": [blind, {**blind, "id": 821}], "total": 2, "page": 1}))
+    page.goto(origin + "/candidates?blind=1")
+    panel = page.get_by_role("region", name="独立判断")
+    expect(panel).to_contain_text("云杉示例")
+    assert not requests and not jev_calls
+    for phrase in ("原 AI：", "91 分", "AI达标", item["matchedEvidence"]):
+        expect(panel).not_to_contain_text(phrase)
+    button(panel, "不合适").press("Enter")
+    expect(panel).to_contain_text(item["matchedEvidence"])
+    assert requests[-1]["candidateId"] == ["820"] and not jev_calls
+    button(panel, "Jev 独立复评").click()
+    panel.get_by_label("目标职责与已有技能").fill("合成技能 SQL")
+    button(panel, "本机预览外发内容").click()
+    expect(button(panel, "发送并复评一次")).to_be_disabled()
+    panel.get_by_role("checkbox", name="已核对以上内容", exact=False).check()
+    with page.expect_request("**/api/match/jev/review"):
+        button(panel, "发送并复评一次").click()
+    expect(button(panel, "不保存，看下一条")).to_be_disabled()
+    route, result = awaiting_review.pop()
+    route.fulfill(json=result)
+    expect(panel).to_contain_text("独立复评 80 分")
+    expect(button(panel, "不保存，看下一条")).to_be_enabled()
+    assert jev_calls == ["status", "preview", "review"]
+    assert not (helpers["state"](page) or {}).get("comparisons")
+    button(panel, "不合适").click()
+    button(panel, "仅在本机保存这条对照").click()
+    expect(page.get_by_role("region", name="本机对照结果")).to_contain_text("误推 1/1 · 100%")
+    entries = helpers["state"](page)["comparisons"]
+    assert len(entries) == 1 and entries[0]["vote"] == "no" and entries[0]["second"]["score"] == 80
+    assert not any(value in str(entries) for value in ("云杉示例", "库存周转", "合成技能", "供应链分析师"))
+    page.set_viewport_size({"width": 390, "height": 844})
+    helpers["assert_width"](page)
+    if pictures:
+        page.screenshot(path=pictures / "comparison-mobile.png", full_page=True, animations="disabled")
+    page.reload()
+    button(panel, "资料不足").press("Enter")
+    expect(panel).to_contain_text("你的盲标：资料不足")
+    another = page.context.new_page()
+    try:
+        another.route(origin + "/other-tab", lambda route: route.fulfill(content_type="text/html", body="<title>local</title>"))
+        another.goto(origin + "/other-tab")
+        another.evaluate("""key => {
+            const data = JSON.parse(localStorage.getItem(key))
+            data.comparisons[0].basis = 'employment'
+            localStorage.setItem(key, JSON.stringify(data))
+        }""", helpers["KEY"])
+        button(panel, "值得联系").click()
+        button(panel, "仅在本机保存这条对照").click()
+        expect(panel.get_by_role("alert")).to_contain_text("对照已变化")
+        assert helpers["state"](page)["comparisons"][0]["basis"] == "employment"
+    finally:
+        another.close()
+    page.locator("summary").filter(has_text="核对或移除本机记录").click()
+    button(page, "移除这条对照").click()
+    expect(page.get_by_role("region", name="本机对照结果")).to_contain_text("已保留 0 条")
+    assert not helpers["state"](page)["comparisons"]
+    item.update(id=823, platform="51job", delivered=1, jobUrl="https://jobs.51job.com/shanghai/823.html",
+                deliveryTrace={"day": "2025-11-01", "kind": "APPLICATION_CLICK", "jdSummary": "库存报表",
+                               "jdSource": "CARD", "resumeLabel": "", "resumeVersionId": "", "greetingDraft": ""})
+    projection = {k: item[k] for k in ("id", "platform", "jobName", "companyName")}
+    projection.update(day="2025-11-01", kind="APPLICATION_CLICK")
+    session = {"configured": True, "authorized": False}
+    reads = []
+
+    def guard(route):
+        if route.request.method == "POST":
+            session["authorized"] = route.request.post_data_json["code"] == "isolated-workspace-unlock-" * 2
+        route.fulfill(json=session)
+
+    def pending(route):
+        reads.append(session["authorized"])
+        route.fulfill(status=200 if session["authorized"] else 401, json={"success": True, "items": [projection]})
+
+    page.route(origin + "/api/local-access/session", guard)
+    page.route(origin + "/api/match/pending-actions", pending)
+    page.goto(origin + "/#verify")
+    region = page.get_by_role("region", name="候选操作核对")
+    expect(region.get_by_label("本地访问码")).to_be_visible()
+    assert not reads
+    region.get_by_label("本地访问码").fill("isolated-workspace-unlock-" * 2)
+    button(region, "解锁此浏览器").press("Enter")
+    page.get_by_role("link", name="查看该候选").click()
+    assert reads and all(reads)
+    expect(page.get_by_text("正在核对候选 #823", exact=False)).to_be_visible()
+    button(page, "转入进度").click()
+    page.get_by_role("link", name="回到今天核实").click()
+    button(page, "核实操作").click()
+    dialog = helpers["dialog"](page)
+    button(dialog, "本人核实已发出").click()
+    dialog.locator("summary").filter(has_text="登记招聘方消息").click()
+    dialog.get_by_label("脱敏消息（可选）").fill("请发一份最新简历，合成私有原话不应保存")
+    helpers["expect_selected"](dialog.get_by_label("核对消息分类"), "resume")
+    button(dialog, "确认关联消息").click()
+    expect(dialog.get_by_role("list", name="招聘方消息记录")).to_contain_text("索要简历")
+    assert "合成私有原话" not in str(helpers["state"](page))
+    helpers["close"](page)
+    tasks = page.get_by_role("list", name="今日必跟进岗位列表")
+    expect(tasks.get_by_role("listitem").filter(has_text="云杉示例")).to_have_count(1)
+    expect(tasks).to_contain_text("待回复 · 索要简历")
+    expect(tasks.get_by_role("listitem").filter(has_text="云杉示例")).not_to_contain_text("结果待核实")
+    helpers["assert_width"](page)
+    if pictures:
+        tasks.screenshot(path=pictures / "inbox.png", animations="disabled")
+    button(page, "处理首条消息").press("Enter")
+    button(dialog, "撤回登记").click()
+    button(dialog, "保留消息").click()
+    expect(dialog.get_by_role("list", name="招聘方消息记录")).to_be_visible()
+    button(dialog, "撤回登记").press("Enter")
+    button(dialog, "确认撤回消息").click()
+    expect(dialog.get_by_role("list", name="招聘方消息记录")).to_have_count(0)
+    helpers["close"](page)
+    expect(tasks).not_to_contain_text("待回复 · 索要简历")
+    assert helpers["state"](page)["manualActions"][0]["result"] == "confirmed"
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--screenshots", type=Path, help="Capture fictional candidate data only.")
+    args = parser.parse_args()
+    if args.screenshots:
+        args.screenshots.mkdir(parents=True, exist_ok=True)
     helpers = runpy.run_path(str(Path(__file__).with_name("workspace-browser.py")))
     handler = partial(helpers["StaticExport"], directory=helpers["EXPORT"])
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -400,8 +1013,10 @@ def main():
             errors = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(origin + "/assistant?candidateId=402")
+            expect(page.locator(".app-page-header h1")).to_have_text("AI 求职助理工作台")
             expect(page.get_by_placeholder("如：后端 / AI 应用开发工程师")).to_have_value("产品分析师")
             expect(page.get_by_label("快速带入候选总池岗位")).to_have_value("402")
+            check_copilot(page, helpers, origin)
             searches.clear()
             page.goto(origin + "/candidates")
             page.locator("summary").filter(has_text="建议核实原文").click()
@@ -469,6 +1084,19 @@ def main():
             checks.on("pageerror", lambda error: errors.append(str(error)))
             check_selected_drafts(checks, helpers, origin)
             checks.close()
+            policy = context.new_page()
+            policy.on("pageerror", lambda error: errors.append(str(error)))
+            check_current_policy(policy, helpers, origin, args.screenshots)
+            policy.close()
+            review = context.new_page()
+            review.on("pageerror", lambda error: errors.append(str(error)))
+            check_boss_review(review, helpers, origin)
+            check_closure(review, helpers, recorded, origin)
+            review.close()
+            upgrades = context.new_page()
+            upgrades.on("pageerror", lambda error: errors.append(str(error)))
+            check_upgrades(upgrades, helpers, origin, args.screenshots)
+            upgrades.close()
             check_platform_status(page, helpers, origin)
             assert not blocked and not errors, (blocked, errors)
             browser.close()
@@ -476,8 +1104,12 @@ def main():
         server.shutdown()
         server.server_close()
         thread.join()
+    print("Selection: threshold change and unavailable policy, stale dialog, review payload and platform-only actions passed")
+    print("Copilot: actual reply count, per-question drafts, stale results, missing score and partial STAR passed")
     print("Candidate pool: drafts, traces, skills, pagination, exports, filters, widths, daily total and sibling follow-up passed")
     print("Platform settings: focus, retry, poll cleanup, unsaved filters and BOSS keyboard selection passed")
+    print("BOSS: HR, employer signals, quotas, Jev consent, score comparison and read-only closure refresh passed")
+    print("Upgrades: radar filters, reserve, blind pairing, explicit local opt-in, exact action handoff and feedback passed")
 
 
 if __name__ == "__main__":

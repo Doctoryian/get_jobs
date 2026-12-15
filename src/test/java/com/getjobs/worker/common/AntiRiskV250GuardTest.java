@@ -17,6 +17,19 @@ import static org.junit.jupiter.api.Assertions.*;
 class AntiRiskV250GuardTest {
 
     @Test
+    void unavailableOrUnwritableQuotaNeverBecomesExtraCapacity() {
+        var guard = DeliverySafetyGuard.fromPreset("balanced", null).withExternalCardClickTracker(
+                () -> { throw new IllegalStateException("synthetic read error"); },
+                () -> { throw new IllegalStateException("synthetic write error"); });
+        assertTrue(guard.checkBeforeCardClick().shouldStopRun());
+        assertThrows(IllegalStateException.class, guard::recordCardClick);
+        var config = org.mockito.Mockito.mock(AppConfigStore.class);
+        var risk = new AccountRiskService(config, null);
+        assertThrows(IllegalStateException.class, risk::recordHourlyCardClick);
+        assertThrows(IllegalStateException.class, risk::recordHourlyDelivery);
+    }
+
+    @Test
     void recoveryPresetEnforcesWarmupBudgetsAndSuppressesFirstImgResume() {
         DeliverySafetyGuard recovery = DeliverySafetyGuard.fromPreset("recovery", null);
         assertEquals(DeliverySafetyGuard.PacePreset.RECOVERY, recovery.getPreset());
@@ -169,6 +182,18 @@ class AntiRiskV250GuardTest {
         assertEquals(12, snap.get("maxSessionMinutes"));
         assertEquals("caution", snap.get("healthLevel"));
         assertEquals("额度已满", snap.get("healthLabel"));
+        assertEquals(0, snap.get("remainingCardClicks"));
+        assertEquals(now + 3_600_001L, snap.get("cardRetryAt"));
+        assertEquals(4, snap.get("remainingDeliveries"));
+        assertEquals(0L, snap.get("deliveryRetryAt"));
+        // 切换到更低的上限后，仅过期第一条仍然没有空位。
+        store.put(AccountRiskService.KEY_HOURLY_CARD_TIMESTAMPS,
+                (now - 50_000) + "," + store.get(AccountRiskService.KEY_HOURLY_CARD_TIMESTAMPS));
+        assertEquals(now + 3_600_001L, risk.buildStatusSnapshot(2, 6, 6, 3, "recovery").get("cardRetryAt"));
+        store.clear();
+        var ready = risk.buildStatusSnapshot(2, 6, 6, 3, "recovery");
+        assertEquals(25, ready.get("remainingCardClicks"));
+        assertEquals(0L, ready.get("cardRetryAt"));
     }
 
     @Test

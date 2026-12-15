@@ -133,15 +133,16 @@ def local_route(context, origin, calls, blocked):
                 route.fulfill(status=200, content_type="text/event-stream", body="event: connected\ndata: {}\n\n")
             elif (settings or platform in platform_options) and parts.path in strategy and not parts.query:
                 route.fulfill(json=strategy[parts.path])
-            elif (settings or view.path == "/ai-config") and parts.path == "/api/risk/status" and not parts.query:
-                route.fulfill(json={"success": True, "data": {"healthLevel": "healthy", "todayDelivered": 0, "dailyLimit": 15}})
+            elif (settings or view.path in ("/ai-config", "/boss")) and parts.path == "/api/risk/status" and not parts.query:
+                route.fulfill(json={"success": True, "data": {"healthLevel": "healthy", "todayDelivered": 0,
+                                                              "dailyLimit": 15, "remainingCardClicks": 33, "remainingDeliveries": 12}})
             elif view.path == "/ai-config" and parts.path == "/api/ai/stats" and not parts.query:
                 route.fulfill(json={"success": True, "data": {"totalRequests": 37}})
             elif platform in platform_options and parts.path == f"/api/{platform}/status" and not parts.query:
                 route.fulfill(json={"running": False, "status": "stopped"})
             elif (platform in platform_options and parts.path == "/api/match/candidates"
-                  and parts.query == f"platform={platform}&size=25&decision=PENDING&minScore=70"):
-                route.fulfill(json={"success": True, "items": [], "total": 0})
+                  and parts.query == f"platform={platform}&size=25&review=true&decision=PENDING"):
+                route.fulfill(json={"success": True, "items": [], "total": 0, "minScore": 70})
             elif parts.path in fixtures:
                 route.fulfill(status=200, json=fixtures[parts.path])
             else:
@@ -167,13 +168,43 @@ def workspace_journey(browser, origin, pictures):
     expect(page.get_by_role("tab")).to_have_text(SEEKER_TABS)
     expect_navigation(page.get_by_role("navigation", name="应用导航", exact=True), SEEKER_TABS, FULL_TOOLS)
     expect(button(page, "切到招聘视角")).to_have_count(0)
-    expect(page).to_have_title("Get Jobs · 个人求职工作台")
+    expect(page).to_have_title("Get Job · 个人求职工作台")
+    journey = page.get_by_role("region", name="求职流程")
+    expect(journey.get_by_role("link", name="导入本机简历")).to_have_attribute("href", "/resume-import")
+    expect(journey.get_by_role("link", name="打开 AI 求职助理")).to_have_attribute("href", "/assistant")
+    expect(journey.get_by_role("link", name="核对候选与投递")).to_have_attribute("href", "/candidates")
+    platforms = journey.get_by_role("navigation", name="招聘平台设置")
+    expect(platforms.get_by_role("link")).to_have_count(4)
+    for path in ("/boss", "/liepin", "/51job", "/zhilian"):
+        expect(platforms.locator(f'a[href="{path}"]')).to_contain_text("已收录 0")
+    expect(journey).not_to_contain_text("投递中")
     if pictures:
         page.screenshot(path=pictures / "job-seeker-home.png", animations="disabled")
+        (pictures / "journey.aria.txt").write_text(journey.aria_snapshot(), encoding="utf-8")
     page.keyboard.press("Tab")
     expect(page.get_by_role("link", name="跳到主要内容")).to_be_focused()
     page.keyboard.press("Enter")
     expect(page.locator("#main-content")).to_be_focused()
+    button(journey, "编辑求职偏好", exact=False).press("Enter")
+    expect(dialog(page).get_by_role("heading", name="求职偏好", exact=False)).to_be_visible()
+    close(page)
+    page.get_by_role("tab", name="今天", exact=True).press("ArrowRight")
+    expect(page.get_by_role("tab", name="岗位雷达", exact=True)).to_be_focused()
+    page.keyboard.press("ArrowLeft")
+    expect(page.get_by_role("tab", name="今天", exact=True)).to_be_focused()
+    for theme in ("dark", "light"):
+        button(page, "切换深色主题" if theme == "dark" else "切换浅色主题").click()
+        expect(page.locator("html")).to_have_class(theme)
+        for width, height in ((1440, 900), (390, 844), (320, 760)):
+            page.set_viewport_size({"width": width, "height": height})
+            page.evaluate("window.scrollTo(0, 0)")
+            assert_width(page)
+            expect(journey).to_be_visible()
+            expect(journey.get_by_role("link", name="核对候选与投递")).to_be_in_viewport()
+            if pictures:
+                page.screenshot(path=pictures / f"journey-{theme}-{width}.png", animations="disabled")
+        page.set_viewport_size({"width": 1440, "height": 1024})
+    assert not calls and not external and state(page) is None
     button(page, "准备简历").click()
     expect(page).to_have_url(origin + "/#materials")
     expect(page.get_by_role("tab", name="简历材料")).to_have_attribute("aria-selected", "true")
@@ -220,6 +251,10 @@ def workspace_journey(browser, origin, pictures):
     back.click()
     expect(page.get_by_role("heading", level=1)).to_have_text(FULL_SETTINGS)
     expect(button(page, "刷新状态")).to_be_enabled()
+    expect(page.get_by_text("本小时投递 —/—", exact=True)).to_be_visible()
+    expect(page.get_by_text("本小时详情点击 —/—", exact=True)).to_be_visible()
+    if pictures:
+        page.screenshot(path=pictures / "strategy-light.png", animations="disabled")
     expect(page.get_by_role("link", name="BOSS 直聘", exact=True)).to_be_visible()
     page.goto(origin + "/#recruiting")
     expect(page.get_by_role("heading", level=1)).to_have_text("今天")
@@ -227,6 +262,24 @@ def workspace_journey(browser, origin, pictures):
     expect(page.get_by_role("heading", level=1)).to_have_text("今天")
     assert all(method == "GET" for method, _ in calls), calls
     assert not external and not page_errors and state(page) == saved, (external, page_errors)
+    button(journey, "编辑求职偏好", exact=False).click()
+    dialog(page).get_by_label("目标岗位关键词").fill("数据分析、产品分析、商业分析、资深数据分析工程师")
+    dialog(page).get_by_label("期望地点").fill("杭州、上海")
+    dialog(page).get_by_label("期望最低月薪（K）").fill("16")
+    button(dialog(page), "保存偏好").click()
+    page.reload()
+    expect(journey).to_contain_text("资深数据分析工程师")
+    expect(journey).to_contain_text("杭州、上海")
+    expect(journey).to_contain_text("16K")
+    page.set_viewport_size({"width": 320, "height": 760})
+    assert_width(page)
+    assert state(page)["preferences"]["minimumK"] == "16" and not external and not page_errors
+    page.evaluate("(key) => localStorage.setItem(key, '{invalid')", KEY)
+    page.reload()
+    expect(page.get_by_text("本机工作台数据无法读取", exact=False)).to_be_visible()
+    expect(journey).to_have_count(0)
+    expect(button(page, "管理本机数据")).to_be_enabled()
+    assert page.evaluate("(key) => localStorage.getItem(key)", KEY) == "{invalid"
     context.close()
     print("✓ 求职动线：仅五个求职页签，简历与设置可往返，旧招聘链接回到今天", flush=True)
 
@@ -293,6 +346,8 @@ def desktop(browser, origin, pictures):
 
     button(page, "体验示例").click()
     expect(page.get_by_text("当前为示例模式", exact=False)).to_be_visible()
+    tab(page, "今天")
+    expect(page.get_by_role("region", name="求职流程")).to_have_count(0)
     tab(page, FULL_SETTINGS)
     expect(page.get_by_role("heading", name="示例模式不连接招聘平台")).to_be_visible()
     expect(page.get_by_role("link", name="BOSS 直聘", exact=True)).to_have_count(0)
@@ -679,7 +734,7 @@ def legacy_city_keyboard(page):
 def legacy_routes(browser, origin):
     routes = {
         "/": "今天", "/env-config": "环境配置", "/ai-config": "AI 与通知",
-        "/boss": "Boss直聘配置", "/liepin": "猎聘配置", "/51job": "51job配置", "/zhilian": "智联招聘配置",
+        "/boss": "BOSS 直聘", "/liepin": "猎聘配置", "/51job": "51job配置", "/zhilian": "智联招聘配置",
         "/boss/analysis": "Boss 投递分析", "/51job/analysis": "51job 投递分析", "/zhilian/analysis": "智联 投递分析",
     }
     for width, height in ((1440, 1024), (390, 844), (320, 760)):
@@ -712,6 +767,10 @@ def legacy_routes(browser, origin):
                     expect(page.get_by_role("link", name="返回" + FULL_SETTINGS)).to_have_attribute("href", "/#channels")
                     assert page.locator("#main-content").evaluate("item => getComputedStyle(item).backgroundColor") == shell, path
                     assert heading.evaluate("item => getComputedStyle(item).fontSize") == size, path
+                if path == "/boss":
+                    expect(page.locator("[aria-label='BOSS 可用额度']")).to_contain_text("详情剩余 33 次")
+                    expect(button(page, "抓岗预览（不投递）")).to_be_disabled()
+                    expect(button(page, "开始自动投递")).to_be_disabled()
                 if path == "/env-config":
                     switch = page.get_by_role("switch", name="企业微信发送开关")
                     expect(switch).to_have_attribute("aria-checked", "false")
@@ -944,6 +1003,23 @@ def resume_import(browser, origin, pictures):
     expect(page.get_by_role("heading", level=1)).to_have_text("导入与核对简历")
     files = page.get_by_label("简历文件")
     expect(files).to_be_enabled()
+    steps = page.get_by_role("list", name="导入步骤")
+    expect(steps.get_by_role("listitem")).to_have_count(3)
+    expect(steps.locator('[aria-current="step"]')).to_contain_text("导入原件")
+    expect(page.get_by_text("点击或拖入简历", exact=True)).to_be_visible()
+    if pictures:
+        (pictures / "import.aria.txt").write_text(steps.aria_snapshot(), encoding="utf-8")
+    for theme in ("light", "dark"):
+        if theme == "dark":
+            button(page, "切换深色主题").click()
+            expect(page.locator("html")).to_have_class("dark")
+        for width, height in ((1440, 900), (390, 844), (320, 760)):
+            page.set_viewport_size({"width": width, "height": height})
+            assert_width(page)
+            if pictures:
+                page.screenshot(path=pictures / f"import-{theme}-{width}.png", animations="disabled")
+    button(page, "切换浅色主题").click()
+    page.set_viewport_size({"width": 1280, "height": 920})
     files.set_input_files({"name": "unsupported.svg", "mimeType": "image/svg+xml", "buffer": b"<svg/>"})
     button(page, "识别并保存原件").click()
     expect(page.locator("#main-content").get_by_role("alert")).to_contain_text("请选择非空")
@@ -982,6 +1058,7 @@ def resume_import(browser, origin, pictures):
     button(page, "识别并保存原件").click()
     target = page.get_by_label("目标方向", exact=True)
     expect(target).to_have_value("合成初始目标")
+    expect(steps.locator('[aria-current="step"]')).to_contain_text("核对文字")
     expect(target).to_have_accessible_description("识别自第 1 页 · PDF 文字层，请核对")
     expect(page.get_by_text("找到不一致的候选值", exact=False)).to_be_visible()
     page.get_by_text("查看识别原文与页码", exact=True).click()
@@ -1021,7 +1098,17 @@ def resume_import(browser, origin, pictures):
     save.click()
     read_only = page.locator('dl[aria-label="只读核对版本"]')
     expect(read_only).to_contain_text("人工已复核目标")
+    expect(steps.locator('[aria-current="step"]')).to_contain_text("保存版本")
+    before = list(calls)
+    files.set_input_files(dict(pdf, name="改选的另一份.pdf"))
+    expect(steps.locator('[aria-current="step"]')).to_contain_text("导入原件")
+    expect(read_only).to_have_count(0)
+    expect(target).to_have_count(0)
+    button(page, "取消选择").click()
+    expect(read_only).to_contain_text("人工已复核目标")
+    assert calls == before
     button(page, "用此版作修订草稿").click()
+    expect(steps.locator('[aria-current="step"]')).to_contain_text("核对文字")
     expect(target).to_have_value("人工已复核目标")
     label.fill("第二版合成简历")
     target.fill("第二版核对目标")
@@ -1533,8 +1620,22 @@ def application_worklist(page, restore, backup, today):
     with_interview = dict(fixture, jobs=[interviewed, ready, sent])
     use(with_interview, "查看求职进度")
     expect(button(page, "查看待本人投递")).to_have_count(0)
+    today_meeting = dict(interviewed, interviews=[dict(round_, date=today)])
+    use(dict(with_interview, jobs=[today_meeting, ready, sent]), "查看首场面试或回访")
+    expect(page.get_by_text("合成业务一面 · 今天 14:00", exact=True)).to_have_count(1)
+    expect(page.get_by_text("今日必跟进已全部清零")).to_have_count(0)
+    button(page, "查看首场面试或回访").press("Enter")
+    expect(dialog(page)).to_contain_text("合成业务一面")
+    close(page)
     with_due = dict(with_interview, jobs=[interviewed, dict(ready, followUp=today), sent])
     use(with_due, "查看待跟进")
+    journey = page.get_by_role("region", name="求职流程")
+    expect(journey).to_have_attribute("data-compact", "true")
+    for width in (1440, 390, 320):
+        page.set_viewport_size({"width": width, "height": 844})
+        page.evaluate("window.scrollTo(0, 0)")
+        expect(page.get_by_role("region", name="今日必跟进", exact=True)).to_be_in_viewport()
+        assert_width(page)
     button(page, "查看待跟进").press("Enter")
     expect(page.get_by_role("tab", name="求职进度", exact=True)).to_have_attribute("aria-selected", "true")
     assert state(page) == with_due
@@ -1570,6 +1671,11 @@ def unscheduled_follow_ups(page, restore, backup, today):
     restore(json.dumps(fixture, ensure_ascii=False).encode())
     week = page.get_by_role("region", name="近 7 天求职复盘", exact=True)
     expect(week.get_by_text("近 7 天没有到期或尚未安排跟进的已确认投递。", exact=True)).to_be_visible()
+    expect(button(page, "核实首条结果")).to_be_visible()
+    inbox = page.get_by_role("list", name="今日必跟进岗位列表").get_by_role("listitem")
+    expect(inbox).to_have_count(2)
+    expect(inbox.first).to_contain_text(pending["title"])
+    expect(inbox.last).to_contain_text(primary["title"])
     button(page, "查看未安排跟进").press("Enter")
     expect(page.get_by_role("tab", name="求职进度", exact=True)).to_have_attribute("aria-selected", "true")
     panel = page.get_by_role("region", name="已投未安排跟进", exact=True)
@@ -1589,6 +1695,16 @@ def unscheduled_follow_ups(page, restore, backup, today):
         assert_width(page)
         close(page)
         expect(opener).to_be_focused()
+    # Reopen before the browser delivers the old dialog's queued close event.
+    opener.press("Enter")
+    expect(date_input).to_be_focused()
+    date_input.fill(tomorrow)
+    button(details, "关闭窗口").evaluate("close => { close.click(); document.activeElement.click() }")
+    expect(date_input).to_be_focused()
+    expect(date_input).to_have_value("")
+    page.keyboard.press("Escape")
+    expect(details).to_have_count(0)
+    expect(opener).to_be_focused()
     assert state(page) == fixture
     opener.click()
     date_input.fill(today)
@@ -2525,6 +2641,11 @@ def packaged_navigation(browser, origin):
     try:
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
+        page.route(origin + "/api/local-access/session", lambda route: route.fulfill(json={"configured": True, "authorized": True}))
+        page.route(origin + "/api/desktop/settings", lambda route: route.fulfill(json={
+            "version": "2.6.0", "channel": "trial", "autoCheck": False, "updateStatus": "IDLE",
+            "closeAction": "ASK", "trayAvailable": True, "releasesPage": "https://example.invalid/releases",
+        }))
         page.goto(origin)
         expect(page.get_by_role("tab")).to_have_text(PORTABLE_TABS)
         expect_navigation(page.get_by_role("navigation", name="应用导航", exact=True), PORTABLE_TABS, {})
@@ -2541,6 +2662,16 @@ def packaged_navigation(browser, origin):
         expect(page.get_by_role("heading", name="简历材料", level=1, exact=True)).to_be_visible()
         expect(page.get_by_role("link", name="AI 与通知", exact=True)).to_have_attribute("href", "/ai-config?from=materials")
         expect(unsupported).to_have_count(0)
+        button(page, "应用设置").click()
+        tab(page, "关于")
+        about = page.get_by_role("tabpanel", name="关于")
+        for text in ("便携版", "v2.6.0", "%LOCALAPPDATA%\\GetJob", "手动安装", "当前浏览器"):
+            expect(about).to_contain_text(text)
+        page.set_viewport_size({"width": 320, "height": 844})
+        assert_width(page)
+        tab(page, "更新")
+        expect(page.get_by_role("checkbox", name="自动检查并提醒")).not_to_be_checked()
+        expect(page.get_by_role("button", name="检查更新")).to_be_enabled()
         assert not errors, errors
         assert state(page) is None
         print("✓ 便携版：五个工作台页签，保留 AI 与通知及历史导入，隐藏七个全功能版入口，零浏览器异常", flush=True)

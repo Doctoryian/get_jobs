@@ -1,38 +1,40 @@
-@tailwind base;
-@tailwind components;
-@tailwind utilities;
+@import "tailwindcss/base";
+@import "tailwindcss/components";
+@import "tailwindcss/utilities";
 
 @layer base {
   :root {
-    --background: 210 20% 97%;
-    --foreground: 218 26% 14%;
+    --background: 253 70% 98%;
+    --foreground: 246 38% 18%;
     --card: 0 0% 100%;
     --card-foreground: var(--foreground);
     --popover: 0 0% 100%;
     --popover-foreground: var(--foreground);
-    --primary: 168 72% 28%;
+    --primary: 256 67% 49%;
     --primary-foreground: 0 0% 100%;
-    --secondary: 210 18% 93%;
+    --secondary: 251 59% 94%;
     --secondary-foreground: var(--foreground);
-    --muted: 210 18% 94%;
-    --muted-foreground: 215 14% 41%;
-    --accent: 166 56% 94%;
-    --accent-foreground: 168 74% 24%;
+    --muted: 249 44% 95%;
+    --muted-foreground: 247 15% 40%;
+    --accent: 254 88% 94%;
+    --accent-foreground: 255 67% 41%;
     --destructive: 348 70% 42%;
     --destructive-foreground: 0 0% 100%;
-    --border: 214 16% 88%;
-    --input: 214 15% 78%;
-    --ring: 168 72% 32%;
-    --radius: 0.5rem;
-    --app-panel-radius: 0.75rem;
-    --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
-    --shadow-sm: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
-    --shadow-md: 0 8px 24px -4px rgba(15, 23, 42, 0.1), 0 2px 6px -2px rgba(15, 23, 42, 0.05);
+    --border: 249 38% 89%;
+    --input: 248 25% 76%;
+    --ring: 255 74% 53%;
+    --radius: .68rem;
+    --app-panel-radius: 1.1rem;
+    --shadow-xs: 0 2px 4px rgba(50, 32, 100, .045);
+    --shadow-sm: 0 8px 24px -12px rgba(56, 34, 120, .15), inset 0 1px 0 #ffffffa6;
+    --shadow-md: 0 18px 44px -12px rgba(56, 34, 120, .19), 0 3px 8px -2px rgba(56, 34, 120, .06);
+    --app-glow: #b59aff32;
+    --app-action: linear-gradient(116deg, #8050dc, #6740d9 54%, #7b42ce);
 
     --color-stroke: hsl(var(--border));
     --color-strokedark: hsl(var(--border));
     --color-hoverdark: #1e2936;
-    --color-titlebg: #ccfbf1;
+    --color-titlebg: hsl(var(--accent));
     --color-titlebg2: #fef3c7;
     --color-titlebgdark: #334155;
     --color-btndark: #1e293b;
@@ -42,7 +44,7 @@
     --color-blacksection: #161d24;
     --color-primary: hsl(var(--primary));
     --color-primaryho: hsl(var(--accent-foreground));
-    --color-meta: #14b8a6;
+    --color-meta: hsl(var(--primary));
     --color-waterloo: hsl(var(--muted-foreground));
     --color-manatee: hsl(var(--muted-foreground));
     --color-alabaster: #f8fafc;
@@ -51,27 +53,28 @@
   }
 
   .dark {
-    --background: 216 24% 9%;
-    --foreground: 210 24% 94%;
-    --card: 216 22% 13%;
+    --background: 244 36% 8%;
+    --foreground: 248 70% 97%;
+    --card: 244 29% 13%;
     --card-foreground: var(--foreground);
-    --popover: 216 22% 15%;
+    --popover: 246 27% 16%;
     --popover-foreground: var(--foreground);
-    --primary: 166 64% 52%;
-    --primary-foreground: 216 32% 10%;
-    --secondary: 216 18% 18%;
+    --primary: 259 96% 79%;
+    --primary-foreground: 250 43% 12%;
+    --secondary: 248 26% 20%;
     --secondary-foreground: var(--foreground);
-    --muted: 216 18% 17%;
-    --muted-foreground: 214 14% 68%;
-    --accent: 168 38% 18%;
-    --accent-foreground: 166 68% 76%;
+    --muted: 247 24% 18%;
+    --muted-foreground: 247 22% 74%;
+    --accent: 253 42% 24%;
+    --accent-foreground: 260 96% 86%;
     --destructive: 350 62% 48%;
     --destructive-foreground: 0 0% 100%;
-    --border: 216 16% 23%;
-    --input: 215 15% 32%;
-    --ring: 166 64% 56%;
+    --border: 247 22% 25%;
+    --input: 248 23% 38%;
+    --ring: 259 96% 77%;
+    --app-glow: #7644fa1a;
     --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
-    --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.35);
+    --shadow-sm: 0 8px 24px -12px #0704149c, inset 0 1px 0 #ffffff08;
     --shadow-md: 0 12px 32px -4px rgba(0, 0, 0, 0.55);
   }
 }
@@ -92,31 +95,39 @@
     flex: 1 1 0%;
     min-width: 0;
     padding: clamp(1rem, 2.6vw, 2rem) clamp(.75rem, 2.8vw, 2.25rem);
-    background: hsl(var(--background));
+    background-color: hsl(var(--background));
+    background-image: radial-gradient(ellipse 65% 36rem at 69% 9rem, var(--app-glow), transparent),
+                      radial-gradient(ellipse 70% 44rem at 5% 22rem, var(--app-glow), transparent);
   }
 
   .app-frame { max-width: 1240px; min-width: 0; margin-inline: auto; }
 
   :where(.app-surface, .ws-panel, .ws-job) {
-    background: hsl(var(--card));
+    background: hsl(var(--card) / .87);
     color: hsl(var(--card-foreground));
     border: 1px solid hsl(var(--border));
     border-radius: var(--app-panel-radius);
-    box-shadow: var(--shadow-xs);
+    box-shadow: var(--shadow-sm);
   }
 
   .app-sidebar {
     color: hsl(var(--foreground));
-    background: hsl(var(--card));
+    background: linear-gradient(hsl(var(--card) / .8), hsl(var(--card) / .5));
     box-shadow: var(--shadow-xs);
   }
   .app-sidebar :where(p, small), .app-sidebar-note { color: hsl(var(--muted-foreground)); }
   .app-brand { color: hsl(var(--foreground)); }
   .app-brand-mark {
-    background: linear-gradient(135deg, hsl(var(--primary)) 0%, hsl(168 78% 22%) 100%);
-    color: hsl(var(--primary-foreground));
-    box-shadow: 0 2px 6px hsl(var(--primary) / 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    background: linear-gradient(140deg, #d7baff, #9161ef 48%, #6135cb);
+    color: white;
+    box-shadow: 0 4px 14px #713bd637, inset 0 1px 2px #ffffff87;
   }
+  .app-primary {
+    color: white;
+    background-image: var(--app-action);
+    box-shadow: 0 4px 12px #5620b526, inset 0 1px 0 #ffffff3b;
+  }
+  .app-primary:hover:not(:disabled) { filter: brightness(.93); }
   .app-menu a, .app-nav-control {
     border-radius: var(--radius);
     color: hsl(var(--muted-foreground));
@@ -149,32 +160,15 @@
     background: hsl(var(--primary));
     color: hsl(var(--primary-foreground));
   }
-  .app-nav-dot {
+  .app-nav-rail-item .app-nav-badge {
     position: absolute;
-    top: .42rem;
-    right: .42rem;
-    width: .45rem;
-    height: .45rem;
-    border-radius: 99px;
-    background: hsl(var(--primary));
+    top: -.18rem;
+    right: -.25rem;
+    min-width: 1rem;
+    height: 1rem;
+    padding-inline: .18rem;
+    font-size: .625rem;
     box-shadow: 0 0 0 2px hsl(var(--card));
-  }
-  .app-nav-rail-item[data-tooltip]:hover::after {
-    content: attr(data-tooltip);
-    position: absolute;
-    left: calc(100% + .6rem);
-    top: 50%;
-    transform: translateY(-50%);
-    z-index: 60;
-    white-space: nowrap;
-    pointer-events: none;
-    padding: .3rem .6rem;
-    border-radius: .45rem;
-    background: hsl(var(--foreground));
-    color: hsl(var(--background));
-    font-size: .76rem;
-    font-weight: 600;
-    box-shadow: var(--shadow-md);
   }
   .app-sidebar :where(button, summary) { cursor: pointer; }
   .app-mobile-menu summary { list-style: none; }

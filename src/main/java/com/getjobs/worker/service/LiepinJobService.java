@@ -1,6 +1,7 @@
 package com.getjobs.worker.service;
 
 import com.getjobs.application.entity.JobMatchCandidateEntity;
+import com.getjobs.application.service.CandidateRadar;
 import com.getjobs.application.service.ConfigService;
 import com.getjobs.application.service.NotificationService;
 import com.getjobs.application.service.ResumeMatchService;
@@ -121,7 +122,8 @@ public class LiepinJobService implements JobPlatformService {
             liepin.setProgressCallback(cb);
             liepin.setShouldStopCallback(stopped::getAsBoolean);
 
-            resultCount = playwrightManager.callOnPlaywright(() -> stopped.getAsBoolean() ? 0 : liepin.execute());
+            resultCount = playwrightManager.callOnPlaywright(CandidateRadar.capture(resumeMatchService, stopped,
+                    () -> liepin.execute()));
 
             if (scanOnly) {
                 progressCallback.accept(JobProgressMessage.success(PLATFORM,
@@ -191,12 +193,16 @@ public class LiepinJobService implements JobPlatformService {
                         (cur != null && tot != null) ? JobProgressMessage.progress(PLATFORM, msg, cur, tot) : JobProgressMessage.info(PLATFORM, msg));
                 notificationService.onProgress(PLATFORM, msg, cur, tot);
             });
-            sent = playwrightManager.callOnPlaywright(() -> stopped.getAsBoolean() ? 0 : liepin.deliverCandidates(candidates));
+            sent = playwrightManager.callOnPlaywright(CandidateRadar.capture(resumeMatchService, stopped,
+                    () -> liepin.deliverCandidates(candidates)));
             if (sent > 0) {
                 resumeMatchService.incrementTodayDeliveredCount(sent);
             }
-            progressCallback.accept(JobProgressMessage.success(PLATFORM, String.format("猎聘定向投递完成，共发起 %d 个聊天", sent)));
-            notificationService.onTaskFinish(PLATFORM, sent, "精准勾选投递完成");
+            String summary = "猎聘定向任务：" + sent + "/" + candidates.size() + " 个岗位已点击，"
+                    + (sent < candidates.size() ? "其余未操作，请重新核对。" : "请在原平台核实结果。");
+            progressCallback.accept(sent < candidates.size() ? JobProgressMessage.warning(PLATFORM, summary)
+                    : JobProgressMessage.success(PLATFORM, summary));
+            notificationService.onTaskFinish(PLATFORM, sent, summary);
             return sent;
         } catch (Exception e) {
             log.error("猎聘定向投递失败", e);

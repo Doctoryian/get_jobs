@@ -1,6 +1,10 @@
 package com.getjobs.worker.boss;
 
 import com.getjobs.application.service.BossService;
+import com.getjobs.application.service.ResumeMatchService;
+import com.getjobs.application.entity.JobMatchCandidateEntity;
+import com.getjobs.worker.common.DeliverySafetyGuard;
+import com.getjobs.worker.common.HumanBehaviorPacer;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.*;
@@ -37,9 +41,12 @@ class BossRepeatChatTest {
         when(more.getAttribute("href")).thenReturn("/job_detail/test.html");
         when(listing.context()).thenReturn(context);
         when(context.newPage()).thenReturn(detail);
+        when(detail.url()).thenReturn("https://www.zhipin.com/job_detail/test.html?ref=fixture");
+        when(detail.locator(anyString())).thenReturn(mock(Locator.class));
         when(detail.locator("a.btn-startchat, a.op-btn-chat")).thenReturn(button);
         when(button.count()).thenReturn(1);
         when(button.first()).thenReturn(button);
+        when(button.isVisible()).thenReturn(true);
         when(button.textContent()).thenReturn(text);
         when(detail.locator("div#chat-input.chat-input[contenteditable='true'], textarea.input-area")).thenReturn(input);
         when(input.count()).thenReturn(1);
@@ -54,19 +61,153 @@ class BossRepeatChatTest {
         submission.setAccessible(true);
         Job job = new Job();
         if ("继续沟通".equals(text)) job.setJobInfo("已有会话不会调用AI重新分析此JD");
-        try (var ignored = mockStatic(PlaywrightUtil.class);
+        try (var playwright = mockStatic(PlaywrightUtil.class);
              var navigators = mockConstruction(BossChatNavigator.class, (navigator, construction) -> {
+                 doAnswer(inv -> { detail.close(); return null; }).when(navigator).close();
                  when(navigator.open(any(), anyBoolean(), anyBoolean(), any(), anyLong())).thenAnswer(invocation -> {
                      button.click();
                      return new BossChatNavigator.Chat(detail, input, "继续沟通".equals(text));
                  });
              })) {
             assertEquals(expected, submission.invoke(boss, "Java", job));
+            if (expected) playwright.verify(() -> PlaywrightUtil.sleep(1), atLeastOnce());
+            assertEquals(1, navigators.constructed().size());
+            verify(navigators.constructed().getFirst()).close();
         }
         verify(button, times(expected ? 1 : 0)).click();
         verify(input, times(expected ? 1 : 0)).fill("继续沟通".equals(text) ? "自定义跟进消息" : config.getSayHi());
         verify(send, times(expected ? 1 : 0)).click();
         verify(detail).close();
+    }
+
+    @Test void selectedDeliveryChecksDetailLimitBeforeOpeningAnything() throws Exception {
+        var boss = new Boss(mock(BossService.class), null, null);
+        var config = new BossConfig();
+        config.setSayHi("测试");
+        boss.setConfig(config);
+        var page = mock(Page.class);
+        boss.setPage(page);
+        var guard = DeliverySafetyGuard.fromPreset("balanced", null);
+        guard.withExternalCardClickTracker(() -> 1000, () -> fail("已满时不消耗新额度"));
+        var field = Boss.class.getDeclaredField("safetyGuard");
+        field.setAccessible(true);
+        field.set(boss, guard);
+        var job = new JobMatchCandidateEntity();
+        job.setPlatform("boss");
+        job.setJobUrl("https://www.zhipin.com/job_detail/limited.html");
+        job.setDecision("MATCH");
+        job.setDelivered(0);
+        assertEquals(0, boss.deliverCandidates(java.util.List.of(job)));
+        assertTrue(boss.report("selected", null).stopReason().contains("上限"));
+        verifyNoInteractions(page);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"open,true", "closed,false", "wrong-id,false", "failed,false", "write-failed,true", "duplicate,false",
+            "stale-before-chat,false", "stale-before-send,false", "edited-input,false", "repeat,true", "stale-second,false"})
+    void selectedDeliveryChecksTheLivePageAndUsesTheReviewedDraft(String scenario, boolean clicked) throws Exception {
+        var service = mock(BossService.class);
+        var pool = mock(ResumeMatchService.class);
+        Boss boss = new Boss(service, null, null);
+        var field = Boss.class.getDeclaredField("resumeMatchService");
+        field.setAccessible(true);
+        field.set(boss, pool);
+        var guard = spy(DeliverySafetyGuard.fromPreset("balanced", null));
+        doNothing().when(guard).humanPacedWaitAndMaybeBreak(any(), any());
+        when(pool.createSafetyGuard(null)).thenReturn(guard);
+        BossConfig config = new BossConfig();
+        config.setEnableAI(false);
+        config.setSayHi("平台默认开场白");
+        config.setSendImgResume(false);
+        boss.setConfig(config);
+        boss.prepare();
+        var job = new JobMatchCandidateEntity();
+        job.setId(7L);
+        job.setPlatform("boss");
+        job.setCompanyName("合成公司");
+        job.setJobName("数据工程师");
+        job.setJobUrl("https://www.zhipin.com/job_detail/fixture.html");
+        job.setGreetingDraft("已核对的岗位话术");
+        job.setDecision("MATCH");
+        job.setDelivered(0);
+        boolean repeat = "repeat".equals(scenario);
+        boolean afterOpen = "stale-before-send".equals(scenario) || "edited-input".equals(scenario);
+        config.setAllowRepeatChat(repeat);
+        config.setRepeatChatMessages("另一个未经确认的随机内容");
+        String message = repeat ? "核对过的跟进内容" : job.getGreetingDraft();
+        job.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("a".repeat(64), job.getGreetingDraft(),
+                repeat ? message : null, null, 0, null, null));
+        when(pool.findCandidateById(7L)).thenReturn(job);
+        when(pool.isSelectionCurrent(job)).thenReturn(true, !"stale-before-chat".equals(scenario),
+                !"stale-before-send".equals(scenario));
+        if ("duplicate".equals(scenario)) {
+            when(pool.findDeliveredPlatformCrossPlatform("boss", "合成公司", "数据工程师")).thenReturn("猎聘");
+        }
+        when(pool.markCandidateAction(job)).thenReturn(!"write-failed".equals(scenario));
+        Page listing = mock(Page.class), detail = mock(Page.class);
+        var context = mock(BrowserContext.class);
+        when(listing.context()).thenReturn(context);
+        when(context.newPage()).thenReturn(detail);
+        when(detail.url()).thenReturn("wrong-id".equals(scenario) ? job.getJobUrl().replace("fixture", "different") : job.getJobUrl());
+        Locator states = mock(Locator.class), button = mock(Locator.class), input = mock(Locator.class), send = mock(Locator.class);
+        when(detail.locator(anyString())).thenReturn(states);
+        when(detail.locator("a.btn-startchat, a.op-btn-chat")).thenReturn(button);
+        when(detail.locator("div.send-message, button[type='send'].btn-send, button.btn-send")).thenReturn(send);
+        when(states.allTextContents()).thenReturn(java.util.List.of("closed".equals(scenario) ? "该职位已关闭" : "招聘中"));
+        if ("failed".equals(scenario)) when(detail.navigate(anyString(), any())).thenReturn(mock(Response.class));
+        when(button.count()).thenReturn(1);
+        when(button.first()).thenReturn(button);
+        when(button.isVisible()).thenReturn(true);
+        when(button.textContent()).thenReturn(repeat ? "继续沟通" : "立即沟通");
+        when(input.first()).thenReturn(input);
+        when(input.evaluate(anyString())).thenReturn("edited-input".equals(scenario) ? "网页改动了内容" : message);
+        when(send.count()).thenReturn(1);
+        when(send.first()).thenReturn(send);
+        boss.setPage(listing);
+        try (var pacer = mockStatic(HumanBehaviorPacer.class);
+             var navigators = mockConstruction(BossChatNavigator.class, (navigator, ignored) ->
+                     when(navigator.open(any(), anyBoolean(), anyBoolean(), any(), anyLong()))
+                             .thenReturn(new BossChatNavigator.Chat(detail, input, repeat)))) {
+            if ("stale-second".equals(scenario)) {
+                var second = new JobMatchCandidateEntity();
+                second.setId(8L);
+                second.setPlatform("boss");
+                second.setJobUrl(job.getJobUrl().replace("fixture", "another"));
+                second.setDeliveryReview(job.getDeliveryReview());
+                when(pool.findCandidatesByIds(java.util.List.of(7L, 8L))).thenReturn(java.util.List.of(job));
+                assertEquals(0, boss.deliverCandidates(java.util.List.of(job, second)));
+                assertNotNull(boss.report("selected", null).stopReason());
+                verify(context, never()).newPage();
+                verify(send, never()).click();
+                return;
+            }
+            assertEquals(clicked ? 1 : 0, boss.deliverCandidates(java.util.List.of(job)));
+            if ("duplicate".equals(scenario)) {
+                assertTrue(navigators.constructed().isEmpty());
+                verify(context, never()).newPage();
+                var report = boss.report("selected", null);
+                assertEquals(0, report.details());
+                assertEquals(1, report.reasons().get("已跨平台操作"));
+                return;
+            }
+            var navigator = navigators.constructed().getFirst();
+            verify(navigator).close();
+            verify(navigator, times(clicked || afterOpen ? 1 : 0)).open(any(), anyBoolean(), anyBoolean(), any(), anyLong());
+            pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(eq(detail), eq(input), eq(message), any()),
+                    times(clicked || afterOpen ? 1 : 0));
+        }
+        verify(send, times(clicked ? 1 : 0)).click();
+        verify(pool, times(clicked ? 1 : 0)).incrementTodayDeliveredCount(1);
+        verify(pool, times(clicked ? 1 : 0)).markCandidateAction(job);
+        verify(service, times("closed".equals(scenario) ? 1 : 0)).observeBossJob(argThat(
+                observation -> "fixture".equals(observation.getEncryptId()) && "该职位已关闭".equals(observation.getRecruitmentStatus())));
+        var report = boss.report("selected", null);
+        assertEquals(1, report.details());
+        assertEquals(clicked ? 1 : 0, report.initiated());
+        assertEquals(clicked || afterOpen ? 1 : 0, report.eligible());
+        if (afterOpen || "stale-before-chat".equals(scenario)) assertNotNull(report.stopReason());
+        if ("closed".equals(scenario)) assertEquals(1, report.reasons().get("岗位已关闭"));
+        if ("write-failed".equals(scenario)) assertTrue(report.stopReason().contains("记录失败"));
     }
 
     @Test

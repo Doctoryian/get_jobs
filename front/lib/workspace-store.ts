@@ -1,7 +1,7 @@
 'use client'
 
-import { useSyncExternalStore } from 'react'
-import { emptyWorkspace, parseWorkspace, type Workspace } from './workspace.ts'
+import { useEffect, useMemo, useSyncExternalStore } from 'react'
+import { bossPostingId, emptyWorkspace, parseWorkspace, withBossClosures, type Workspace } from './workspace.ts'
 
 const KEY = 'get-jobs:workspace:v1'
 const UPDATE = 'get-jobs:workspace-updated'
@@ -41,6 +41,48 @@ function subscribe(listener: () => void) {
 
 export function useWorkspace() {
   return useSyncExternalStore(subscribe, readWorkspaceSnapshot, () => SERVER)
+}
+
+// 导航角标和工作台读取同一份临时观察值。只有当前页面的负责人轮询，不改 localStorage 或备份。
+const NO_STATUS = { closed: new Set<string>(), known: false, failed: false }
+let bossStatus = NO_STATUS
+
+export function useBossWorkspace(refreshHere: boolean) {
+  const snapshot = useWorkspace()
+  const status = useSyncExternalStore(subscribe, () => bossStatus, () => NO_STATUS)
+  const observe = refreshHere && snapshot.ready && !snapshot.error &&
+    snapshot.data.jobs.some(job => job.source === 'boss' && bossPostingId(job.url))
+  useEffect(() => {
+    if (!observe) return
+    let pending: AbortController | undefined
+    const refresh = async () => {
+      if (document.hidden) return
+      pending?.abort()
+      const request = new AbortController()
+      pending = request
+      try {
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(8000)])
+        const response = await fetch('/api/match/boss-closed', { cache: 'no-store', signal })
+        const result = response.ok ? await response.json() : null
+        if (!result?.success || !Array.isArray(result.ids) || !result.ids.every((id: unknown) => typeof id === 'string')) {
+          throw new Error('无法读取本机岗位状态')
+        }
+        if (request.signal.aborted) return
+        bossStatus = { closed: new Set<string>(result.ids), known: true, failed: false }
+      } catch {
+        if (request.signal.aborted) return
+        bossStatus = { ...bossStatus, failed: true }
+      }
+      window.dispatchEvent(new Event(UPDATE))
+    }
+    void refresh()
+    window.addEventListener('focus', refresh)
+    const timer = window.setInterval(refresh, 60_000)
+    return () => { pending?.abort(); window.removeEventListener('focus', refresh); window.clearInterval(timer) }
+  }, [observe])
+  const data = useMemo(() => withBossClosures(snapshot.data, status.closed), [snapshot.data, status.closed])
+  return { ...snapshot, data, statusFailed: observe && status.failed, statusKnown: status.known,
+    statusPending: !status.known && !status.failed }
 }
 
 export class WorkspaceChangedError extends Error {

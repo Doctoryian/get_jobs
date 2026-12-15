@@ -2,6 +2,7 @@ package com.getjobs.application.service;
 
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.query.QueryWrapper;
+import com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper;
 import com.baomidou.mybatisplus.core.toolkit.StringUtils;
 import com.getjobs.application.entity.BlacklistEntity;
 import com.getjobs.application.entity.BossConfigEntity;
@@ -10,10 +11,12 @@ import com.getjobs.application.entity.BossOptionEntity;
 import com.getjobs.application.mapper.BlacklistMapper;
 import com.getjobs.application.mapper.BossJobDataMapper;
 import com.getjobs.application.entity.BossJobDataEntity;
+import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.mapper.BossConfigMapper;
 import com.getjobs.application.mapper.BossIndustryMapper;
 import com.getjobs.application.mapper.BossOptionMapper;
 import com.getjobs.worker.boss.BossConfig;
+import com.getjobs.worker.common.JobRelevanceFilter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -47,6 +50,9 @@ public class BossService {
     private final BlacklistMapper blacklistMapper;
     private final BossJobDataMapper bossJobDataMapper;
     private final TransactionTemplate transactionTemplate;
+
+    @org.springframework.beans.factory.annotation.Autowired
+    private com.getjobs.application.mapper.JobMatchCandidateMapper candidateMapper;
 
     /** 为旧数据库补充开关，不覆盖已有配置；新空库也会在首次启动时补齐。 */
     @jakarta.annotation.PostConstruct
@@ -608,40 +614,97 @@ public class BossService {
         return true;
     }
 
-    /**
-     * 判断岗位是否已存在（相同 encrypt_id AND encrypt_user_id）
-     */
-    public boolean existsBossJob(String encryptId, String encryptUserId) {
-        if (encryptId == null || encryptUserId == null) return false;
-        QueryWrapper<BossJobDataEntity> wrapper = new QueryWrapper<>();
-        wrapper.eq("encrypt_id", encryptId)
-                .eq("encrypt_user_id", encryptUserId)
-                .last("LIMIT 1");
-        Long count = bossJobDataMapper.selectCount(wrapper);
-        return count != null && count > 0;
-    }
-
-    /**
-     * 仅根据 encrypt_id 判断是否存在（当 encrypt_user_id 缺失时的降级策略）
-     */
-    public boolean existsBossJobByEncryptId(String encryptId) {
-        if (encryptId == null) return false;
-        QueryWrapper<BossJobDataEntity> wrapper = new QueryWrapper<>();
-        wrapper.eq("encrypt_id", encryptId)
-                .last("LIMIT 1");
-        Long count = bossJobDataMapper.selectCount(wrapper);
-        return count != null && count > 0;
-    }
-
-    /**
-     * 插入新岗位数据（默认 delivery_status 为 未投递，或外部传入值）
-     */
-    public void insertBossJob(BossJobDataEntity entity) {
-        if (entity == null) return;
+    /** 刷新同一岗位的观察值；不覆盖首次发现时间、投递状态或历史操作材料。 */
+    @org.springframework.transaction.annotation.Transactional
+    public synchronized boolean observeBossJob(BossJobDataEntity entity) {
+        String id = entity.getEncryptId();
+        if (id == null || !id.matches("[\\w-]{1,128}")) throw new IllegalArgumentException("岗位编号无效");
         LocalDateTime now = LocalDateTime.now();
-        entity.setCreatedAt(now);
-        entity.setUpdatedAt(now);
-        bossJobDataMapper.insert(entity);
+        String status = entity.getRecruitmentStatus() == null ? null : entity.getRecruitmentStatus().strip();
+        entity.setRecruitmentStatus(status);
+        boolean closed = BossJobDataEntity.isClosedStatus(status);
+        boolean open = "招聘中".equals(status) || "招募中".equals(status) || "在招".equals(status);
+        boolean wasClosed = isPostingClosed(id);
+        if (candidateMapper != null) {
+            String kind = closed || wasClosed && !open ? "CLOSED" : open && wasClosed ? "REOPENED"
+                    : open ? "REPEAT" : "UNKNOWN";
+            CandidateRadar.observeBoss(candidateMapper, id, kind, open);
+        }
+        // 岗位状态由岗位编号共享；招聘者活跃度与操作记录不能跨人覆盖。
+        if (closed || open) {
+            int changed = bossJobDataMapper.update(null, new UpdateWrapper<BossJobDataEntity>()
+                    .eq("encrypt_id", id).set("recruitment_status", status));
+            if (changed > 0 && closed && entity.getEncryptUserId() == null) return true;
+        } else if (wasClosed) {
+            closed = true;
+            entity.setRecruitmentStatus("已关闭");
+        }
+        String hr = entity.getEncryptUserId();
+        var refresh = new UpdateWrapper<BossJobDataEntity>().eq("encrypt_id", id)
+                .eq(hr != null, "encrypt_user_id", hr).isNull(hr == null, "encrypt_user_id")
+                .set("updated_at", now).set("hr_active_status", entity.getHrActiveStatus())
+                .set(entity.getJobName() != null, "job_name", entity.getJobName())
+                .set(entity.getJobDescription() != null, "job_description", entity.getJobDescription())
+                .set(entity.getSalary() != null, "salary", entity.getSalary())
+                .set(entity.getCompanyName() != null, "company_name", entity.getCompanyName())
+                .set(entity.getLocation() != null, "location", entity.getLocation())
+                .set(entity.getHrPosition() != null, "hr_position", entity.getHrPosition())
+                .set(entity.getHrName() != null, "hr_name", entity.getHrName());
+        if (bossJobDataMapper.update(null, refresh) == 0) {
+            entity.setCreatedAt(now);
+            entity.setUpdatedAt(now);
+            bossJobDataMapper.insert(entity);
+        }
+        return closed;
+    }
+
+    public boolean isPostingClosed(String id) {
+        return bossJobDataMapper.exists(new QueryWrapper<BossJobDataEntity>()
+                .eq("encrypt_id", id).in("trim(recruitment_status)", BossJobDataEntity.CLOSED_LABELS));
+    }
+
+    public List<String> closedPostingIds() {
+        return bossJobDataMapper.selectObjs(new QueryWrapper<BossJobDataEntity>()
+                .select("DISTINCT encrypt_id").isNotNull("encrypt_id").ne("encrypt_id", "")
+                .in("trim(recruitment_status)", BossJobDataEntity.CLOSED_LABELS)).stream().map(Object::toString).toList();
+    }
+
+    /** 一页一次读取，候选接口不返回 HR 姓名、用户编号或整张黑名单。 */
+    public void attachBossFacts(List<JobMatchCandidateEntity> items) {
+        var jobs = items.stream().filter(row -> "boss".equals(row.getPlatform())).toList();
+        if (items.isEmpty()) return;
+        Map<JobMatchCandidateEntity, String> ids = new java.util.IdentityHashMap<>();
+        for (var row : jobs) {
+            String key = CandidateIdentity.key(row, null);
+            if (key != null && key.startsWith("id:")) ids.put(row, key.substring(3));
+        }
+        Map<String, BossJobDataEntity> byId = new HashMap<>();
+        if (!ids.isEmpty()) {
+            var query = new QueryWrapper<BossJobDataEntity>()
+                    .select("encrypt_id", "hr_active_status", "hr_position", "recruitment_status", "updated_at")
+                    .in("encrypt_id", ids.values()).orderByDesc("updated_at", "id");
+            for (var record : bossJobDataMapper.selectList(query)) byId.putIfAbsent(record.getEncryptId(), record);
+        }
+        var companies = getBlackCompanies();
+        var titles = getBlackJobs();
+        var recruiters = getBlackRecruiters();
+        var denied = getBlackCompanyRoles();
+        for (var row : items) {
+            var record = byId.get(ids.get(row));
+            String company = row.getCompanyName();
+            String title = row.getJobName();
+            String blocked = JobRelevanceFilter.findBlacklistReason(company, title,
+                    record == null ? null : record.getHrPosition(), companies, titles,
+                    "boss".equals(row.getPlatform()) ? recruiters : Set.of());
+            if (blocked == null && RoleFamilyNormalizer.matchesAny(denied, company, title)) blocked = "同公司同类岗位已拒投";
+            String outsourcing = JobRelevanceFilter.findOutsourcingReason(company, title, row.getJdSummary());
+            if (!"boss".equals(row.getPlatform()) && blocked == null && outsourcing == null) continue;
+            String status = record == null ? null : record.getRecruitmentStatus();
+            row.setBossFacts(new JobMatchCandidateEntity.BossFacts(record == null ? null : record.getHrActiveStatus(),
+                    record == null || record.getUpdatedAt() == null ? null : record.getUpdatedAt().toString(),
+                    status, "SKIP_CLOSED".equals(row.getDecision()) || BossJobDataEntity.isClosedStatus(status),
+                    blocked, outsourcing));
+        }
     }
 
     /**
@@ -651,7 +714,6 @@ public class BossService {
         if (encryptId == null || status == null) return;
         BossJobDataEntity update = new BossJobDataEntity();
         update.setDeliveryStatus(status);
-        update.setUpdatedAt(LocalDateTime.now());
         com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<BossJobDataEntity> uw =
                 new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
         uw.eq("encrypt_id", encryptId);

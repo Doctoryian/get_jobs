@@ -6,8 +6,9 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseE
 import { useTheme } from 'next-themes'
 import { Bot, BriefcaseBusiness, Layers, Menu, Moon, PanelLeftClose, PanelLeftOpen, Sparkles, Sun } from 'lucide-react'
 import { API_BASE } from '@/lib/api'
-import { localDateKey, todayFollowUps } from '@/lib/workspace'
-import { useWorkspace } from '@/lib/workspace-store'
+import { localDateKey } from '@/lib/workspace'
+import { todayInbox } from '@/lib/follow-up'
+import { useBossWorkspace } from '@/lib/workspace-store'
 import { DESKTOP_WORKSPACE, isToolPage, platformTools, RESUME_IMPORT_PATH, selectWorkspaceView, useWorkspaceView, workspaceHref, workspaceViews, type WorkspaceView } from '@/app/workspace/navigation'
 
 const SIDEBAR_KEY = 'get-jobs:sidebar-collapsed:v1'
@@ -24,7 +25,7 @@ const serverHydrated = () => false
 
 function readSidebarCollapsed() {
   try {
-    return window.localStorage.getItem(SIDEBAR_KEY) === '1'
+    return window.localStorage.getItem(SIDEBAR_KEY) !== '0'
   } catch {
     return false
   }
@@ -50,34 +51,6 @@ export function toggleSidebarCollapsed() {
     // Ignore restricted storage.
   }
   window.dispatchEvent(new Event(SIDEBAR_EVENT))
-}
-
-function BrandCloverSvg() {
-  return (
-    <svg viewBox="0 0 28 28" width="22" height="22" fill="none" aria-hidden="true">
-      <path
-        d="M14 13.5C14 9.5 11.4 6.5 8.5 6.5C5.9 6.5 4.5 8.3 4.5 10.4C4.5 12.9 6.8 14 11.2 14H14V13.5Z"
-        fill="currentColor"
-        fillOpacity="0.92"
-      />
-      <path
-        d="M14 13.5C14 9.5 16.6 6.5 19.5 6.5C22.1 6.5 23.5 8.3 23.5 10.4C23.5 12.9 21.2 14 16.8 14H14V13.5Z"
-        fill="currentColor"
-        fillOpacity="0.72"
-      />
-      <path
-        d="M14 14.5C14 18.5 11.4 21.5 8.5 21.5C5.9 21.5 4.5 19.7 4.5 17.6C4.5 15.1 6.8 14 11.2 14H14V14.5Z"
-        fill="currentColor"
-        fillOpacity="0.72"
-      />
-      <path
-        d="M14 14.5C14 18.5 16.6 21.5 19.5 21.5C22.1 21.5 23.5 19.7 23.5 17.6C23.5 15.1 21.2 14 16.8 14H14V14.5Z"
-        fill="currentColor"
-        fillOpacity="0.92"
-      />
-      <circle cx="14" cy="14" r="2.1" fill="hsl(var(--primary))" />
-    </svg>
-  )
 }
 
 function HealthStatus({ collapsed }: { collapsed: boolean }) {
@@ -127,8 +100,8 @@ export default function Sidebar() {
   const view = useWorkspaceView()
   const { resolvedTheme, setTheme } = useTheme()
   const mounted = useSyncExternalStore(subscribeHydration, clientHydrated, serverHydrated)
-  const collapsed = useSyncExternalStore(subscribeSidebar, readSidebarCollapsed, () => false)
-  const snapshot = useWorkspace()
+  const collapsed = useSyncExternalStore(subscribeSidebar, readSidebarCollapsed, () => true)
+  const snapshot = useBossWorkspace(!DESKTOP_WORKSPACE && pathname !== '/')
   const mobile = useRef<HTMLDetailsElement>(null)
   const dark = mounted && resolvedTheme === 'dark'
   const inWorkspace = pathname === '/'
@@ -137,7 +110,7 @@ export default function Sidebar() {
     ? 'materials'
     : cleanPath === '/run-preview'
       ? 'today'
-      : isToolPage(pathname)
+      : cleanPath === '/env-config' || (DESKTOP_WORKSPACE && isToolPage(pathname))
         ? 'channels'
         : null
   const closeMenu = () => { if (mobile.current) mobile.current.open = false }
@@ -145,7 +118,7 @@ export default function Sidebar() {
   const badges = useMemo<Partial<Record<WorkspaceView, { count: number; urgent?: boolean }>>>(() => {
     if (!snapshot.ready) return {}
     const today = localDateKey()
-    const followUpCount = todayFollowUps(snapshot.data, today).length
+    const followUpCount = todayInbox(snapshot.data, today).length
     const trackedCount = snapshot.data.jobs.filter(j => j.stage !== 'inbox' && j.stage !== 'closed').length
     return {
       today: followUpCount > 0 ? { count: followUpCount, urgent: true } : undefined,
@@ -195,36 +168,25 @@ export default function Sidebar() {
                 const linkClass = compact
                   ? 'app-nav-rail-item relative mx-auto flex size-10 items-center justify-center'
                   : 'flex min-h-10 items-center justify-between gap-2 px-2.5 py-2 text-sm'
-                const content = compact ? (
-                  <>
-                    <Icon size={18} className="shrink-0" aria-hidden="true" />
-                    <span className="sr-only">{itemLabel}</span>
-                    {badge?.urgent && <span aria-hidden="true" className="app-nav-dot" />}
-                  </>
-                ) : (
-                  <>
-                    <span className="flex min-w-0 items-center gap-2.5">
-                      <Icon size={16} className="shrink-0" aria-hidden="true" />
-                      <span className="truncate">{itemLabel}</span>
+                const content = <>
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <Icon size={compact ? 18 : 16} className="shrink-0" aria-hidden="true" />
+                    <span className={compact ? 'sr-only' : 'truncate'}>{itemLabel}</span>
+                  </span>
+                  {badge && (!compact || badge.urgent) && (
+                    <span aria-hidden="true" className={`app-nav-badge${badge.urgent ? ' is-urgent' : ''}`}>
+                      {badge.count > 99 ? '99+' : badge.count}
                     </span>
-                    {badge && (
-                      <span
-                        aria-hidden="true"
-                        className={`app-nav-badge${badge.urgent ? ' is-urgent' : ''}`}
-                      >
-                        {badge.count > 99 ? '99+' : badge.count}
-                      </span>
-                    )}
-                  </>
-                )
+                  )}
+                </>
+                const tooltip = compact ? (badge?.urgent ? `${itemLabel}（${badge.count} 项必跟进）` : itemLabel) : undefined
                 return (
                   <li key={id}>
                     {inWorkspace ? (
                       <a
                         href={'#' + id}
                         aria-current={current}
-                        title={compact ? (badge?.urgent ? `${itemLabel}（${badge.count} 项必跟进）` : itemLabel) : undefined}
-                        data-tooltip={compact ? itemLabel : undefined}
+                        title={tooltip}
                         className={linkClass}
                         onClick={event => openView(event, id)}
                       >
@@ -235,8 +197,7 @@ export default function Sidebar() {
                         href={workspaceHref(id)}
                         prefetch={false}
                         aria-current={current}
-                        title={compact ? itemLabel : undefined}
-                        data-tooltip={compact ? itemLabel : undefined}
+                        title={tooltip}
                         className={linkClass}
                         onClick={closeMenu}
                       >
@@ -278,11 +239,12 @@ export default function Sidebar() {
                       prefetch={false}
                       aria-current={active ? 'page' : undefined}
                       title={compact ? tool.label : undefined}
-                      data-tooltip={compact ? tool.label : undefined}
                       className={linkClass}
                       onClick={closeMenu}
                     >
-                      <Icon size={compact ? 18 : 15} className="shrink-0" aria-hidden="true" />
+                      {'short' in tool ? <span className="platform-mark" data-platform={tool.path.slice(1)} aria-hidden="true">
+                        {tool.short}
+                      </span> : <Icon size={compact ? 18 : 15} className="shrink-0" aria-hidden="true" />}
                       {!compact && <span className="truncate">{tool.label}</span>}
                       {compact && <span className="sr-only">{tool.label}</span>}
                     </Link>
@@ -297,7 +259,7 @@ export default function Sidebar() {
   }
 
   return (
-    <header
+    <header data-compact={collapsed}
       className={
         'app-sidebar z-20 flex shrink-0 flex-col gap-3 border-b px-3.5 py-3 transition-[width,padding] duration-200 ease-out ' +
         'md:sticky md:top-0 md:h-dvh md:gap-5 md:overflow-x-visible md:overflow-y-auto md:border-b-0 md:border-r md:py-5 ' +
@@ -320,23 +282,23 @@ export default function Sidebar() {
         跳到主要内容
       </Link>
 
-      <div className={'flex items-center gap-2 ' + (collapsed ? 'md:flex-col md:justify-center' : 'justify-between')}>
+      <div className={'flex items-center justify-between gap-2 ' + (collapsed ? 'md:flex-col md:justify-center' : '')}>
         <Link
           href={inWorkspace ? '#today' : '/'}
           prefetch={false}
-          title={collapsed ? 'Get Jobs · 个人求职工作台' : undefined}
+          title={collapsed ? 'Get Job · 个人求职工作台' : undefined}
           className={'app-brand flex min-w-0 items-center gap-2.5 rounded-lg ' + (collapsed ? 'md:justify-center' : '')}
           onClick={inWorkspace ? event => openView(event, 'today') : closeMenu}
         >
           <span className="app-brand-mark grid size-9 shrink-0 place-items-center rounded-lg">
-            <BrandCloverSvg />
+            <svg viewBox="0 0 32 32" width="30" height="30" fill="currentColor" aria-hidden="true">
+              <path d="M16 3Q18 14 29 16Q18 18 16 29Q14 18 3 16Q14 14 16 3" />
+            </svg>
           </span>
-          {!collapsed && (
-            <span className="min-w-0">
-              <strong className="block truncate text-[15px] font-bold leading-tight tracking-tight">Get Jobs</strong>
-              <small className="block truncate text-[11px]">个人求职工作台</small>
-            </span>
-          )}
+          <span className={collapsed ? 'min-w-0 md:sr-only' : 'min-w-0'}>
+            <strong className="block truncate text-lg font-bold leading-tight tracking-tight">Get Job</strong>
+            <small className="block truncate text-[11px]">个人求职工作台</small>
+          </span>
         </Link>
 
         {/* Desktop collapse / expand button */}
@@ -352,7 +314,7 @@ export default function Sidebar() {
         </button>
 
         {/* Mobile theme toggle */}
-        <div className="flex items-center gap-1 md:hidden">
+        <div className="flex items-center gap-1 pr-28 md:hidden">
           <button
             type="button"
             disabled={!mounted}
@@ -366,7 +328,7 @@ export default function Sidebar() {
       </div>
 
       <details className="app-mobile-menu md:hidden" ref={mobile}>
-        <summary className="app-nav-control flex min-h-11 items-center gap-2 px-2.5 text-sm font-semibold">
+        <summary className="app-nav-control absolute right-3.5 top-3 flex min-h-11 items-center gap-2 px-2.5 text-sm font-semibold">
           <Menu size={18} aria-hidden="true" />应用菜单
         </summary>
         {nav('移动端应用导航', 'py-2', false)}

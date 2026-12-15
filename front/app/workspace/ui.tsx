@@ -4,7 +4,7 @@ import {
   useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
   type ComponentProps, type KeyboardEvent as ReactKeyboardEvent, type ReactNode,
 } from 'react'
-import { createPortal } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import { AnimatePresence, motion } from 'framer-motion'
 import { AlertCircle, Calendar, Check, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight, Clipboard, Search, X, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -521,7 +521,7 @@ export function Checkbox({ children, ...props }: ComponentProps<'input'>) {
     <label className="ws-check">
       <input {...props} type="checkbox" className="ws-check-native" />
       <span className="ws-check-box" aria-hidden="true">
-        <svg viewBox="0 0 16 16" width="12" height="12" fill="none">
+        <svg aria-hidden="true" viewBox="0 0 16 16" width="12" height="12" fill="none">
           <path d="M3.2 8.4L6.5 11.7L12.8 4.8" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
         </svg>
       </span>
@@ -540,7 +540,7 @@ export function Message({ children, error = false }: { children: ReactNode; erro
 export function Empty({ icon: Icon, title, text, children }: { icon: LucideIcon; title: string; text: string; children?: ReactNode }) {
   return <div className="ws-empty">
     <div className="ws-empty-visual" aria-hidden="true">
-      <svg viewBox="0 0 88 88" width="76" height="76" fill="none" className="ws-empty-rings">
+      <svg aria-hidden="true" viewBox="0 0 88 88" width="76" height="76" fill="none" className="ws-empty-rings">
         <circle cx="44" cy="44" r="41" stroke="currentColor" strokeOpacity="0.12" strokeWidth="1.2" strokeDasharray="4 4" />
         <circle cx="44" cy="44" r="30" fill="var(--ws-green-soft)" fillOpacity="0.65" />
       </svg>
@@ -556,12 +556,17 @@ export function Dialog({ title, subtitle, onClose, children, wide = false }: { t
   useEffect(() => {
     if (dialog.current && !dialog.current.open) dialog.current.showModal()
   }, [])
+  function dismiss() {
+    // Restore focus now and unmount before a queued native close can dismiss a reopened job.
+    dialog.current?.close()
+    flushSync(onClose)
+  }
   return <dialog ref={dialog} aria-labelledby={id} aria-describedby={subtitle ? id + '-brief' : undefined}
-    className={'ws-dialog workspace' + (wide ? ' ws-dialog-wide' : '')} onClose={onClose}>
+    className={'ws-dialog workspace' + (wide ? ' ws-dialog-wide' : '')} onCancel={event => { event.preventDefault(); dismiss() }}>
     <div className="ws-dialog-body">
       <header className="ws-dialog-header">
         <div><h2 id={id}>{title}</h2>{subtitle && <p id={id + '-brief'}>{subtitle}</p>}</div>
-        <Button type="button" variant="ghost" size="icon" onClick={() => dialog.current?.close()} aria-label="关闭窗口"><X aria-hidden="true" /></Button>
+        <Button type="button" variant="ghost" size="icon" onClick={dismiss} aria-label="关闭窗口"><X aria-hidden="true" /></Button>
       </header>
       <div className="ws-dialog-content">{children}</div>
     </div>

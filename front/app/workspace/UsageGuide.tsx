@@ -56,17 +56,17 @@ const ONBOARDING_STEPS: ReadonlyArray<{
 }> = [
   {
     step: '01',
-    title: '收录并筛选岗位',
-    detail: '手动粘贴 JD 自动提取字段，或导入本机历史；按城市、排除词和月薪下限快速去噪。',
-    view: 'radar',
-    action: '打开岗位雷达',
+    title: '准备多版本简历',
+    detail: '导入 PDF 或图片，在本机核对识别结果并保存版本。也可以手动填写真实经历。',
+    view: 'materials',
+    action: '打开简历材料',
   },
   {
     step: '02',
-    title: '准备多版本简历',
-    detail: '按不同方向整理真实经历，可打印另存 A4 PDF，或导入 PDF／图片原件核对。',
-    view: 'materials',
-    action: '打开简历材料',
+    title: '收录并筛选岗位',
+    detail: '粘贴 JD 提取字段，或导入本机历史。用城市、排除词和月薪下限筛选岗位。',
+    view: 'radar',
+    action: '打开岗位雷达',
   },
   {
     step: '03',
@@ -78,7 +78,7 @@ const ONBOARDING_STEPS: ReadonlyArray<{
   {
     step: '04',
     title: '每天看今日必跟进',
-    detail: '逾期、今日到期、面试待回复和已投未设日期会自动收口到首页，不再漏跟进。',
+    detail: '首页优先列出逾期、今日到期、面试待回复和已投未设跟进日期的岗位。',
     view: 'pipeline',
     action: '打开求职进度',
   },
@@ -109,9 +109,8 @@ export function OnboardingBanner({ visible, onOpenGuide }: { visible: boolean; o
     <section className="ws-panel ws-stack ws-onboarding" aria-label="新手引导">
       <div className="ws-heading">
         <div>
-          <p className="ws-kicker">首次使用提示 · 仅显示一次</p>
-          <h2>4 步用好 Get Jobs 个人求职工作台</h2>
-          <p>工作台只在本机帮你筛选、准备和跟进，绝不代发消息或自动投递。关闭后不再重复弹出，随时可在右上角「使用说明」重看。</p>
+          <h2>第一次使用 Get Job？</h2>
+          <p>这里的筛选和跟进不会发起投递。{!DESKTOP_WORKSPACE && '如需定向投递，请到候选总池核对岗位与材料。'}关闭后可从「使用说明」重看。</p>
         </div>
         <div className="ws-actions">
           <Button type="button" size="sm" variant="outline" onClick={onOpenGuide}>

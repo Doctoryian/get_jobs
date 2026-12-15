@@ -34,7 +34,7 @@ class ClawbotRemoteCommandServiceTest {
         when(match.countPendingMatchedCandidates()).thenReturn(7);
         when(sched.loadConfig()).thenReturn(new ScheduledDeliveryService.ScheduleConfig(
                 false, java.util.List.of("09:30"), true, java.util.List.of("boss"), 15, "scan"));
-        when(sched.buildWeChatDigest(anyString(), eq("scan"))).thenReturn("[GetJob 日报] Top 8 测试");
+        when(sched.buildWeChatDigest(anyString(), eq("scan"))).thenReturn("[GetJob 日报] 第 2 轮观察 0 个岗位");
         when(sched.startQueueRun(eq("scan"), isNull(), isNull(), eq(20), anyString(), isNull())).thenReturn(true);
 
         ClawbotRemoteCommandService svc = new ClawbotRemoteCommandService(notify, risk, match, sched, null);
@@ -42,8 +42,14 @@ class ClawbotRemoteCommandServiceTest {
         assertNull(svc.handleCommand("今天天气不错"));
         assertTrue(svc.handleCommand("帮助").contains("状态"));
         assertTrue(svc.handleCommand("状态").contains("待投高分：7 个"));
-        assertTrue(svc.handleCommand("日报").contains("Top 8"));
-        assertTrue(svc.handleCommand("抓岗").contains("已启动"));
+        for (String alias : java.util.List.of("日报", "高分", "精选", "digest")) {
+            assertTrue(svc.handleCommand(alias).contains("第 2 轮观察 0 个岗位"));
+        }
+        assertTrue(svc.handleCommand("帮助").contains("轮次"));
+        assertFalse(svc.handleCommand("状态").contains("查看清单"));
+        String accepted = svc.handleCommand("抓岗");
+        assertTrue(accepted.contains("已受理"));
+        assertFalse(accepted.contains("Top 8"));
 
         String stopReply = svc.handleCommand("停止");
         assertTrue(stopReply.contains("已发送停止指令"));

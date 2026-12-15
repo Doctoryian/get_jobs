@@ -4,11 +4,14 @@ import com.baomidou.mybatisplus.core.MybatisConfiguration;
 import com.baomidou.mybatisplus.core.MybatisSqlSessionFactoryBuilder;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.application.controller.ResumeMatchController;
+import com.getjobs.application.entity.BossJobDataEntity;
 import com.getjobs.application.entity.JobMatchCandidateEntity;
+import com.getjobs.application.mapper.BossJobDataMapper;
 import com.getjobs.application.mapper.JobMatchCandidateMapper;
 import com.getjobs.application.resume.ResumeImportData;
 import com.getjobs.application.resume.ResumeImportStore;
 import com.getjobs.worker.common.JobRelevanceFilter;
+import com.getjobs.worker.service.JobStartGate;
 import org.apache.ibatis.mapping.Environment;
 import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.junit.jupiter.api.BeforeEach;
@@ -36,6 +39,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 class CandidatePoolTest {
     private JobMatchCandidateMapper mapper;
+    private BossJobDataMapper observations;
     private ResumeMatchService service;
     private MockMvc http;
 
@@ -45,14 +49,25 @@ class CandidatePoolTest {
         connect(db);
     }
 
+    @Test
+    void dailyContactCounterMustNotReportSuccessWhenStorageRejectsAWrittenValue() {
+        var settings = mock(ConfigService.class);
+        var pool = new ResumeMatchService(mapper, settings, null, null, null, null, null, new ObjectMapper());
+        when(settings.updateConfig(anyString(), anyString())).thenReturn(true, false);
+        assertThrows(IllegalStateException.class, () -> pool.incrementTodayDeliveredCount(1));
+    }
+
     private void connect(DriverManagerDataSource db) {
         var config = new MybatisConfiguration();
         config.setEnvironment(new Environment("test", new JdbcTransactionFactory(), db));
         config.addMapper(JobMatchCandidateMapper.class);
+        config.addMapper(BossJobDataMapper.class);
         var sessions = new SqlSessionTemplate(new MybatisSqlSessionFactoryBuilder().build(config));
         mapper = sessions.getMapper(JobMatchCandidateMapper.class);
-        service = new ResumeMatchService(mapper, null, null, null, null, null, null, new ObjectMapper());
+        observations = sessions.getMapper(BossJobDataMapper.class);
+        service = new ResumeMatchService(mapper, mock(ConfigService.class), null, null, null, null, null, new ObjectMapper());
         service.ensureCandidateTable();
+        assertFalse(observations.describeBossDataColumns().isEmpty(), "空库无需先运行 BOSS 才能查候选池");
         http = MockMvcBuilders.standaloneSetup(new ResumeMatchController(service, null)).build();
     }
 
@@ -70,6 +85,612 @@ class CandidatePoolTest {
         job.setRedFlagTags("");
         job.setJdSummary("数据建模与 SQL 分析");
         return job;
+    }
+
+    @Test
+    void radarShowsOnlyObservedChangesNotEditsAndFiltersBeforePagination() throws Exception {
+        var row = job("liepin", "上海", "https://www.liepin.com/job/201.shtml");
+        row.setSalary("12-16K");
+        Long id = service.recordCandidate(row).getId();
+        http.perform(get("/api/match/candidates?radar=ROUND"))
+                .andExpect(jsonPath("$.round.newCount").value(1))
+                .andExpect(jsonPath("$.items[0].radar.kind").value("NEW"))
+                .andExpect(jsonPath("$.items[0].radar.observedAt").isNotEmpty());
+        service.recordCandidate(row);
+        http.perform(get("/api/match/candidates?radar=REPEAT"))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.round.newCount").value(0));
+        var cheaper = job("liepin", "上海", row.getJobUrl());
+        cheaper.setSalary("11-15K");
+        cheaper.setJdSummary("新增渠道分析");
+        cheaper.setScore(60);
+        service.recordCandidate(cheaper);
+        mapper.saveGreeting(id, "人工编辑", "", java.time.LocalDateTime.now().plusDays(1));
+        http.perform(get("/api/match/candidates?radar=CHANGED"))
+                .andExpect(jsonPath("$.round.changed").value(1))
+                .andExpect(jsonPath("$.items[0].radar.recordedJd").value("新增渠道分析"))
+                .andExpect(jsonPath("$.items[0].radar.recordedSalary").value("11-15K"))
+                .andExpect(jsonPath("$.items[0].radar.previousSalary").value("12-16K"))
+                .andExpect(jsonPath("$.items[0].radar.previousJd").value("数据建模与 SQL 分析"));
+        service.recordCandidate(job("liepin", "上海", "https://www.liepin.com/job/202.shtml"));
+        service.recordCandidate(job("liepin", "杭州", "https://www.liepin.com/job/203.shtml"));
+        http.perform(get("/api/match/candidates?radar=ROUND&size=1")).andExpect(jsonPath("$.total").value(1));
+        http.perform(get("/api/match/candidates?radar=REPOST")).andExpect(jsonPath("$.total").value(0));
+        http.perform(get("/api/match/candidates?radar=INVALID")).andExpect(status().isBadRequest());
+        http.perform(get("/api/match/candidates?sort=INVALID")).andExpect(status().isBadRequest());
+        assertEquals(3, service.clearCandidates("liepin"));
+        http.perform(get("/api/match/candidates")).andExpect(jsonPath("$.round.observed").value(0));
+    }
+
+    @Test
+    void legacyBossClosureUsesTheUniqueExactDetailIdNotAPartialOrAmbiguousMatch() throws Exception {
+        var boss = new BossService(null, null, null, null, observations, null);
+        ReflectionTestUtils.setField(boss, "candidateMapper", mapper);
+        var onlyUrl = job("boss", "上海", "https://www.zhipin.com/job_detail/p_12.html?source=old");
+        mapper.insert(onlyUrl);
+        var similar = job("boss", "上海", "https://www.zhipin.com/job_detail/p_123.html");
+        mapper.insert(similar);
+        var listPage = job("boss", "上海", "https://www.zhipin.com/web/geek/job?jobId=p_12");
+        mapper.insert(listPage);
+        var closed = new BossJobDataEntity();
+        closed.setEncryptId("p_12");
+        closed.setRecruitmentStatus("已关闭");
+        CandidateRadar.run(service, () -> assertTrue(boss.observeBossJob(closed)));
+        http.perform(get("/api/match/candidates?radar=CLOSED"))
+                .andExpect(jsonPath("$.round.closed").value(1))
+                .andExpect(jsonPath("$.items[0].id").value(onlyUrl.getId()))
+                .andExpect(jsonPath("$.items[0].decision").value("SKIP_CLOSED"));
+        assertNull(mapper.lastObservation(similar.getId()));
+        assertNull(mapper.lastObservation(listPage.getId()));
+        assertNull(mapper.selectById(onlyUrl.getId()).getPostingKey(), "观察不得改写旧版材料");
+        mapper.insert(job("boss", "上海", onlyUrl.getJobUrl()));
+        CandidateRadar.run(service, () -> CandidateRadar.observeBoss(mapper, "p_12", "CLOSED", false));
+        assertEquals(0, ((Number) service.roundSummary(null).get("observed")).intValue());
+    }
+
+    @Test
+    void sameRoundReportsOnlyNetChangesAndDoesNotEraseAnActionWhenValuesRevert() {
+        var original = job("liepin", "上海", "https://www.liepin.com/job/505.shtml");
+        original.setSalary("12-16K");
+        var id = service.recordCandidate(original).getId();
+        CandidateRadar.run(service, () -> {
+            var changed = job("liepin", "上海", original.getJobUrl());
+            changed.setSalary("15-18K");
+            changed.setJdSummary("增加 ERP");
+            service.recordCandidate(changed);
+            changed.setSalary(original.getSalary());
+            service.recordCandidate(changed);
+            var partial = mapper.lastObservation(id);
+            assertEquals("CHANGED", partial.kind());
+            assertNull(partial.previousSalary());
+            assertNull(partial.recordedSalary());
+            assertEquals(original.getJdSummary(), partial.previousJd());
+            // 点击关联的材料可以早于最新观察；不得用旧快照覆盖本轮详情的变化。
+            assertTrue(service.markCandidateAction(original));
+            assertEquals("增加 ERP", mapper.lastObservation(id).recordedJd());
+            assertEquals("CHANGED", mapper.lastObservation(id).kind());
+            service.recordCandidate(original);
+            var reverted = mapper.lastObservation(id);
+            assertEquals("REPEAT", reverted.kind());
+            assertNull(reverted.previousJd());
+            assertNull(reverted.recordedJd());
+            assertTrue(reverted.actionPending());
+            assertEquals(0, ((Number) service.roundSummary(null).get("changed")).intValue());
+        });
+    }
+
+    @Test
+    void observationsAreGroupedAcrossBrowserThreadsAndEmptyRunsNeverRepeatOldResults() throws Exception {
+        var data = job("liepin", "广州", "https://www.liepin.com/job/505.shtml");
+        try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            CandidateRadar.run(service, () -> {
+                service.recordCandidate(data);
+                var browser = CandidateRadar.capture(service, () -> false, () -> {
+                    service.recordCandidate(data);
+                    service.recordCandidate(data);
+                    service.recordCandidate(job("zhilian", "苏州", "https://www.zhaopin.com/jobdetail/135.htm"));
+                    return 2;
+                });
+                assertEquals(2, assertDoesNotThrow(() -> executor.submit(browser).get()));
+            });
+            assertNull(executor.submit(CandidateRadar::currentId).get());
+        }
+        http.perform(get("/api/match/candidates?radar=ROUND&sort=SEEN&size=1"))
+                .andExpect(jsonPath("$.round.observed").value(2)).andExpect(jsonPath("$.round.newCount").value(2))
+                .andExpect(jsonPath("$.total").value(2)).andExpect(jsonPath("$.items.length()").value(1));
+        CandidateRadar.run(service, () -> { });
+        http.perform(get("/api/match/candidates?radar=ROUND")).andExpect(jsonPath("$.total").value(0))
+                .andExpect(jsonPath("$.round.newCount").value(0));
+        http.perform(get("/api/match/candidates?roundId=1&radar=NEW")).andExpect(jsonPath("$.total").value(2));
+        var original = mapper.selectById(data.getId());
+        original.setCreatedAt(java.time.LocalDateTime.now().minusDays(1));
+        mapper.updateById(original);
+        service.recordCandidate(job("liepin", "广州", "https://www.liepin.com/job/508.shtml"));
+        http.perform(get("/api/match/candidates?radar=REPOST")).andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].radar.repostOf").value(data.getId()));
+        for (int i = 0; i < 22; i++) service.beginRound();
+        assertEquals(20, mapper.recentRounds().size());
+        assertNotNull(mapper.lastObservation(data.getId()));
+        http.perform(get("/api/match/candidates?roundId=1&radar=ROUND")).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.success").value(false)).andExpect(jsonPath("$.items").doesNotExist());
+        http.perform(get("/api/match/candidates?roundId=0")).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void selectedRoundKeepsItsOwnOrderingEvenWhenAnEarlierRowIsObservedAgain() throws Exception {
+        var first = job("liepin", "上海", "https://www.liepin.com/job/715.shtml");
+        var second = job("liepin", "南京", "https://www.liepin.com/job/716.shtml");
+        CandidateRadar.run(service, () -> {
+            service.recordCandidate(first);
+            service.recordCandidate(second);
+        });
+        service.recordCandidate(first);
+        http.perform(get("/api/match/candidates?sort=SEEN&roundId=1&radar=ROUND&size=1"))
+                .andExpect(jsonPath("$.total").value(2)).andExpect(jsonPath("$.items[0].id").value(second.getId()));
+        http.perform(get("/api/match/candidates?sort=SEEN&size=1"))
+                .andExpect(jsonPath("$.items[0].id").value(first.getId()));
+        var at = "2026-11-25T13:00:00";
+        assertEquals(java.time.LocalDateTime.parse("2026-11-23T00:00:00"), CandidateView.activeSince(
+                new JobMatchCandidateEntity.BossFacts("本周活跃", at, null, false, null, null)));
+        assertNull(CandidateView.activeSince(new JobMatchCandidateEntity.BossFacts("在线", "未知", null, false, null, null)));
+    }
+
+    @Test
+    void blindSampleIsIndependentOfScoresContainsRejectedJobsAndOmitsDecisionHints() throws Exception {
+        var low = job("liepin", "广州", "https://www.liepin.com/job/703.shtml");
+        low.setScore(39);
+        low.setDecision("SKIP_AI");
+        low.setMatchedEvidence("带有评分的说明");
+        service.recordCandidate(low);
+        var high = job("liepin", "杭州", "https://www.liepin.com/job/704.shtml");
+        service.recordCandidate(high);
+        var blocked = job("liepin", "深圳", "https://www.liepin.com/job/705.shtml");
+        blocked.setDecision("SKIP_BLACKLIST");
+        service.recordCandidate(blocked);
+        String uri = "/api/match/blind-sample?page=1";
+        var sample = http.perform(get(uri)).andExpect(status().isOk()).andExpect(jsonPath("$.total").value(3))
+                .andExpect(jsonPath("$.items[*].score").doesNotExist())
+                .andExpect(jsonPath("$.items[*].decision").doesNotExist())
+                .andExpect(jsonPath("$.items[*].matchedEvidence").doesNotExist())
+                .andExpect(jsonPath("$.items[*].riskReason").doesNotExist())
+                .andExpect(jsonPath("$.items[*].greetingDraft").doesNotExist())
+                .andExpect(jsonPath("$.items[*].deliveryReview").doesNotExist())
+                .andReturn().getResponse().getContentAsString();
+        low.setScore(99);
+        low.setDecision("MATCH");
+        service.recordCandidate(low);
+        assertEquals(sample, http.perform(get(uri)).andReturn().getResponse().getContentAsString());
+        http.perform(get("/api/match/blind-sample?page=0")).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void actionHandoffOnlyProjectsIdentityAndActualClickWithoutClaimingReceipt() throws Exception {
+        var row = service.recordCandidate(job("liepin", "成都", "https://www.liepin.com/job/512.shtml"));
+        http.perform(get("/api/match/pending-actions")).andExpect(jsonPath("$.items").isEmpty());
+        service.markCandidateAction(row);
+        http.perform(get("/api/match/pending-actions"))
+                .andExpect(jsonPath("$.items[0].id").value(row.getId()))
+                .andExpect(jsonPath("$.items[0].kind").value("CONTACT_CLICK"))
+                .andExpect(jsonPath("$.items[0].day").isNotEmpty())
+                .andExpect(jsonPath("$.items[0].deliveryTrace").doesNotExist())
+                .andExpect(jsonPath("$.items[0].greetingDraft").doesNotExist())
+                .andExpect(jsonPath("$.items[0].jdSummary").doesNotExist());
+        http.perform(get("/api/match/candidates?radar=ACTION"))
+                .andExpect(jsonPath("$.round.actions").value(1)).andExpect(jsonPath("$.round.observed").value(0));
+        http.perform(get("/api/match/candidates?radar=ROUND"))
+                .andExpect(jsonPath("$.total").value(0)).andExpect(jsonPath("$.items").isEmpty());
+    }
+
+    @Test
+    void recordingAnActionIsNotReversedOrRetriedIfTheSeparateRadarWriteFails() {
+        var delegate = mock(JobMatchCandidateMapper.class, org.mockito.AdditionalAnswers.delegatesTo(mapper));
+        var pool = new ResumeMatchService(delegate, mock(ConfigService.class), null, null, null, null, null, new ObjectMapper());
+        var row = service.recordCandidate(job("liepin", "成都", "https://www.liepin.com/job/517.shtml"));
+        doThrow(new IllegalStateException("synthetic write failure")).when(delegate).saveObservation(any());
+        CandidateRadar.run(pool, () -> {
+            assertTrue(pool.markCandidateAction(row));
+            assertTrue(CandidateRadar.actionCountIncomplete());
+            assertFalse(pool.markCandidateAction(mapper.selectById(row.getId())));
+        });
+        assertFalse(CandidateRadar.actionCountIncomplete());
+        assertEquals("CONTACT_CLICK", mapper.selectById(row.getId()).getDeliveryTrace().kind());
+        verify(delegate, times(1)).recordFirstAction(eq(row.getId()), any(), any());
+    }
+
+    @Test
+    void newDigestNeverRepeatsInventoryOnAnEmptyRoundOrIncludesPrivateMaterials() {
+        var row = job("liepin", "广州", "https://www.liepin.com/job/608.shtml");
+        row.setMatchedEvidence("不应外发的个人经历");
+        row.setResumeLabel("私有版本名称");
+        var scheduler = new ScheduledDeliveryService(null, service, null, null, null, null, null, null, null, new JobStartGate());
+        CandidateRadar.run(service, () -> {
+            service.recordCandidate(row);
+            service.recordCandidate(row);
+            String digest = scheduler.buildWeChatDigest("测试", "scan");
+            assertTrue(digest.contains("新发现 1"));
+            assertFalse(digest.contains("个人经历") || digest.contains("私有版本") || digest.contains("127.0.0.1"));
+        });
+        CandidateRadar.run(service, () -> {
+            String digest = scheduler.buildWeChatDigest("空轮次", "scan");
+            assertTrue(digest.contains("新发现 0") && digest.contains("达标待投 1"));
+            assertFalse(digest.contains("示例公司") || digest.contains("Top ") || digest.contains("127.0.0.1"));
+        });
+    }
+
+    @Test
+    void reserveOnlyRestrictsPreviewAndRejectsInvalidInputs() throws Exception {
+        var cfg = mock(ConfigService.class);
+        var risk = mock(AccountRiskService.class);
+        var pool = new ResumeMatchService(mapper, cfg, null, null, null, null, null, new ObjectMapper());
+        ReflectionTestUtils.setField(pool, "accountRiskService", risk);
+        int max = pool.createSafetyGuard(null).getMaxCardClicksPerHour();
+        when(risk.getHourlyCardClickCount()).thenReturn(max - 2);
+        assertNull(pool.bossStartBlock(true));
+        when(cfg.getConfigValue("BOSS_PREVIEW_RESERVE")).thenReturn("2");
+        assertNotNull(pool.bossStartBlock(true));
+        assertNull(pool.bossStartBlock(false));
+        for (String invalid : List.of("-1", "1.5", "null", "10000", "\"3\"")) {
+            http.perform(put("/api/match/profile").contentType("application/json")
+                    .content("{\"previewReserve\":" + invalid + "}")).andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void currentThresholdGovernsPendingPagesCountsShortlistAndSelectionButNotHistory() throws Exception {
+        var settings = mock(ConfigService.class);
+        var pool = new ResumeMatchService(mapper, settings, null, null, null, null, null, new ObjectMapper());
+        var api = MockMvcBuilders.standaloneSetup(new ResumeMatchController(pool, null)).build();
+        var original = job("51job", "上海", "https://we.51job.com/pc/jobdetail?jobId=123");
+        original.setScore(75);
+        var id = pool.recordCandidate(original).getId();
+        when(settings.getConfigValue(ResumeMatchService.KEY_MIN_SCORE)).thenReturn("75");
+        assertEquals(1, pool.findCandidatesByIds(List.of(id)).size());
+        when(settings.getConfigValue(ResumeMatchService.KEY_MIN_SCORE)).thenReturn("85");
+        api.perform(get("/api/match/candidates?decision=PENDING&minScore=60"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+        api.perform(get("/api/match/analytics"))
+                .andExpect(jsonPath("$.data.totals.matchPending").value(0))
+                .andExpect(jsonPath("$.data.totals.matched").value(1));
+        assertTrue(pool.findCandidatesByIds(List.of(id)).isEmpty());
+        assertEquals(0, pool.countPendingMatchedCandidates());
+        assertTrue(pool.getTopPendingCandidates(8).isEmpty());
+        api.perform(get("/api/match/candidates?decision=MATCH"))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].score").value(75));
+        when(settings.getConfigValue(ResumeMatchService.KEY_MIN_SCORE)).thenReturn("70");
+        assertEquals(1, pool.findCandidatesByIds(List.of(id)).size());
+        original.setDecision("SKIP_AI");
+        pool.recordCandidate(original);
+        assertTrue(pool.findCandidatesByIds(List.of(id)).isEmpty());
+    }
+
+    @Test
+    void queuedSelectionChecksAllRowsBeforeTheFirstActionThenOnlyTheCurrentRow() {
+        var first = service.recordCandidate(job("liepin", "上海", "https://www.liepin.com/job/101.shtml"));
+        var second = service.recordCandidate(job("liepin", "北京", "https://www.liepin.com/job/102.shtml"));
+        var ids = List.of(first.getId(), second.getId());
+        var batch = service.findCandidatesByIds(ids);
+        assertEquals(2, batch.size());
+        assertTrue(DeliverySelection.readyForItem(service, batch, 0, "liepin"));
+        assertFalse(DeliverySelection.readyForItem(service, batch, 0, "51job"));
+        assertFalse(DeliverySelection.readyForItem(service, List.of(batch.getFirst(), batch.getFirst()), 0, "liepin"));
+        var changed = mapper.selectById(batch.getLast().getId());
+        changed.setJdSummary("更新过的职责");
+        service.recordCandidate(changed);
+        assertFalse(DeliverySelection.readyForItem(service, batch, 0, "liepin"));
+        assertFalse(DeliverySelection.readyForItem(service, batch, 1, "liepin"));
+        var refreshed = service.findCandidatesByIds(ids);
+        assertTrue(DeliverySelection.readyForItem(service, refreshed, 0, "liepin"));
+        assertTrue(service.markCandidateAction(refreshed.getFirst()));
+        assertTrue(DeliverySelection.readyForItem(service, refreshed, 1, "liepin"));
+        assertFalse(DeliverySelection.readyForItem(service, refreshed, 0, "liepin"));
+    }
+
+    @Test
+    void crossPlatformSelectionChecksTheLastActionOnNonBossPlatformsToo() {
+        var first = service.recordCandidate(job("liepin", "北京", "https://www.liepin.com/job/123.shtml"));
+        for (String platform : List.of("51job", "zhilian")) {
+            String url = platform.equals("51job") ? "https://we.51job.com/pc/jobdetail?jobId=123"
+                    : "https://www.zhaopin.com/jobdetail/abc.htm";
+            service.recordCandidate(job(platform, "北京", url));
+        }
+        var ids = mapper.selectList(null).stream().map(JobMatchCandidateEntity::getId).toList();
+        assertEquals(3, service.findCandidatesByIds(ids).size());
+        assertTrue(service.markCandidateAction(first));
+        assertTrue(service.findCandidatesByIds(ids).isEmpty(), "前一平台刚刚操作，后续两平台都应阻止");
+    }
+
+    @Test
+    void selectionReviewTracksJobAndResumeEvenWithUnchangedGreeting() throws Exception {
+        var row = job("51job", "深圳", "https://we.51job.com/pc/jobdetail?jobId=123");
+        row.setResumeVersionId("version-one");
+        row.setGreetingDraft("相同的草稿");
+        service.recordCandidate(row);
+        String first = revision();
+        row.setResumeVersionId("version-two");
+        service.recordCandidate(row);
+        String second = revision();
+        assertNotEquals(first, second);
+        row.setJdSummary("另一份岗位说明");
+        service.recordCandidate(row);
+        assertNotEquals(second, revision());
+    }
+
+    private String revision() throws Exception {
+        var result = http.perform(get("/api/match/candidates?review=true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].deliveryReview.revision").isNotEmpty())
+                .andReturn().getResponse();
+        return new ObjectMapper().readTree(result.getContentAsByteArray()).path("items").path(0)
+                .path("deliveryReview").path("revision").asText();
+    }
+
+    @Test
+    void fiveHttpEntrypointsRequireFreshCompleteReviewsBeforeStartingAnyWorker() throws Exception {
+        var browser = mock(com.getjobs.worker.manager.PlaywrightManager.class);
+        when(browser.isLoggedIn(anyString())).thenReturn(true);
+        var boss = mock(com.getjobs.worker.service.BossJobService.class);
+        when(boss.startAsync(eq(false), isNull(), anyList(), any())).thenReturn(true);
+        var liepin = mock(com.getjobs.worker.service.LiepinJobService.class);
+        var zhilian = mock(com.getjobs.worker.service.ZhilianJobService.class);
+        var jobs = mock(com.getjobs.worker.service.Job51JobService.class);
+        var scheduler = new ScheduledDeliveryService(mock(ConfigService.class), service, null, null, browser,
+                boss, liepin, jobs, zhilian, new com.getjobs.worker.service.JobStartGate());
+        var jobsApi = new com.getjobs.application.controller.JobController(null, jobs, browser, null);
+        var liepinApi = new com.getjobs.application.controller.LiepinController();
+        var zhilianApi = new com.getjobs.application.controller.ZhilianController();
+        ReflectionTestUtils.setField(liepinApi, "liepinJobService", liepin);
+        ReflectionTestUtils.setField(zhilianApi, "zhilianJobService", zhilian);
+        for (Object api : List.of(liepinApi, zhilianApi)) ReflectionTestUtils.setField(api, "playwrightManager", browser);
+        for (Object api : List.of(liepinApi, zhilianApi, jobsApi)) ReflectionTestUtils.setField(api, "resumeMatchService", service);
+        http = MockMvcBuilders.standaloneSetup(new ResumeMatchController(service, scheduler),
+                new com.getjobs.application.controller.BossController(boss, browser, null, service),
+                jobsApi, liepinApi, zhilianApi).build();
+        var urls = Map.of("boss", "https://www.zhipin.com/job_detail/abc.html",
+                "liepin", "https://www.liepin.com/job/222.shtml", "51job", "https://we.51job.com/pc/jobdetail?jobId=333",
+                "zhilian", "https://www.zhaopin.com/jobdetail/444.htm");
+        var json = new ObjectMapper();
+        try (var async = mockStatic(java.util.concurrent.CompletableFuture.class)) {
+            for (String platform : List.of("boss", "liepin", "51job", "zhilian", "match")) {
+                String target = platform.equals("match") ? "boss" : platform;
+                var row = job(target, "苏州", urls.get(target));
+                row.setGreetingDraft("已核对");
+                var recorded = service.recordCandidate(row);
+                long id = recorded.getId();
+                String key = Long.toString(id);
+                String path = "/api/" + platform + "/deliver-selected";
+                var data = http.perform(get("/api/match/candidates?review=true&candidateId=" + id))
+                        .andExpect(status().isOk()).andReturn().getResponse();
+                var item = json.readTree(data.getContentAsByteArray()).path("items").get(0);
+                String revision = item.path("deliveryReview").path("revision").asText();
+                assertTrue(revision.matches("[a-f0-9]{64}"));
+                var body = Map.of("candidateIds", List.of(id), "expectedGreetings", Map.of(key, item.path("greetingDraft").asText()),
+                        "expectedReviews", Map.of(key, revision));
+                var serialized = json.writeValueAsBytes(body);
+                http.perform(post(path).contentType("application/json").content("{\"candidateIds\":[" + id + "]}"))
+                        .andExpect(status().is4xxClientError());
+                if (!target.equals("boss")) {
+                    http.perform(post("/api/boss/deliver-selected").contentType("application/json").content(serialized))
+                            .andExpect(status().isConflict());
+                }
+                row.setJdSummary("补充职责 " + platform);
+                service.recordCandidate(row);
+                http.perform(post(path).contentType("application/json").content(serialized)).andExpect(status().isConflict());
+                assertFalse(scheduler.isQueueRunning());
+                assertEquals(0, mapper.selectById(id).getDelivered());
+                row.setJdSummary("数据建模与 SQL 分析");
+                service.recordCandidate(row);
+                http.perform(post(path).contentType("application/json").content(serialized))
+                        .andExpect(status().isOk()).andExpect(jsonPath("$.success").value(true));
+            }
+            async.verify(() -> java.util.concurrent.CompletableFuture.runAsync(any(Runnable.class)), times(4));
+            verify(boss, times(1)).startAsync(eq(false), isNull(), anyList(), any());
+            verify(jobs, never()).executeSelectedDelivery(anyList(), any());
+            verify(liepin, never()).executeSelectedDelivery(anyList(), any());
+            verify(zhilian, never()).executeSelectedDelivery(anyList(), any());
+        }
+    }
+
+    @Test
+    void bossReviewBindsRealGreetingAndSameNameImageAndSurvivesOnlyItsOwnTextClick(@TempDir Path dir) throws Exception {
+        var config = new com.getjobs.worker.boss.BossConfig();
+        config.setSayHi("平台默认问候");
+        config.setAllowRepeatChat(true);
+        config.setRepeatChatMessages("  已确认跟进  ");
+        var boss = mock(BossService.class);
+        when(boss.loadBossConfig()).thenReturn(config);
+        var settings = mock(ConfigService.class);
+        var pool = new ResumeMatchService(mapper, settings, null, boss, null, null, null, new ObjectMapper());
+        Path image = dir.resolve("resume.png");
+        var images = spy(new BossResumeImageService());
+        doReturn(Optional.of(image)).when(images).getCurrentImagePath();
+        ReflectionTestUtils.setField(pool, "bossResumeImageService", images);
+        http = MockMvcBuilders.standaloneSetup(new ResumeMatchController(pool, null)).build();
+        var row = pool.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/fixture.html"));
+        var ids = List.of(row.getId());
+        http.perform(get("/api/match/candidates")).andExpect(jsonPath("$.items[0].deliveryReview").doesNotExist());
+        String noPicture = revision();
+        verify(images, never()).snapshot();
+        config.setSendImgResume(true);
+        http.perform(get("/api/match/candidates?review=true"))
+                .andExpect(jsonPath("$.items[0].deliveryReview.blockedReason").isNotEmpty());
+        var pixel = new java.awt.image.BufferedImage(2, 1, java.awt.image.BufferedImage.TYPE_INT_RGB);
+        assertTrue(javax.imageio.ImageIO.write(pixel, "png", image.toFile()));
+        byte[] original = java.nio.file.Files.readAllBytes(image);
+        String picture = revision();
+        assertNotEquals(noPicture, picture);
+        var originalJob = pool.findCandidatesByIds(ids).getFirst();
+        assertTrue(pool.isSelectionCurrent(originalJob));
+        assertEquals("已确认跟进", originalJob.getDeliveryReview().repeatMessage());
+        http.perform(get("/api/match/candidates?review=true")).andExpect(jsonPath("$.items[0].deliveryReview.message").value("平台默认问候"))
+                .andExpect(jsonPath("$.items[0].deliveryReview.imageName").value("resume.png"))
+                .andExpect(jsonPath("$.items[0].deliveryReview.imageDigest").doesNotExist())
+                .andExpect(jsonPath("$.items[0].deliveryReview.bytes").doesNotExist());
+        String preview = "/api/match/candidates/" + row.getId() + "/review-image?revision=" + picture;
+        assertArrayEquals(original, http.perform(get(preview)).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+        config.setSayHi("后来换的问候");
+        assertFalse(pool.isSelectionCurrent(originalJob));
+        config.setSayHi("平台默认问候");
+        config.setRepeatChatMessages("另一条跟进");
+        assertFalse(pool.isSelectionCurrent(originalJob));
+        config.setRepeatChatMessages("已确认跟进");
+        pixel.setRGB(0, 0, 0xffffff);
+        assertTrue(javax.imageio.ImageIO.write(pixel, "png", image.toFile()));
+        assertFalse(pool.isSelectionCurrent(originalJob));
+        http.perform(get(preview)).andExpect(status().isConflict());
+        java.nio.file.Files.write(image, original);
+        assertTrue(pool.isSelectionCurrent(originalJob));
+        originalJob.setGreetingDraft(originalJob.getDeliveryReview().message());
+        assertTrue(pool.markCandidateAction(originalJob));
+        assertFalse(pool.isSelectionCurrent(originalJob));
+        assertTrue(pool.isAttachmentCurrent(originalJob));
+        config.setSendImgResume(false);
+        assertFalse(pool.isAttachmentCurrent(originalJob));
+        config.setSendImgResume(true);
+        when(settings.getConfigValue(ResumeMatchService.KEY_MIN_SCORE)).thenReturn("95");
+        assertFalse(pool.isAttachmentCurrent(originalJob));
+        assertEquals(1, mapper.selectById(row.getId()).getDelivered());
+    }
+
+    @Test
+    void selectedTargetRequiresAnUnambiguousDetailPageNotJustAPlatformUrl() {
+        var row = job("51job", "广州", "https://we.51job.com/pc/jobdetail?jobId=111");
+        assertTrue(DeliverySelection.matchesTarget(row, "https://jobs.51job.com/guangzhou/111.html?from=demo"));
+        assertFalse(DeliverySelection.matchesTarget(row, "https://we.51job.com/pc/search?jobId=111"));
+        assertFalse(DeliverySelection.matchesTarget(row, row.getJobUrl() + "&jobId=222"));
+        assertFalse(DeliverySelection.matchesTarget(row, "https://www.liepin.com/job/111.shtml"));
+        assertFalse(DeliverySelection.matchesTarget(row, "https://jobs.51job.com/guangzhou/222.html"));
+    }
+
+    @Test
+    void hardPreFilterRevokesEligibilityWithoutErasingReviewedMaterials() {
+        var original = job("boss", "深圳", "https://www.zhipin.com/job_detail/filter1.html");
+        original.setGreetingDraft("核对过的草稿");
+        original.setMatchedEvidence("SQL 实战");
+        var id = service.recordCandidate(original).getId();
+        for (String decision : List.of("SKIP_SALARY", "SKIP_DUPLICATE", "SKIP_BLACKLIST", "SKIP_OUTSOURCING")) {
+            var card = job("boss", "深圳", original.getJobUrl());
+            card.setDecision(decision);
+            card.setRiskReason("本轮明确拦截");
+            card.setScore(0);
+            card.setJdSummary("");
+            service.recordCandidate(card);
+            var saved = mapper.selectById(id);
+            assertEquals(decision, saved.getDecision());
+            assertEquals("本轮明确拦截", saved.getRiskReason());
+            assertEquals(88, saved.getScore());
+            assertEquals("SQL 实战", saved.getMatchedEvidence());
+            assertEquals("核对过的草稿", saved.getGreetingDraft());
+            assertEquals(original.getJdSummary(), saved.getJdSummary());
+            assertTrue(service.findCandidatesByIds(List.of(id)).isEmpty());
+            service.recordCandidate(original);
+            assertEquals(1, service.findCandidatesByIds(List.of(id)).size());
+        }
+    }
+
+    @Test
+    void selectionChecksEvenALaterCrossPlatformActionAndRespectsTheOptOut() {
+        var settings = mock(ConfigService.class);
+        var pool = new ResumeMatchService(mapper, settings, null, null, null, null, null, new ObjectMapper());
+        var current = pool.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/current.html"));
+        var ids = List.of(current.getId());
+        assertEquals(1, pool.findCandidatesByIds(ids).size());
+        var sibling = pool.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/previous.html"));
+        pool.markDeliveredById(sibling.getId());
+        assertEquals(1, pool.findCandidatesByIds(ids).size(), "同平台由平台原规则决定");
+        var other = pool.recordCandidate(job("liepin", "深圳", "https://www.liepin.com/job/123.shtml"));
+        pool.markDeliveredById(other.getId());
+        assertEquals("猎聘", pool.findDeliveredPlatformCrossPlatform("boss", current.getCompanyName(), current.getJobName()));
+        assertTrue(pool.findCandidatesByIds(ids).isEmpty(), "同平台的旧记录不能遮住另一个平台的操作");
+        when(settings.getConfigValue(ResumeMatchService.KEY_CROSS_PLATFORM_DEDUP)).thenReturn("false");
+        assertEquals(1, pool.findCandidatesByIds(ids).size());
+        assertEquals(0, mapper.selectById(current.getId()).getDelivered());
+    }
+
+    @Test
+    void bossRefreshesEvidenceAndOnlyClosesTheExactPosting() throws Exception {
+        var boss = new BossService(null, null, null, null, observations, null) {
+            @Override public com.getjobs.worker.boss.BossConfig loadBossConfig() {
+                return new com.getjobs.worker.boss.BossConfig();
+            }
+            @Override public java.util.Set<String> getBlacklistByType(String type) {
+                return "company".equals(type) ? java.util.Set.of("测试中介") : java.util.Set.of();
+            }
+        };
+        ReflectionTestUtils.setField(boss, "candidateMapper", mapper);
+        var pool = new ResumeMatchService(mapper, mock(ConfigService.class), null, boss, null, null, null, new ObjectMapper());
+        var api = MockMvcBuilders.standaloneSetup(new ResumeMatchController(pool, null)).build();
+        var first = job("boss", "北京", "https://www.zhipin.com/job_detail/live1.html?source=1");
+        first.setScore(85);
+        first.setEncryptId("live1");
+        first.setGreetingDraft("已有的草稿");
+        var one = pool.recordCandidate(first);
+        var two = pool.recordCandidate(job("boss", "北京", "https://www.zhipin.com/job_detail/live2.html"));
+        var original = new BossJobDataEntity();
+        original.setEncryptId("live1");
+        original.setEncryptUserId("staff");
+        original.setDeliveryStatus("已投递");
+        original.setHrName("不能进入接口的原始姓名");
+        original.setRecruitmentStatus("招聘中");
+        original.setHrActiveStatus("本周活跃");
+        assertFalse(boss.observeBossJob(original));
+        var fresh = new BossJobDataEntity();
+        fresh.setEncryptId("live1");
+        fresh.setEncryptUserId("staff");
+        fresh.setDeliveryStatus("未投递");
+        fresh.setHrActiveStatus("刚刚活跃");
+        fresh.setJobDescription("重扫后更新的职责");
+        fresh.setRecruitmentStatus("招聘中");
+        assertFalse(boss.observeBossJob(fresh));
+        assertEquals(1, observations.countAllBossData());
+        assertEquals("重扫后更新的职责", observations.selectById(original.getId()).getJobDescription());
+        assertEquals("已投递", observations.selectById(original.getId()).getDeliveryStatus());
+        api.perform(get("/api/match/candidates").param("candidateId", one.getId().toString()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items[0].bossFacts.activity").value("刚刚活跃"))
+                .andExpect(jsonPath("$.items[0].bossFacts.observedAt").isNotEmpty())
+                .andExpect(jsonPath("$.items[0].bossFacts.hrName").doesNotExist());
+        fresh.setRecruitmentStatus("该职位已关闭");
+        assertTrue(boss.observeBossJob(fresh));
+        api.perform(get("/api/match/candidates?radar=CLOSED")).andExpect(jsonPath("$.total").value(1));
+        assertEquals(1, pool.listCandidates("boss", 0, true, "PENDING", null, false, false, 1, 25, null).total());
+        assertEquals(List.of(two.getId()), pool.findCandidatesByIds(List.of(one.getId(), two.getId()))
+                .stream().map(JobMatchCandidateEntity::getId).toList());
+        assertEquals("已有的草稿", mapper.selectById(one.getId()).getGreetingDraft());
+        assertEquals(0, mapper.selectById(one.getId()).getDelivered());
+        api.perform(get("/api/match/candidates").param("decision", "SKIP_CLOSED"))
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].bossFacts.closed").value(true));
+        fresh.setRecruitmentStatus(null);
+        assertTrue(boss.observeBossJob(fresh));
+        assertTrue(pool.findCandidatesByIds(List.of(one.getId())).isEmpty(), "未知不等于重新开放");
+        fresh.setRecruitmentStatus("招聘中");
+        assertFalse(boss.observeBossJob(fresh));
+        api.perform(get("/api/match/candidates?radar=REOPENED"))
+                .andExpect(jsonPath("$.items[0].radar.lastOpenAt").isNotEmpty());
+        pool.noteUnavailableDetail("live1");
+        api.perform(get("/api/match/candidates?radar=UNKNOWN"))
+                .andExpect(jsonPath("$.items[0].bossFacts.closed").value(false))
+                .andExpect(jsonPath("$.items[0].radar.lastOpenAt").isNotEmpty());
+        api.perform(get("/api/match/candidates?sort=HR&size=1"))
+                .andExpect(jsonPath("$.items[0].id").value(one.getId())).andExpect(jsonPath("$.total").value(2));
+        api.perform(get("/api/match/candidates?signal=ACTIVE")).andExpect(jsonPath("$.total").value(1));
+        assertEquals(1, pool.findCandidatesByIds(List.of(one.getId())).size());
+        fresh.setEncryptUserId("another");
+        fresh.setHrActiveStatus("昨天活跃");
+        assertFalse(boss.observeBossJob(fresh));
+        assertEquals(2, observations.countAllBossData());
+        assertEquals("staff", observations.selectById(original.getId()).getEncryptUserId());
+        assertEquals("刚刚活跃", observations.selectById(original.getId()).getHrActiveStatus());
+        var blocked = job("boss", "厦门", "https://www.zhipin.com/job_detail/agency.html");
+        blocked.setCompanyName("测试中介服务公司");
+        blocked.setJobName("驻场外包工程师");
+        pool.recordCandidate(blocked);
+        api.perform(get("/api/match/candidates").param("candidateId", blocked.getId().toString()))
+                .andExpect(jsonPath("$.items[0].bossFacts.blacklistReason").isNotEmpty())
+                .andExpect(jsonPath("$.items[0].bossFacts.outsourcingReason").isNotEmpty());
+        assertTrue(pool.findCandidatesByIds(List.of(blocked.getId())).isEmpty());
+        for (var filter : List.of("BLOCKED", "OUTSOURCE")) {
+            api.perform(get("/api/match/candidates").param("signal", filter).param("size", "1"))
+                    .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].id").value(blocked.getId()));
+        }
     }
 
     @Test
@@ -319,7 +940,9 @@ class CandidatePoolTest {
     }
 
     private ResumeMatchService withAi(AiService ai) {
-        return new ResumeMatchService(mapper, null, ai, null, null, null, null, new ObjectMapper()) {
+        var settings = mock(ConfigService.class);
+        when(settings.getConfigValue(ResumeMatchService.KEY_MIN_SCORE)).thenReturn("80");
+        return new ResumeMatchService(mapper, settings, ai, null, null, null, null, new ObjectMapper()) {
             @Override public SelectedResume selectBestResumeForJob(String title, String jd, String keyword) {
                 return new SelectedResume("v1", "核对版", "合成的分析项目经验");
             }
@@ -479,7 +1102,7 @@ class CandidatePoolTest {
         var config = mock(ConfigService.class);
         when(config.getConfigValue(ResumeMatchService.KEY_RESUME_VERSION_ID)).thenReturn("v1");
         var ai = mock(AiService.class);
-        when(ai.sendRequest(anyString())).thenReturn("{}");
+        when(ai.sendRequest(anyString())).thenReturn("{}", "{}", "{\"replies\":[{\"content\":\"合成回复\"}]}");
         var match = new ResumeMatchService(mapper, config, ai, null, null, null, null, new ObjectMapper());
         ReflectionTestUtils.setField(match, "resumeImportStore", store);
         assertTrue(match.selectBestResumeForJob("分析师", "SQL", "").text().contains("仅匹配与诊断使用"));
@@ -549,7 +1172,10 @@ class CandidatePoolTest {
         var first = insights.generateCandidateInsights(id, "");
         assertEquals("合成草稿", first.getGreetingDraft());
         assertEquals("v1", first.getResumeVersionId());
-        service.markCandidateAction(first);
+        assertEquals("合成草稿", first.getDeliveryReview().message());
+        assertTrue(insights.isSelectionCurrent(first));
+        assertTrue(service.markCandidateAction(first));
+        assertFalse(insights.isSelectionCurrent(first));
         MockMvcBuilders.standaloneSetup(new ResumeMatchController(insights, null)).build()
                 .perform(post("/api/match/candidates/{id}/insights", id).contentType("application/json")
                         .content("{\"expectedGreetingDraft\":\"合成草稿\"}"))

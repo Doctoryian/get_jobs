@@ -11,6 +11,7 @@ import {
   type InterviewDraft, type Job, type ManualAction, type ManualActionDraft, type Resume,
 } from '@/lib/workspace'
 import { InterviewForm, newInterviewDraft } from './InterviewFollowUp'
+import { FeedbackCenter } from './FeedbackCenter'
 import { AreaField, CopyButton, Dialog, Message, SelectField, TextField, errorText, type Desk } from './ui'
 
 type ActionEditor = { mode: 'action'; existing?: ManualAction; initialKind?: ManualActionDraft['kind']
@@ -159,6 +160,7 @@ export function ManualActionLog({ desk, job, handoff, dismissHandoff }: {
         <Plus aria-hidden="true" />记录实际操作
       </Button>
     </div>
+    <FeedbackCenter key={job.id} desk={desk} job={job} />
     {handoff && <section className="ws-job ws-stack" aria-labelledby={handoffTitle}>
       <div className="ws-heading">
         <div>

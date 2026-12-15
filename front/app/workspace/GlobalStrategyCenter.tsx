@@ -511,16 +511,16 @@ export function GlobalStrategyCenter() {
               <strong className="font-semibold">{risk.healthLabel}</strong>
               <span>{risk.healthSummary}</span>
               <span className="rounded-full border bg-background/85 px-2 py-0.5 text-[11px] font-medium text-foreground">
-                本小时投递 {risk.hourlyCount}/{risk.hourlyLimit}
+                本小时投递 {risk.hourlyCount ?? '—'}/{risk.hourlyLimit ?? '—'}
               </span>
               <span className="rounded-full border bg-background/85 px-2 py-0.5 text-[11px] font-medium text-foreground">
-                本小时详情点击 {risk.hourlyCardClicks ?? 0}/{risk.hourlyCardClickLimit ?? 45}
+                本小时详情点击 {risk.hourlyCardClicks ?? '—'}/{risk.hourlyCardClickLimit ?? '—'}
               </span>
               <span className="rounded-full border bg-background/85 px-2 py-0.5 text-[11px] font-medium text-foreground">
-                单次上限 {risk.maxSessionMinutes ?? 20} 分钟
+                单次上限 {risk.maxSessionMinutes ?? '—'} 分钟
               </span>
               <span className="rounded-full border bg-background/85 px-2 py-0.5 text-[11px] font-medium text-foreground">
-                今日总投 {risk.todayDelivered}/{risk.dailyLimit}
+                今日总投 {risk.todayDelivered ?? '—'}/{risk.dailyLimit ?? '—'}
               </span>
             </div>
             {risk.activeAlert && (
@@ -783,8 +783,8 @@ export function GlobalStrategyCenter() {
             </div>
             {recommendation.tracks?.length > 0 && (
               <div className="grid gap-2 md:grid-cols-3">
-                {recommendation.tracks.map((t, idx) => (
-                  <div key={idx} className="rounded-lg border bg-background p-2.5">
+                {recommendation.tracks.map(t => (
+                  <div key={JSON.stringify(t)} className="rounded-lg border bg-background p-2.5">
                     <div className="font-medium text-foreground">{t.name}</div>
                     <p className="mt-1 text-muted-foreground">{t.reason}</p>
                     <div className="mt-1.5 flex flex-wrap gap-1">

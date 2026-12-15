@@ -3,10 +3,11 @@
 import { Suspense, useEffect, useState, type FormEvent } from 'react'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
-import { ArrowLeft, Download, FileCheck2, FileText, ScanText } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Download, FileCheck2, ScanText } from 'lucide-react'
 import PageHeader from '@/app/components/PageHeader'
+import { FlowArt } from '@/app/workspace/FlowArt'
 import { RESUME_IMPORT_PATH, useRouteHash, workspaceHref } from '@/app/workspace/navigation'
-import { AreaField, Checkbox, Empty, Message, TextField, downloadLocal, errorText } from '@/app/workspace/ui'
+import { AreaField, Checkbox, Message, TextField, downloadLocal, errorText } from '@/app/workspace/ui'
 import { PageHelpTip } from '@/app/workspace/UsageGuide'
 import { Button } from '@/components/ui/button'
 import { readJobAttachmentHash } from '@/lib/job-advice'
@@ -16,6 +17,7 @@ import {
 } from '@/lib/resume-import'
 import { commitWorkspace } from '@/lib/workspace-store'
 import { ResumeAttachmentEntry } from './ResumeAttachmentEntry'
+import { SentenceSources } from './ResumeVerification'
 
 const choices = Object.entries(resumeFields) as [ResumeField, typeof resumeFields[ResumeField]][]
 const methodLabel = { 'pdf-text': 'PDF 文字层', ocr: '本机 OCR', manual: '待手动补录' }
@@ -77,6 +79,8 @@ function ResumeImportContent() {
   }, [linkedSource, linkedVersion])
 
   function updateDetail(result: ResumeImportDetail) {
+    setFile(null)
+    setUploadKey(key => key + 1)
     setDetail(result)
     setFields(result.draft)
     setLabel('')
@@ -120,8 +124,6 @@ function ResumeImportContent() {
       }
       updateDetail(result)
       setSources(list => [result.source, ...list].slice(0, 100))
-      setFile(null)
-      setUploadKey(key => key + 1)
       setFeedback({ text: '原件已保存。请对照来源核对和补全，再生成简历版本。', error: false })
     })
   }
@@ -190,25 +192,66 @@ function ResumeImportContent() {
 
   const version = detail?.versions.find(item => item.id === selected)
   const disabled = !!busy || loading
+  const step = file || !detail ? 1 : version ? 3 : 2
 
   return <div className="workspace ws-stack">
     <PageHeader title="导入与核对简历" icon={<ScanText aria-hidden="true" />}
       workspaceSection="个人求职 / 简历材料"
-      subtitle="导入原件，检查自动填写的内容，再保存可用于岗位准备的版本。不需要 AI，也不会向招聘平台发送文件。"
+      subtitle="在本机识别简历，核对后保存版本。不调用外部 AI，不向招聘平台发送文件。"
       actions={<Button asChild variant="outline"><Link href={workspaceHref('materials')} prefetch={false}><ArrowLeft aria-hidden="true" />返回简历材料</Link></Button>} />
-    <ol aria-label="导入步骤" className="ws-actions text-sm">
-      <li className="ws-pill" aria-current={!detail ? 'step' : undefined}>1 · 导入原件</li>
-      <li className="ws-pill" aria-current={detail && !version ? 'step' : undefined}>2 · 核对文字</li>
-      <li className="ws-pill" aria-current={version ? 'step' : undefined}>3 · 保存版本</li>
+    <ol aria-label="导入步骤" className="import-steps" data-reviewing={step > 1}>
+      <li aria-current={step === 1 ? 'step' : undefined}>
+        <h2><span>01</span>导入原件</h2>
+        <form onSubmit={upload}>
+          <label className="import-drop">
+            <FlowArt kind="file" />
+            <strong className="ws-break">{file ? file.name : '点击或拖入简历'}</strong>
+            <small id="resume-file-limits">PDF、PNG、JPG · 最大 8 MB · PDF 最多 8 页</small>
+            <input key={uploadKey} type="file" aria-label="简历文件" aria-describedby="resume-file-limits"
+              accept=".pdf,.png,.jpg,.jpeg" disabled={disabled}
+              onChange={event => { setFile(event.target.files?.[0] ?? null); setFeedback(null) }} />
+          </label>
+          <div className="ws-actions">
+            <Button type="submit" disabled={disabled || !file}><ScanText aria-hidden="true" />识别并保存原件</Button>
+            {file && <Button type="button" variant="ghost" disabled={disabled} onClick={() => {
+              setFile(null)
+              setUploadKey(key => key + 1)
+              setFeedback(null)
+            }}>取消选择</Button>}
+          </div>
+        </form>
+      </li>
+      <li aria-current={step === 2 ? 'step' : undefined}>
+        <ChevronRight aria-hidden="true" className="import-arrow" />
+        <h2><span>02</span>核对文字</h2>
+        <FlowArt kind="scan" />
+        <div>
+          <strong>{step > 1 ? '请对照原件检查' : '本机识别与自动填写'}</strong>
+          <p>逐项核对经历、技能和教育信息，缺失的内容可手动补全。</p>
+        </div>
+        {step > 1 && <a href="#resume-review">核对识别内容<ChevronRight aria-hidden="true" /></a>}
+      </li>
+      <li aria-current={step === 3 ? 'step' : undefined}>
+        <ChevronRight aria-hidden="true" className="import-arrow" />
+        <h2><span>03</span>保存版本</h2>
+        <FlowArt kind="saved" />
+        <div>
+          <strong>{step === 3 ? '已选只读版本' : '确认后再使用'}</strong>
+          <p>{step === 3 ? version?.label : '为核对后的简历命名，保存只读版本，再按需添加到岗位工作台。'}</p>
+        </div>
+        {step > 1 && <a href={step === 3 ? '#resume-versions' : '#resume-confirm'}>
+          {step === 3 ? '查看已选版本' : '前往确认'}<ChevronRight aria-hidden="true" />
+        </a>}
+      </li>
     </ol>
-    <PageHelpTip title="本页操作说明：3 步导入并确认本机简历原件" items={[
-      '第 1 步：选择不超过 8 MB（PDF 最多 8 页）的原件文件并点「识别并保存原件」，文字型 PDF 与图片均在本机解析，不依赖外部 AI。',
-      '第 2 步：对照原件逐项核对自动填入的建议字段，缺失或识别偏差可直接手工修改。',
-      '第 3 步：填写版本名并勾选确认后保存，再按需点「加入工作台」；之后在工作台编辑文本副本不会改写已确认的原件版本。',
-    ]} />
     {loading && <p role="status" className="ws-muted">正在读取本机简历库…</p>}
     {busy && <p role="status" className="ws-muted">{busy}</p>}
     {feedback && <Message error={feedback.error}>{feedback.text}</Message>}
+    <PageHelpTip title="本页操作说明：3 步导入并确认本机简历原件" items={[
+      '第 1 步：选择不超过 8 MB（PDF 最多 8 页）的原件文件并点「识别并保存原件」，文字型 PDF 与图片均在本机解析，不依赖外部 AI。',
+      '第 2 步：对照原件逐项核对自动填入的建议字段，缺失或识别偏差可直接手工修改。',
+      '第 3 步：填写版本名并勾选确认后保存，再按需点「添加到岗位工作台」；之后在工作台编辑文本副本不会改写已确认的原件版本。',
+    ]} />
     {feedback?.pdfDiagnostic && <div className="ws-stack">
       <div className="ws-actions">
         <Button asChild variant="outline"><Link href={workspaceHref('materials')} prefetch={false}>去手工录入简历</Link></Button>
@@ -219,28 +262,19 @@ function ResumeImportContent() {
       </details>
     </div>}
 
-    <section className="ws-panel ws-stack">
-      <div className="ws-heading"><div><h2>选择简历原件</h2><p>PDF、PNG 或 JPG；文件不超过 8 MB，PDF 不超过 8 页。</p></div></div>
-      <form className="ws-actions items-end" onSubmit={upload}>
-        <TextField key={uploadKey} label="简历文件" type="file" accept=".pdf,.png,.jpg,.jpeg" disabled={disabled}
-          onChange={event => { setFile(event.target.files?.[0] ?? null); setFeedback(null) }} />
-        <Button type="submit" disabled={disabled || !file}><ScanText aria-hidden="true" />识别并保存原件</Button>
-      </form>
-      <p className="ws-muted text-sm">原件与版本保存在本机数据库，不随浏览器工作台备份导出。只上传你希望在本机保留的资料。</p>
-      {sources.length > 0 && <details open className="space-y-3">
+    <p className="ws-muted text-sm">原件与版本保存在本机数据库，不随浏览器工作台备份导出。只上传你希望在本机保留的资料。</p>
+    {sources.length > 0 && <details open className="ws-panel space-y-3">
         <summary className="cursor-pointer font-medium">最近导入的原件（{sources.length}）</summary>
-        <ul className="ws-lines">
+        <ul className="ws-lines max-h-48 overflow-y-auto p-1">
           {sources.map(source => <li key={source.id} className="flex flex-wrap items-center justify-between gap-3">
             <span className="ws-break">{source.name}</span>
             <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => open(source.id)}
               aria-label={'打开 ' + source.name}>打开记录</Button>
           </li>)}
         </ul>
-      </details>}
-    </section>
+    </details>}
 
-    {!detail && <Empty icon={FileText} title="导入后在这里核对" text="自动填写的是建议，不是已验证的经历。没有识别到的内容可以手动填入。" />}
-    {detail && <section className="ws-panel ws-stack">
+    {detail && !file && <section id="resume-review" className="ws-panel ws-stack">
       <div className="ws-heading">
         <div className="min-w-0"><h2>核对识别内容</h2><p className="ws-break">{detail.source.name}</p></div>
         <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={downloadOriginal}><Download aria-hidden="true" />下载本机原件</Button>
@@ -266,14 +300,17 @@ function ResumeImportContent() {
               label: spec.label, tip, maxLength: spec.max, value, disabled,
               onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
                 setFields(now => ({ ...now, [key]: event.target.value }))
+                setSelected('')
                 setConfirmed(false)
               },
             }
             return spec.rows > 1 ? <AreaField key={key} {...field} rows={spec.rows} /> : <TextField key={key} {...field} />
           })}
         </div>
-        <TextField label="核对版本名称" maxLength={64} value={label} disabled={disabled}
-          onChange={event => setLabel(event.target.value)} placeholder="例如：数据质量工程师版" />
+        <div id="resume-confirm">
+          <TextField label="核对版本名称" maxLength={64} value={label} disabled={disabled}
+            onChange={event => { setLabel(event.target.value); setSelected('') }} placeholder="例如：数据质量工程师版" />
+        </div>
         <Checkbox checked={confirmed} disabled={disabled} onChange={event => setConfirmed(event.target.checked)}>
           我已对照原件核对这份资料，自动识别错误和缺漏已处理。
         </Checkbox>
@@ -286,7 +323,7 @@ function ResumeImportContent() {
       </form>
     </section>}
 
-    {!!detail?.versions.length && <section className="ws-panel ws-stack">
+    {!file && !!detail?.versions.length && <section id="resume-versions" className="ws-panel ws-stack">
       <div className="ws-heading"><div><h2>已核对版本</h2><p>已保存的版本只读；修订会生成新版本。</p></div></div>
       <div className="ws-actions">
         {detail.versions.map(item => <Button type="button" key={item.id} size="sm" variant="outline" disabled={disabled}
@@ -298,11 +335,13 @@ function ResumeImportContent() {
           {choices.map(([key, spec]) => version.fields[key] && <div key={key}><dt className="ws-muted">{spec.label}</dt>
             <dd className="ws-pre ws-break">{version.fields[key]}</dd></div>)}
         </dl>
+        <SentenceSources key={version.id} version={version} pages={detail.recognition.pages} />
         <p className="ws-muted text-sm">加入工作台会保留目标、简介、技能和完整的项目、工作、教育经历，不复制原件、姓名、手机号或邮箱字段。再次添加可补全旧版截断的经历。</p>
         <div className="ws-actions">
           <Button type="button" onClick={() => applyVersion(version)} disabled={disabled}>添加到岗位工作台</Button>
           <Button type="button" variant="outline" disabled={disabled} onClick={() => {
             setFields({ ...version.fields })
+            setSelected('')
             setConfirmed(false)
             setLabel('')
             setFeedback({ text: '已用该版本填入待核稿，不会修改已保存的版本。', error: false })

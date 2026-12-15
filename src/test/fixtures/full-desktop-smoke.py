@@ -86,10 +86,11 @@ def smoke(home, root):
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
     )
 
-    def fetch(path, body=None, source=origin):
+    def fetch(path, body=None, source=origin, method=None):
         request = urllib.request.Request(
             origin + path,
             data=body,
+            method=method,
             headers={
                 "Origin": source,
                 "Content-Type": "application/json",
@@ -133,6 +134,14 @@ def smoke(home, root):
             'MATCH',80,0,?)""",
             ("AI空响应",),
         )
+        db.execute("""insert into gj_job_match_candidate
+            (id,platform,company_name,job_name,job_url,decision,score,delivered,jd_summary)
+            values (75,'boss','Sample','Specialist','https://www.zhipin.com/job_detail/fixture75.html',
+            'MATCH',89,0,'SQL and reporting')""")
+        db.execute("""insert into boss_data
+            (encrypt_id,hr_active_status,recruitment_status,updated_at)
+            values ('fixture75','昨天活跃','职位已关闭','2026-07-01 01:02:03')""")
+        db.execute("update gj_job_match_candidate set jd_summary='SQL and reporting' where id=74")
     started = time.monotonic()
     proc = subprocess.Popen(
         [str(app), "--headless"],
@@ -161,6 +170,15 @@ def smoke(home, root):
         code = (data / "local-access-code.txt").read_text().strip()
         pool = "/api/match/candidates"
         check(fetch(pool)[0] == 401, "anonymous request accepted")
+        jev = "/api/match/jev"
+        closed = "/api/match/boss-closed"
+        pending = "/api/match/pending-actions"
+        blind = "/api/match/blind-sample"
+        profile = "/api/match/profile"
+        reserve = b'{"previewReserve":3}'
+        for path in (jev + "/status", closed, pending, blind):
+            check(fetch(path)[0] == 401, "anonymous review or posting query accepted")
+        check(fetch(profile, reserve, method="PUT")[0] == 401, "anonymous reserve accepted")
         check(
             fetch("/api/local-access/session", b'{"code":"wrong"}')[0] == 401,
             "invalid code accepted",
@@ -175,6 +193,25 @@ def smoke(home, root):
             "/api/local-access/session", payload, "http://127.0.0.1:6866"
         )[0]
         check(fetch("/api/local-access/session", payload)[0] == 200, "login failed")
+        check(json.loads(fetch(jev + "/status")[1]) == {"available": False}, "unexpected model key")
+        state = {"candidateId": 74, "criteria": "SQL reporting"}
+        preview = json.loads(fetch(jev + "/preview", json.dumps(state).encode())[1])["preview"]
+        check(preview == {"criteria": state["criteria"], "jd": "SQL and reporting", "title": "Engineer"},
+              "review preview differs from expected fields")
+        review = dict(state, preview=preview, confirmed=True)
+        check(fetch(jev + "/review", json.dumps(review).encode())[0] == 400, "unconfigured review accepted")
+        check(json.loads(fetch(closed)[1])["ids"] == ["fixture75"], "closure status missing")
+        check(json.loads(fetch("/api/boss/status")[1])["isRunning"] is False, "unexpected worker")
+        quota = json.loads(fetch("/api/risk/status")[1])["data"]
+        check(quota["remainingCardClicks"] > 0 and quota["remainingDeliveries"] > 0
+              and quota["cardRetryAt"] == quota["deliveryRetryAt"] == 0, "fresh quota missing")
+        check(fetch(profile, reserve, "https://outside.invalid", "PUT")[0] == 403, "cross-origin reserve accepted")
+        check(fetch(profile, b'{"previewReserve":-1}', method="PUT")[0] == 400, "negative reserve accepted")
+        check(fetch(profile, reserve, method="PUT")[0] == 200, "reserve write failed")
+        updated = json.loads(fetch("/api/risk/status")[1])["data"]
+        check(json.loads(fetch(profile)[1])["data"]["previewReserve"] == 3
+              and updated["remainingCardClicks"] == quota["remainingCardClicks"]
+              and updated["remainingDeliveries"] == quota["remainingDeliveries"], "reserve changed hard limits")
         paths = [
             "/",
             "/assistant",
@@ -202,14 +239,15 @@ def smoke(home, root):
         )
         check(decoy_status == 404, "unpackaged file or fallback HTML was served")
         check(dev_status == 403, "desktop inherited developer-origin bypass")
-        for path in (pool + "?size=301", pool + "?page=0", pool + "?candidateId=-1"):
+        for path in (pool + "?size=301", pool + "?page=0", pool + "?candidateId=-1",
+                     pool + "?radar=unexpected", pool + "?roundId=0", pool + "?sort=random", blind + "?page=0"):
             check(fetch(path)[0] == 400, "invalid candidate query accepted")
         status, result = fetch(pool + "?size=25")
         check(status == 200 and json.loads(result)["success"], "candidate page failed")
         parsed = json.loads(result)
         rows = {item["id"]: item for item in parsed["items"]}
         check(
-            parsed["total"] == 2
+            parsed["total"] == 3
             and rows[73]["delivered"] == 1
             and not rows[73].get("deliveryTrace"),
             "legacy action changed",
@@ -218,10 +256,34 @@ def smoke(home, root):
             rows[74]["decision"] == "SCORE_FAILED" and rows[74]["score"] == 0,
             "legacy scoring failure promoted",
         )
+        check(rows[75]["decision"] == "SKIP_CLOSED" and rows[75]["score"] == 89
+              and rows[75]["bossFacts"]["activity"] == "昨天活跃" and rows[75]["bossFacts"]["closed"],
+              "HR signal or closed posting projection missing")
+        check(json.loads(fetch(pool + "?decision=SKIP_CLOSED")[1])["total"] == 1, "closed filter mismatch")
         check(
             json.loads(fetch(pool + "?decision=PENDING")[1])["total"] == 0,
             "legacy records auto-eligible",
         )
+        check(parsed["round"]["observed"] == 0 and not json.loads(fetch(pending)[1])["items"],
+              "legacy data invented an observation or pending date")
+        samples = json.loads(fetch(blind)[1])["items"]
+        check([row["id"] for row in samples] == [73, 74, 75] and all(
+            set(row) <= {"id", "platform", "companyName", "jobName", "salary", "location", "jdSummary"}
+            for row in samples), "blind sample leaked outcomes or dropped blocked items")
+        check(fetch(pool + "?roundId=987")[0] == 409, "missing round silently returned inventory")
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("insert into gj_candidate_round(id,started_at) values (1,'2026-12-01T09:00:00')")
+            db.execute("""insert into gj_candidate_observation(candidate_id,round_id,kind,observed_at)
+                values (75,1,'CLOSED','2026-12-01T09:01:00')""")
+            trace = {"day": "2026-12-01", "kind": "CONTACT_CLICK", "jdSummary": "private sample",
+                     "greetingDraft": "private draft", "resumeLabel": "", "resumeVersionId": "", "jdSource": "SUMMARY"}
+            db.execute("update gj_job_match_candidate set delivery_trace=? where id=73", (json.dumps(trace),))
+        result = json.loads(fetch(pool + "?radar=CLOSED&sort=SEEN&roundId=1")[1])
+        check(result["round"]["closed"] == 1 and result["total"] == 1 and result["items"][0]["id"] == 75,
+              "historical round disagrees with selected list")
+        check(json.loads(fetch(pending)[1])["items"] == [
+            {"id": 73, "jobName": "Analyst", "companyName": "Sample Ltd", "platform": "liepin",
+             "day": trace["day"], "kind": trace["kind"]}], "pending action is not a minimal dated projection")
         with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
             cols = {
                 c[1] for c in db.execute("pragma table_info(gj_job_match_candidate)")
@@ -245,8 +307,11 @@ def smoke(home, root):
         return {
             "routes": len(paths),
             "no_system_node": True,
-            "auth_checks": 5,
-            "legacy_rows": 2,
+            "auth_checks": 11,
+            "legacy_rows": 3,
+            "round_filter_reserve_blind_pending": "ok",
+            "boss_quota_and_closures": "ok",
+            "jev_without_key": "blocked",
             "schema": "ok",
         }
     finally:
@@ -255,9 +320,25 @@ def smoke(home, root):
         proc.wait(timeout=18)
 
 
+def cleanup_fixture(scratch):
+    # Windows may briefly retain a lock on the isolated SQLite file after process exit.
+    for attempt in range(20):
+        try:
+            scratch.cleanup()
+            return
+        except PermissionError as error:
+            if getattr(error, "winerror", None) != 32 or attempt == 19:
+                raise
+            time.sleep(0.1)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("home", type=Path)
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="getjob-full-check-") as scratch:
-        print(json.dumps(smoke(args.home, Path(scratch))))
+    scratch = tempfile.TemporaryDirectory(prefix="getjob-full-check-")
+    try:
+        result = smoke(args.home, Path(scratch.name))
+    finally:
+        cleanup_fixture(scratch)
+    print(json.dumps(result))

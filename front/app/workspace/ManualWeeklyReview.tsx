@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { ACTION_CHANNELS, attributeManualResumeVersion, manualActionKey, manualWeeklyReview, type Job, type ManualAction, type ResumeVersionOutcomes } from '@/lib/workspace'
 import { ManualActionTotals, ManualChannelCounts, reviewedResumeChoices } from './ManualActions'
 import { jobAdviceHref } from './navigation'
+import { OutcomeReview } from './FeedbackCenter'
 import { Dialog, Message, SelectField, errorText, todayName, type Desk } from './ui'
 
 const PAGE_SIZE = 8
@@ -124,6 +125,7 @@ export function ManualWeeklyReview({ desk, open }: { desk: Desk; open: (id: stri
     </div>
     <p className="ws-muted">这里统计本人登记的操作次数；同一岗位不同渠道分开计次，不代表招聘方回复。</p>
     <ManualActionTotals total={review.total} label="近 7 天人工操作合计" />
+    <OutcomeReview desk={desk} />
     {review.channels.length ? <details className="ws-disclosure">
       <summary>按渠道查看</summary>
       <ManualChannelCounts channels={review.channels} />

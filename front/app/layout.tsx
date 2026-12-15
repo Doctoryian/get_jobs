@@ -2,6 +2,7 @@
 
 import "./globals.css";
 import "./workspace/workspace.css";
+import "./workspace/journey.css";
 import Sidebar from "./components/Sidebar";
 import ContentArea from "./components/ContentArea";
 import { ThemeProvider } from "next-themes";
@@ -14,11 +15,11 @@ export default function RootLayout({
   return (
     <html lang="zh-CN" suppressHydrationWarning>
       <head>
-        <title>Get Jobs · 个人求职工作台</title>
+        <title>Get Job · 个人求职工作台</title>
         <meta name="description" content="在本机筛选岗位、整理简历并跟进投递。" />
         <link
           rel="icon"
-          href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🍀</text></svg>"
+          href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23794cdf'/><path d='M16 3Q18 14 29 16Q18 18 16 29Q14 18 3 16Q14 14 16 3' fill='white'/></svg>"
           type="image/svg+xml"
         />
       </head>

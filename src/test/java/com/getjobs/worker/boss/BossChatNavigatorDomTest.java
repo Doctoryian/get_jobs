@@ -33,6 +33,22 @@ class BossChatNavigatorDomTest {
     @BeforeEach void setup() { context = browser.newContext(); page = context.newPage(); }
     @AfterEach void cleanup() { context.close(); }
 
+    @Test void onlyVisibleExplicitPostingStatusCanCloseAJob() {
+        page.setContent("<div class='job-sec-text'>该职位已关闭</div>"
+                + "<div class='job-banner'><div class='job-status' hidden>职位已下线</div></div>"
+                + "<a class='btn-startchat'>登录后沟通</a>");
+        assertNull(Boss.closedStatus(page));
+        page.locator(".job-status").evaluate("el => el.hidden=false");
+        assertEquals("职位已下线", Boss.closedStatus(page));
+        page.setContent("<a class='op-btn-chat' aria-disabled='true'> 该职位已关闭 </a>");
+        assertEquals("该职位已关闭", Boss.closedStatus(page));
+        page.setContent("<div class='job-banner'><span class='job-status'>暂时加载失败</span></div>");
+        assertNull(Boss.closedStatus(page));
+        assertEquals("id_9-a", Boss.extractEncryptId("https://www.zhipin.com/job_detail/id_9-a.html?ref=fixture"));
+        assertNull(Boss.extractEncryptId("https://other.test/job_detail/id_9-a.html"));
+        assertNull(Boss.extractEncryptId("https://www.zhipin.com/job_detail/../other.html"));
+    }
+
     void fixture(boolean popup, boolean showModal, boolean navigate, boolean showInput) {
         String target = popup ? "window.open('/chat', '_blank')" : "location.href='/chat'";
         String go = navigate ? "setTimeout(()=>{" + target + "},200)" : "";

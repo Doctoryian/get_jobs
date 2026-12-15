@@ -42,18 +42,42 @@ public class ResumeImportController {
     @PostMapping(consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     @ResponseStatus(HttpStatus.CREATED)
     public Detail upload(@RequestPart("file") MultipartFile file) throws IOException {
+        validateSize(file);
+        String name = cleanName(file.getOriginalFilename());
+        String mime = mediaType(name);
+        byte[] bytes = checkedBytes(file, mime);
+        Recognition recognition = reader.read(bytes, mime);
+        return store.store(name, mime, bytes, recognition);
+    }
+
+    @PostMapping(path = "/{sourceId}/versions/{versionId}/verify-export", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
+    public ResumeExportCheck verifyExport(@PathVariable("sourceId") String sourceId, @PathVariable("versionId") String versionId,
+                                          @RequestPart("file") MultipartFile file,
+                                          @RequestParam(value = "include", required = false) List<String> included) throws IOException {
+        validateSize(file);
+        String mime = mediaType(cleanName(file.getOriginalFilename()));
+        if (!MediaType.APPLICATION_PDF_VALUE.equals(mime)) {
+            throw problem(HttpStatus.UNSUPPORTED_MEDIA_TYPE, "请选用从投递附件预览另存的 PDF。");
+        }
+        var version = store.confirmedSnapshot(checkedId(sourceId), checkedId(versionId))
+                .orElseThrow(() -> problem(HttpStatus.NOT_FOUND, "找不到指定的本机核对版。"));
+        return ResumeExportCheck.compare(version.fields(), included == null ? List.of() : included,
+                reader.read(checkedBytes(file, mime), mime));
+    }
+
+    private static void validateSize(MultipartFile file) {
         if (file.isEmpty()) throw problem(HttpStatus.BAD_REQUEST, "请选择非空的简历文件。");
         if (file.getSize() > LocalResumeReader.MAX_BYTES) {
             throw problem(HttpStatus.PAYLOAD_TOO_LARGE, "简历文件不能超过 8 MB。");
         }
-        String name = cleanName(file.getOriginalFilename());
-        String mime = mediaType(name);
+    }
+
+    private static byte[] checkedBytes(MultipartFile file, String mime) throws IOException {
         byte[] bytes = file.getBytes();
         if ("application/pdf".equals(mime) && !isPdf(bytes)) {
             throw problem(HttpStatus.UNPROCESSABLE_ENTITY, "文件没有有效的 PDF 文件头。");
         }
-        Recognition recognition = reader.read(bytes, mime);
-        return store.store(name, mime, bytes, recognition);
+        return bytes;
     }
 
     @GetMapping("/{id}")

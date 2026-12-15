@@ -1,11 +1,13 @@
 package com.getjobs.application.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.worker.common.JobRelevanceFilter;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.json.JSONArray;
-import org.json.JSONObject;
 import org.springframework.stereotype.Service;
 
 import java.util.ArrayList;
@@ -183,7 +185,7 @@ public class CareerCopilotService {
         return parseEvaluateAnswerResponse(raw);
     }
 
-    // ==================== 上下文加载与容错 JSON 解析 ====================
+    // ==================== 上下文加载与结构化结果校验 ====================
 
     private JobContext resolveContext(Long candidateId, String company, String jobTitle, String jdText, boolean requireJdOrCandidate) {
         String c = company != null ? company.trim() : "";
@@ -214,156 +216,111 @@ public class CareerCopilotService {
         return new JobContext(c, t, s, jd, selected.label(), resumeText);
     }
 
+    private static final ObjectMapper JSON = new ObjectMapper()
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .enable(DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
+
     public static Map<String, Object> parseTailorResponse(String raw, JobContext ctx) {
-        Map<String, Object> out = new LinkedHashMap<>();
-        JSONObject obj = extractJson(raw);
-        if (obj != null) {
-            out.put("matchedHighlights", readStringList(obj.optJSONArray("matchedHighlights")));
-            List<Map<String, String>> bullets = new ArrayList<>();
-            JSONArray arr = obj.optJSONArray("tailoredBullets");
-            if (arr != null) {
-                for (int i = 0; i < arr.length(); i++) {
-                    JSONObject b = arr.optJSONObject(i);
-                    if (b == null) continue;
-                    Map<String, String> item = new LinkedHashMap<>();
-                    item.put("section", b.optString("section", "核心项目经历"));
-                    item.put("beforeHint", b.optString("beforeHint", ""));
-                    item.put("rewritten", b.optString("rewritten", ""));
-                    if (!item.get("rewritten").isBlank()) bullets.add(item);
-                }
-            }
-            out.put("tailoredBullets", bullets);
-            out.put("honestGaps", readStringList(obj.optJSONArray("honestGaps")));
-            out.put("atsKeywords", readStringList(obj.optJSONArray("atsKeywords")));
-            out.put("cautionNote", obj.optString("cautionNote", "投递前请逐条核对重写内容中的时间、角色与量化指标，确保 100% 真实可经面试深挖。"));
-            return out;
+        JsonNode obj = response(raw);
+        List<Map<String, String>> bullets = new ArrayList<>();
+        for (JsonNode b : array(obj, "tailoredBullets")) {
+            String rewritten = text(b.path("rewritten"));
+            if (!rewritten.isEmpty()) bullets.add(Map.of("section", text(b.path("section")),
+                    "beforeHint", text(b.path("beforeHint")), "rewritten", rewritten));
         }
-        out.put("matchedHighlights", List.of("已结合简历与「" + safe(ctx != null ? ctx.jobTitle() : "", "目标岗位") + "」完成对比，建议将最相关项目置顶。"));
-        out.put("tailoredBullets", List.of(Map.of(
-                "section", "建议优化方向",
-                "beforeHint", "原始经历描述",
-                "rewritten", raw != null && !raw.isBlank() ? truncate(raw.trim(), 500) : "请围绕 JD 高频核心技能重组项目成果，补充真实可验证的性能/效率指标。"
-        )));
-        out.put("honestGaps", List.of("请逐条核对 JD 任职要求中的必备项，对暂缺方向提前准备迁移学习思路。"));
-        out.put("atsKeywords", List.of());
-        out.put("cautionNote", "严禁虚构经历，所有指标请以本人真实项目记录为准。");
+        var highlights = strings(obj, "matchedHighlights");
+        var gaps = strings(obj, "honestGaps");
+        var keywords = strings(obj, "atsKeywords");
+        if (bullets.isEmpty() && highlights.isEmpty() && gaps.isEmpty() && keywords.isEmpty()) throw invalidResponse();
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("matchedHighlights", highlights);
+        out.put("tailoredBullets", bullets);
+        out.put("honestGaps", gaps);
+        out.put("atsKeywords", keywords);
+        out.put("cautionNote", safe(text(obj.path("cautionNote")), "投递前请逐条核对个人经历与量化指标。"));
         return out;
     }
 
     public static Map<String, Object> parseHrReplyResponse(String raw, String hrMessage) {
-        Map<String, Object> out = new LinkedHashMap<>();
         List<Map<String, String>> replies = new ArrayList<>();
-        JSONObject obj = extractJson(raw);
-        if (obj != null && obj.optJSONArray("replies") != null) {
-            JSONArray arr = obj.optJSONArray("replies");
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject r = arr.optJSONObject(i);
-                if (r == null) continue;
-                String content = r.optString("content", "").trim();
-                if (content.isEmpty()) continue;
-                Map<String, String> item = new LinkedHashMap<>();
-                item.put("style", r.optString("style", "推荐回复 " + (i + 1)));
-                item.put("tag", r.optString("tag", "可直接发送"));
-                item.put("content", content);
-                item.put("tip", r.optString("tip", ""));
-                replies.add(item);
-            }
+        for (JsonNode r : array(response(raw), "replies")) {
+            String content = text(r.path("content"));
+            if (!content.isEmpty()) replies.add(Map.of(
+                    "style", safe(text(r.path("style")), "回复 " + (replies.size() + 1)),
+                    "tag", text(r.path("tag")), "content", content, "tip", text(r.path("tip"))));
         }
-        if (replies.isEmpty()) {
-            replies.add(Map.of(
-                    "style", "务实稳重",
-                    "tag", "通用稳妥",
-                    "content", raw != null && !raw.isBlank()
-                            ? truncate(raw.trim(), 220)
-                            : "您好！感谢您的消息，我对这个岗位很感兴趣，我的履历与岗位核心职责较匹配，方便的话随时可以约时间详细交流。",
-                    "tip", "真诚简洁，适合首次回应 HR"
-            ));
-        }
+        if (replies.isEmpty()) throw invalidResponse();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("replies", replies);
         return out;
     }
 
     public static Map<String, Object> parseInterviewQuestionsResponse(String raw, JobContext ctx) {
-        Map<String, Object> out = new LinkedHashMap<>();
         List<Map<String, Object>> questions = new ArrayList<>();
-        JSONObject obj = extractJson(raw);
-        if (obj != null && obj.optJSONArray("questions") != null) {
-            JSONArray arr = obj.optJSONArray("questions");
-            for (int i = 0; i < arr.length(); i++) {
-                JSONObject q = arr.optJSONObject(i);
-                if (q == null) continue;
-                String text = q.optString("question", "").trim();
-                if (text.isEmpty()) continue;
-                Map<String, Object> item = new LinkedHashMap<>();
-                item.put("id", q.optInt("id", i + 1));
-                item.put("category", q.optString("category", "综合考察"));
-                item.put("question", text);
-                item.put("intent", q.optString("intent", "考察实战落地能力"));
-                item.put("keyPoints", readStringList(q.optJSONArray("keyPoints")));
-                questions.add(item);
-            }
+        for (JsonNode q : array(response(raw), "questions")) {
+            String question = text(q.path("question"));
+            if (!question.isEmpty()) questions.add(Map.of(
+                    "id", questions.size() + 1, "category", text(q.path("category")), "question", question,
+                    "intent", text(q.path("intent")), "keyPoints", strings(q, "keyPoints")));
         }
-        if (questions.isEmpty()) {
-            String job = safe(ctx != null ? ctx.jobTitle() : "", "该岗位");
-            questions.add(Map.of(
-                    "id", 1,
-                    "category", "项目深挖",
-                    "question", "请挑一个你最有代表性的项目，讲讲你在其中的核心架构决策、遇到的最大瓶颈以及最终如何量化验证结果？",
-                    "intent", "考察 " + job + " 的真实落地深度",
-                    "keyPoints", List.of("交代背景与个人职责", "说明技术方案权衡", "给出可验证结果")
-            ));
-        }
+        if (questions.isEmpty()) throw invalidResponse();
+        Map<String, Object> out = new LinkedHashMap<>();
         out.put("questions", questions);
         return out;
     }
 
     public static Map<String, Object> parseEvaluateAnswerResponse(String raw) {
-        Map<String, Object> out = new LinkedHashMap<>();
-        JSONObject obj = extractJson(raw);
-        if (obj != null) {
-            int score = Math.max(0, Math.min(100, obj.optInt("score", 72)));
-            out.put("score", score);
-            out.put("level", obj.optString("level", score >= 85 ? "优秀" : (score >= 70 ? "良好" : "待提升")));
-            out.put("strengths", readStringList(obj.optJSONArray("strengths")));
-            out.put("weaknesses", readStringList(obj.optJSONArray("weaknesses")));
-            JSONObject star = obj.optJSONObject("starCheck");
-            Map<String, Boolean> starMap = new LinkedHashMap<>();
-            starMap.put("situation", star != null && star.optBoolean("situation", true));
-            starMap.put("task", star != null && star.optBoolean("task", true));
-            starMap.put("action", star != null && star.optBoolean("action", true));
-            starMap.put("result", star != null && star.optBoolean("result", false));
-            out.put("starCheck", starMap);
-            out.put("improvedAnswer", obj.optString("improvedAnswer", ""));
-            return out;
+        JsonNode obj = response(raw);
+        JsonNode score = obj.path("score");
+        if (!score.isIntegralNumber() || !score.canConvertToInt() || score.intValue() < 0 || score.intValue() > 100) {
+            throw invalidResponse();
         }
-        out.put("score", 72);
-        out.put("level", "良好");
-        out.put("strengths", List.of("回答切题，表达清晰"));
-        out.put("weaknesses", List.of("建议补充更明确的个人核心动作与量化业务结果"));
-        out.put("starCheck", Map.of("situation", true, "task", true, "action", true, "result", false));
-        out.put("improvedAnswer", raw != null ? truncate(raw.trim(), 400) : "");
-        return out;
+        Map<String, Boolean> star = new LinkedHashMap<>();
+        for (String field : List.of("situation", "task", "action", "result")) {
+            JsonNode value = obj.path("starCheck").path(field);
+            if (value.isBoolean()) star.put(field, value.booleanValue());
+        }
+        return Map.of("score", score.intValue(), "level", text(obj.path("level")),
+                "strengths", strings(obj, "strengths"), "weaknesses", strings(obj, "weaknesses"),
+                "starCheck", star, "improvedAnswer", text(obj.path("improvedAnswer")));
     }
 
-    private static JSONObject extractJson(String raw) {
-        if (raw == null || raw.isBlank()) return null;
-        int s = raw.indexOf('{');
-        int e = raw.lastIndexOf('}');
-        if (s >= 0 && e > s) {
-            try {
-                return new JSONObject(raw.substring(s, e + 1));
-            } catch (Exception ignored) {
-                return null;
-            }
-        }
-        return null;
+    private static IllegalStateException invalidResponse() {
+        return new IllegalStateException("模型未返回有效的结构化结果，请检查模型配置后重试。");
     }
 
-    private static List<String> readStringList(JSONArray arr) {
+    private static JsonNode response(String raw) {
+        if (raw == null || raw.isBlank()) throw invalidResponse();
+        String value = raw.strip();
+        if (value.startsWith("```") && value.endsWith("```") && value.length() >= 6) {
+            value = value.substring(3, value.length() - 3).replaceFirst("(?i)^json\\s+", "");
+        }
+        try {
+            JsonNode obj = JSON.readTree(value);
+            if (obj == null || !obj.isObject() || obj.hasNonNull("error")) throw invalidResponse();
+            return obj;
+        } catch (JsonProcessingException invalid) {
+            // 不把模型原文、供应商报错或简历片段回传到界面。
+            throw invalidResponse();
+        }
+    }
+
+    private static Iterable<JsonNode> array(JsonNode obj, String field) {
+        JsonNode value = obj.path(field);
+        return value.isArray() ? value : List.of();
+    }
+
+    private static String text(JsonNode value) {
+        if (!value.isTextual()) return "";
+        String s = value.textValue().strip();
+        return s.codePoints().anyMatch(c -> !Character.isSpaceChar(c) && !Character.isISOControl(c)
+                && Character.getType(c) != Character.FORMAT) ? s : "";
+    }
+
+    private static List<String> strings(JsonNode obj, String field) {
         List<String> list = new ArrayList<>();
-        if (arr == null) return list;
-        for (int i = 0; i < arr.length(); i++) {
-            String s = arr.optString(i, "").trim();
+        for (JsonNode item : array(obj, field)) {
+            String s = text(item);
             if (!s.isEmpty()) list.add(s);
         }
         return list;

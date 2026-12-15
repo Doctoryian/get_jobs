@@ -9,7 +9,7 @@ import PageHeader from '@/app/components/PageHeader'
 import { readWorkspaceJobHash } from '@/lib/job-advice'
 import { exampleWorkspace } from '@/lib/workspace-demo'
 import { parseWorkspace, type Workspace } from '@/lib/workspace'
-import { commitWorkspace, useWorkspace } from '@/lib/workspace-store'
+import { commitWorkspace, useBossWorkspace } from '@/lib/workspace-store'
 import { CareerMaterials } from './CareerMaterials'
 import { CommandPalette } from './CommandPalette'
 import { DataTools } from './DataTools'
@@ -26,9 +26,9 @@ type Modal = { kind: 'details'; id: string; focusFollowUp?: boolean } | { kind: 
   { kind: 'create' | 'preferences' | 'imports' | 'compare' | 'data' | 'guide' | 'command' } | null
 
 export default function WorkspaceHome() {
-  const snapshot = useWorkspace()
   const today = useCurrentDay()
   const [demo, setDemo] = useState<Workspace | null>(null)
+  const snapshot = useBossWorkspace(!DESKTOP_WORKSPACE && !demo)
   const view = useWorkspaceView()
   const routeHash = useRouteHash('/')
   const desktopTab = DESKTOP_WORKSPACE ? readDesktopSettingsTab(routeHash) : null
@@ -104,41 +104,54 @@ export default function WorkspaceHome() {
   const compared = compare.flatMap(id => data.jobs.filter(job => job.id === id))
   const goRadar = () => selectWorkspaceView('radar')
 
-  return <div className="workspace ws-home" data-demo={!!demo}>
-    {desktopTab ? <PageHeader icon={<Settings2 />} title="应用设置" workspaceSection="本机 Get Job"
-      subtitle="管理桌面启动器的关闭行为、版本和更新提醒。"
-      actions={<Button type="button" variant="outline" onClick={() => selectWorkspaceView('today')}>
-        <ArrowLeft aria-hidden="true" />返回工作台
-      </Button>} /> : <PageHeader icon={<ViewIcon />} title={label} subtitle={description} workspaceSection={section} actions={
+  const tools = (
       <>
         <Button type="button" variant="outline" className="ws-cmd-trigger" onClick={() => setModal({ kind: 'command' })} title="快捷搜索与命令 (Ctrl+K)">
           <Search aria-hidden="true" /><span>快捷搜索</span><kbd className="ws-kbd">Ctrl K</kbd>
         </Button>
-        <Button type="button" variant="ghost" onClick={() => setModal({ kind: 'guide' })}><HelpCircle aria-hidden="true" />使用说明</Button>
-        <Button type="button" variant={demo ? 'outline' : 'ghost'} onClick={toggleDemo}><CirclePlay aria-hidden="true" />{demo ? '退出示例' : '体验示例'}</Button>
-        {!demo && <Button type="button" variant="outline" disabled={!snapshot.ready} onClick={() => setModal({ kind: 'data' })}><Database aria-hidden="true" />本机数据</Button>}
-        {DESKTOP_WORKSPACE && <Button type="button" variant="outline" onClick={() => { window.location.hash = '#settings' }}>
-          <Settings2 aria-hidden="true" />应用设置
+        <Button type="button" variant="ghost" title="使用说明" onClick={() => setModal({ kind: 'guide' })}><HelpCircle aria-hidden="true" /><span>使用说明</span></Button>
+        <Button type="button" variant={demo ? 'outline' : 'ghost'} title={demo ? '退出示例' : '体验示例'} onClick={toggleDemo}><CirclePlay aria-hidden="true" /><span>{demo ? '退出示例' : '体验示例'}</span></Button>
+        {!demo && <Button type="button" variant="outline" title="本机数据" disabled={!snapshot.ready} onClick={() => setModal({ kind: 'data' })}><Database aria-hidden="true" /><span>本机数据</span></Button>}
+        {DESKTOP_WORKSPACE && <Button type="button" variant="outline" title="应用设置" onClick={() => { window.location.hash = '#settings' }}>
+          <Settings2 aria-hidden="true" /><span>应用设置</span>
         </Button>}
       </>
-    } />}
+  )
+  const tabs = <TabsList className="ws-tabs grid w-full" aria-label="切换工作台视图">
+    {workspaceViewOrder.map(id => {
+      const { icon: Icon, label: viewLabel } = workspaceViews[id]
+      return <TabsTrigger value={id} key={id}>
+        <Icon size={16} className="shrink-0" aria-hidden="true" /><span>{viewLabel}</span>
+      </TabsTrigger>
+    })}
+  </TabsList>
+
+  return <div className="workspace ws-home" data-demo={!!demo} data-view={view}>
+    {desktopTab ? <PageHeader icon={<Settings2 />} title="应用设置" workspaceSection="本机 Get Job"
+      subtitle="管理桌面启动器的关闭行为、版本和更新提醒。"
+      actions={<Button type="button" variant="outline" onClick={() => selectWorkspaceView('today')}>
+        <ArrowLeft aria-hidden="true" />返回工作台
+      </Button>} /> : view !== 'today' && <PageHeader icon={<ViewIcon />} title={label} subtitle={description}
+        workspaceSection={section} actions={tools} />}
     {DESKTOP_WORKSPACE && <DesktopSettingsSurfaces tab={desktopTab} />}
     {!desktopTab && <>
     {demo && <Message>当前为示例模式：所有内容均为虚构，改动只保留在当前页面，不会写入本机工作台。</Message>}
     {!demo && snapshot.error && <Message error>{snapshot.error}</Message>}
+    {snapshot.statusFailed && <Message error>BOSS 岗位状态未能刷新，{snapshot.statusKnown ? '保留上次结果' : '暂时无法判断是否在招'}。操作前请在原平台核实。</Message>}
     {!demo && snapshot.ready && !snapshot.error && requestedJob && !linkedJob && <Message error>这个岗位不在当前浏览器的工作台。可在岗位雷达搜索或重新录入。</Message>}
     <Tabs value={view} onValueChange={value => { if (isWorkspaceView(value)) selectWorkspaceView(value) }} className="ws-stack">
-      <TabsList className="ws-tabs grid w-full" aria-label="切换工作台视图">
-        {workspaceViewOrder.map(id => {
-          const { icon: Icon, label: viewLabel } = workspaceViews[id]
-          return <TabsTrigger value={id} key={id}>
-            <Icon size={16} className="shrink-0" aria-hidden="true" /><span>{viewLabel}</span>
-          </TabsTrigger>
-        })}
-      </TabsList>
+      <div className={view === 'today' ? 'app-page-header ws-masthead' : undefined}>
+        {view === 'today' && <div className="ws-wordmark"><span>Get Job</span><h1>今天</h1></div>}
+        {tabs}
+        {view === 'today' && <div className="ws-quick-tools">{tools}</div>}
+      </div>
       <div key={`${version}-${view}`} className="ws-view-enter">
         <TabsContent value="today" className="ws-tab-content mt-0">
-          <TodayOverview desk={desk} open={showJob} openFollowUp={id => showJob(id, true)} openGuide={() => setModal({ kind: 'guide' })} />
+          {!demo && snapshot.error ? <section className="ws-panel ws-heading">
+            <div><h2>本机记录暂不可用</h2><p>无法核实收录数和跟进日程。可以从本机备份恢复，或先体验示例。</p></div>
+            <Button type="button" onClick={() => setModal({ kind: 'data' })}>管理本机数据</Button>
+          </section> : <TodayOverview desk={desk} open={showJob} openFollowUp={id => showJob(id, true)}
+            openGuide={() => setModal({ kind: 'guide' })} preferences={() => setModal({ kind: 'preferences' })} />}
         </TabsContent>
         <TabsContent value="radar" className="ws-tab-content mt-0">
           {snapshot.ready ? <JobRadar desk={desk} compare={compared.map(x => x.id)} onCompare={id => {

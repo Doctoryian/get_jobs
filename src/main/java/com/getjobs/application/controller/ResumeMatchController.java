@@ -1,6 +1,8 @@
 package com.getjobs.application.controller;
 
 import com.getjobs.application.entity.JobMatchCandidateEntity;
+import com.getjobs.application.service.CandidateView;
+import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.application.service.ScheduledDeliveryService;
 import lombok.RequiredArgsConstructor;
@@ -25,12 +27,36 @@ public class ResumeMatchController {
     private final ResumeMatchService resumeMatchService;
     private final ScheduledDeliveryService scheduledDeliveryService;
 
+    @GetMapping("/boss-closed")
+    public Map<String, Object> closedBossPostings() {
+        return Map.of("success", true, "ids", resumeMatchService.closedBossPostings());
+    }
+
     @GetMapping("/profile")
     public ResponseEntity<Map<String, Object>> getProfile() {
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("success", true);
         res.put("data", resumeMatchService.getProfile());
         return ResponseEntity.ok(res);
+    }
+
+    @GetMapping("/pending-actions")
+    public Map<String, Object> pendingActions() {
+        return Map.of("success", true, "items", resumeMatchService.pendingActions());
+    }
+
+    /** 盲标前不把分数、筛选结果、顺序暗示、简历标识或生成材料交给页面。 */
+    public record BlindCard(Long id, String platform, String companyName, String jobName,
+                            String location, String salary, String jdSummary) {}
+
+    @GetMapping("/blind-sample")
+    public ResponseEntity<Map<String, Object>> blindSample(@RequestParam(value = "page", defaultValue = "1") int page) {
+        if (page < 1) return ResponseEntity.badRequest().body(Map.of("success", false, "message", "页码无效"));
+        var result = resumeMatchService.listCandidates("all", null, false, "all", null, false, false,
+                page, 20, null, new CandidateView("ALL", "BLIND", "ALL", null));
+        var cards = result.items().stream().map(row -> new BlindCard(row.getId(), row.getPlatform(),
+                row.getCompanyName(), row.getJobName(), row.getLocation(), row.getSalary(), row.getJdSummary())).toList();
+        return ResponseEntity.ok(Map.of("success", true, "items", cards, "page", result.page(), "total", result.total()));
     }
 
     @PutMapping("/profile")
@@ -42,6 +68,10 @@ public class ResumeMatchController {
         String pacePreset = body.get("pacePreset") != null ? String.valueOf(body.get("pacePreset")) : null;
         Boolean autoRouteResume = body.get("autoRouteResume") instanceof Boolean b ? b : null;
         Boolean crossPlatformDedup = body.get("crossPlatformDedup") instanceof Boolean b ? b : null;
+        if (body.containsKey("previewReserve") && (!(body.get("previewReserve") instanceof Integer value)
+                || !resumeMatchService.saveReserve(value))) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "预留次数须为 0 到当前每小时详情上限之间的整数"));
+        }
 
         Map<String, Object> updated = resumeMatchService.updateSettings(
                 versionId, minScore, pacePreset, autoRouteResume, crossPlatformDedup);
@@ -102,16 +132,40 @@ public class ResumeMatchController {
             @RequestParam(value = "hideRedFlags", defaultValue = "false") boolean hideRedFlags,
             @RequestParam(value = "page", defaultValue = "1") int page,
             @RequestParam(value = "size", defaultValue = "300") int size,
-            @RequestParam(value = "candidateId", required = false) Long candidateId
+            @RequestParam(value = "candidateId", required = false) Long candidateId,
+            @RequestParam(value = "radar", defaultValue = "ALL") String radar,
+            @RequestParam(value = "sort", defaultValue = "SCORE") String sort,
+            @RequestParam(value = "signal", defaultValue = "ALL") String signal,
+            @RequestParam(value = "roundId", required = false) Long roundId,
+            @RequestParam(value = "review", defaultValue = "false") boolean review
     ) {
-        if (page < 1 || size < 1 || size > 300 || (candidateId != null && candidateId <= 0)
+        if (roundId != null && roundId < 1) return ResponseEntity.badRequest().body(Map.of("success", false, "message", "观察轮次无效"));
+        var round = resumeMatchService.roundSummary(roundId);
+        if (Boolean.TRUE.equals(round.get("expired"))) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message", "所选轮次不存在或已过期，请重新选择最近一轮。"));
+        }
+        Long selectedRound = "ALL".equals(radar) && roundId == null ? null : ((Number) round.get("id")).longValue();
+        var options = new CandidateView(radar, sort, signal, selectedRound);
+        if (!options.valid() || page < 1 || size < 1 || size > 300 || (candidateId != null && candidateId <= 0)
                 || (minScore != null && (minScore < 0 || minScore > 100))) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "候选岗位查询参数无效"));
         }
         var result = resumeMatchService.listCandidates(platform, minScore, onlyUndelivered, decision, query,
-                onlyDoubleRest, hideRedFlags, page, size, candidateId);
+                onlyDoubleRest, hideRedFlags, page, size, candidateId, options);
+        if (review) resumeMatchService.attachDeliveryReviews(result.items(), result.minimum());
         return ResponseEntity.ok(Map.of("success", true, "items", result.items(), "count", result.items().size(),
-                "total", result.total(), "page", result.page(), "size", result.size()));
+                "total", result.total(), "page", result.page(), "size", result.size(), "minScore", result.minimum(),
+                "round", round));
+    }
+
+    @GetMapping("/candidates/{id}/review-image")
+    public ResponseEntity<byte[]> reviewImage(@PathVariable("id") long id, @RequestParam("revision") String revision) {
+        var image = resumeMatchService.reviewedImage(id, revision);
+        if (image == null) return ResponseEntity.status(409).cacheControl(org.springframework.http.CacheControl.noStore())
+                .contentType(new org.springframework.http.MediaType("text", "plain", java.nio.charset.StandardCharsets.UTF_8))
+                .body("图片或岗位材料已变化，请返回候选池重新核对。".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        return ResponseEntity.ok().cacheControl(org.springframework.http.CacheControl.noStore())
+                .contentType(org.springframework.http.MediaType.parseMediaType(image.contentType())).body(image.bytes());
     }
 
     @DeleteMapping("/candidates")
@@ -185,27 +239,7 @@ public class ResumeMatchController {
     @PostMapping("/deliver-selected")
     public ResponseEntity<Map<String, Object>> deliverSelectedAcrossPlatforms(@RequestBody Map<String, Object> body) {
         try {
-            if (body == null || !(body.get("candidateIds") instanceof List<?> raw)
-                    || !(body.get("expectedGreetings") instanceof Map<?, ?> expected)) {
-                throw new IllegalArgumentException("缺少所选岗位的开场白，请刷新候选池后重新勾选。");
-            }
-            Map<Long, String> drafts = new LinkedHashMap<>();
-            for (Object value : raw) {
-                long id;
-                try {
-                    id = Long.parseLong(String.valueOf(value).trim());
-                } catch (NumberFormatException invalid) {
-                    throw new IllegalArgumentException("候选岗位编号无效，请刷新后重新勾选。", invalid);
-                }
-                if (id <= 0 || !(expected.get(Long.toString(id)) instanceof String draft)) {
-                    throw new IllegalArgumentException("所选岗位或开场白不完整，请刷新后重新勾选。");
-                }
-                drafts.put(id, draft);
-            }
-            if (expected.size() != drafts.size()) {
-                throw new IllegalArgumentException("开场白与所选岗位不一致，请刷新后重新勾选。");
-            }
-            Map<String, Object> res = scheduledDeliveryService.startSelectedBatchDelivery(drafts, null);
+            Map<String, Object> res = scheduledDeliveryService.startSelectedBatchDelivery(DeliverySelection.parse(body), null);
             return ResponseEntity.ok(Map.of(
                     "success", true,
                     "data", res,
@@ -223,16 +257,24 @@ public class ResumeMatchController {
     @PostMapping("/run-all")
     public ResponseEntity<Map<String, Object>> runAllPlatforms(@RequestBody(required = false) Map<String, Object> body) {
         String mode = (body != null && body.get("mode") != null) ? String.valueOf(body.get("mode")) : "scan";
+        if (body != null && body.containsKey("platforms") && !(body.get("platforms") instanceof List<?>)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请选择有效的招聘平台"));
+        }
         List<String> platforms = (body != null && body.get("platforms") instanceof List<?> l)
                 ? l.stream().map(String::valueOf).toList() : null;
-        Integer maxPerKeyword = body != null ? parseNullableInt(body.get("maxPerKeyword")) : 20;
+        Integer maxPerKeyword = body != null ? parseNullableInt(body.get("maxPerKeyword")) : null;
         Integer dailyLimit = body != null ? parseNullableInt(body.get("dailyLimit")) : null;
 
-        boolean started = scheduledDeliveryService.startQueueRun(
-                mode, platforms, dailyLimit, maxPerKeyword,
-                "deliver".equalsIgnoreCase(mode) ? "全平台一键投递" : "全平台一键抓岗",
-                null
-        );
+        String scope = platforms == null ? "全平台" :
+                String.join("、", platforms.stream().map(ResumeMatchService::platformLabel).distinct().toList());
+        boolean deliver = "deliver".equalsIgnoreCase(mode);
+        String label = scope + (deliver ? " · 自动投递" : " · 抓岗预览");
+        boolean started;
+        try {
+            started = scheduledDeliveryService.startQueueRun(mode, platforms, dailyLimit, maxPerKeyword, label, null);
+        } catch (IllegalArgumentException invalid) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请选择有效的招聘平台"));
+        }
         if (!started) {
             return ResponseEntity.badRequest().body(Map.of(
                     "success", false,
@@ -241,9 +283,7 @@ public class ResumeMatchController {
         }
         return ResponseEntity.ok(Map.of(
                 "success", true,
-                "message", "deliver".equalsIgnoreCase(mode)
-                        ? "已启动全平台顺序定量投递（完成后自动推送微信日报）"
-                        : "已启动全平台顺序抓岗与 AI 打分（绝不投递，完成后自动推送微信 Top 8 日报）"
+                "message", "已受理：" + label + (deliver ? "。按已保存条件重新找岗，实际操作请查看运行结果。" : "。只筛选岗位，不发起沟通。")
         ));
     }
 

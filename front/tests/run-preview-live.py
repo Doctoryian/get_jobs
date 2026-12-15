@@ -896,7 +896,75 @@ def browser_check(browser, origin, code, screenshots):
         context.close()
 
 
-def seeker_journey(browser, origin, code, fixture):
+def verify_export(attachment, origin, version, exported, allowed, screenshots):
+    """Exercise the actual browser print output, not a fabricated text extraction."""
+    _, source_id, version_id = version["id"].split("_")
+    source = f"/api/resume-imports/{source_id}"
+    verify = f"{source}/versions/{version_id}/verify-export"
+    allowed.add(verify)
+    panel = attachment.get_by_role("region", name="核对导出的 PDF")
+    choose = panel.get_by_label("选择已导出的 PDF")
+    run = panel.get_by_role("button", name="本机回读并核对")
+    originals = attachment.request.get(origin + "/api/resume-imports").json()
+    before = attachment.request.get(origin + source).json()
+    state = attachment.evaluate("key => localStorage.getItem(key)", KEY)
+
+    def file(data):
+        return {"name": "synthetic.pdf", "mimeType": "application/pdf", "buffer": data}
+
+    def submit(data, status=200):
+        choose.set_input_files(file(data))
+        with attachment.expect_response(origin + verify, timeout=30000) as response:
+            run.click()
+        assert response.value.status == status, response.value.status
+        assert "no-store" in response.value.headers["cache-control"]
+        result = response.value.json()
+        assert not any(value in str(result) for value in ("示例订单", "理工学院", "合成姓名", "fixture@example.invalid"))
+        return result
+
+    expect(run).to_be_disabled()
+    result = submit(exported)
+    assert result["complete"] and result["headerMatches"] and result["readable"], result
+    assert result["sections"] == {key: "matched" for key in ("experience", "evidence", "education")}
+    expect(panel).to_contain_text("三段经历与当前成稿文字一致")
+    if screenshots:
+        screenshots.mkdir(parents=True, exist_ok=True)
+        (screenshots / "verified-synthetic-zh.pdf").write_bytes(exported)
+        panel.screenshot(path=screenshots / "pdf-check.png", animations="disabled")
+    email = attachment.get_by_label("在附件中包含邮箱")
+    email.check()
+    expect(panel).not_to_contain_text("三段经历与当前成稿文字一致")
+    expect(run).to_be_disabled()
+    mismatch = submit(exported)
+    assert not mismatch["headerMatches"] and not mismatch["complete"]
+    assert submit(attachment.pdf(prefer_css_page_size=True))["complete"]
+    email.uncheck()
+    print_sections = attachment.locator(".ws-attachment-print section")
+    education = print_sections.filter(has=attachment.locator("h2", has_text="教育经历"))
+    education.evaluate("(node) => node.style.display = 'none'")
+    missing = submit(attachment.pdf(prefer_css_page_size=True))
+    assert not missing["complete"] and missing["sections"]["education"] == "missing", missing
+    education.evaluate("(node) => node.style.display = ''")
+    project = print_sections.filter(has=attachment.locator("h2", has_text="项目经历")).locator("p")
+    previous = project.text_content()
+    project.evaluate("(node) => node.textContent += '未核实：提升 20 万元。'")
+    changed = submit(attachment.pdf(prefer_css_page_size=True))
+    assert not changed["complete"] and changed["sections"]["evidence"] == "different", changed
+    project.evaluate("(node, text) => node.textContent = text", previous)
+    submit(b"not a PDF", 422)
+    expect(panel.get_by_role("alert")).to_contain_text("PDF 文件头")
+    wrong = verify.replace(version_id, str(uuid.uuid4()))
+    assert attachment.request.post(origin + wrong, headers={"Origin": origin}, multipart={"file": file(exported)}).status == 404
+    assert attachment.request.post(origin + verify, headers={"Origin": "https://cross-site.invalid"},
+                                   multipart={"file": file(exported)}).status == 403
+    assert attachment.request.get(origin + "/api/resume-imports").json() == originals
+    assert attachment.request.get(origin + source).json() == before
+    assert attachment.evaluate("key => localStorage.getItem(key)", KEY) == state
+    print("PDF readback: Chinese work, project, education, opt-in contact, mismatch, omission, extra facts, corrupt file, "
+          "wrong version and origin passed; no new version or import.", flush=True)
+
+
+def seeker_journey(browser, origin, code, fixture, screenshots):
     """Follow one new seeker's UI flow without populating workspace storage directly."""
     context = browser.new_context(viewport={"width": 1280, "height": 920}, timezone_id="Asia/Shanghai",
                                   service_workers="block")
@@ -974,6 +1042,10 @@ def seeker_journey(browser, origin, code, fixture):
         page.get_by_role("checkbox", name="我已对照原件核对", exact=False).check()
         click(page, "保存核对版本")
         expect(page.get_by_label("只读核对版本")).to_contain_text("维护示例订单校验流程")
+        page.locator("summary").filter(has_text="逐句核对出处").click()
+        sources = page.get_by_role("list", name="核对版逐句出处")
+        expect(sources).to_contain_text("原件第 1 页 · PDF 文字层")
+        expect(sources).not_to_contain_text("fixture@example.invalid")
         click(page, "添加到岗位工作台")
         expect(page.get_by_text("已在岗位工作台添加核对快照", exact=False)).to_be_visible()
         version = workspace(page)["resumes"][0]
@@ -1029,8 +1101,10 @@ def seeker_journey(browser, origin, code, fixture):
             card = attachment.get_by_role("article", name="投递附件预览")
             expect(card).to_contain_text("维护示例订单校验流程")
             expect(card).not_to_contain_text("fixture@example.invalid")
-            assert attachment.pdf(prefer_css_page_size=True).startswith(b"%PDF-")
+            exported = attachment.pdf(prefer_css_page_size=True)
+            assert exported.startswith(b"%PDF-")
             preparation_ms = round((time.monotonic() - started) * 1000)
+            verify_export(attachment, origin, version, exported, write_api, screenshots)
         finally:
             attachment.close()
         pick(detail.get_by_label("求职进度"), "saved")
@@ -1151,6 +1225,8 @@ def seeker_journey(browser, origin, code, fixture):
         requirements.fill("SQL\nAirflow")
         click(advice, "查看本机对照")
         expect(advice.get_by_text("Airflow", exact=True).locator("..")).to_contain_text("待核实")
+        advice.get_by_text("核对每项来自底稿的哪一处").click()
+        expect(advice.get_by_text("底稿第 2 项 → 新版第 1 项")).to_be_visible()
         advice.get_by_role("checkbox", name="采用技能顺序调整").check()
         revised_label = "数据质量 · 下一轮核对版"
         advice.get_by_label("新版本名称").fill(revised_label)
@@ -1171,10 +1247,44 @@ def seeker_journey(browser, origin, code, fixture):
         pick(attached.get_by_label("本轮状态"), "completed")
         attached.get_by_label("面试日期").fill(today)
         click(attached, "保存面试记录")
+        click(attached, "记录复盘故事")
+        form = attached.get_by_role("form", name="编辑面试故事")
+        form.get_by_label("面试问题").fill("不保存的草稿")
+        click(form, "放弃草稿")
+        assert "不保存的草稿" not in str(workspace(next_page))
+        click(attached, "记录复盘故事")
+        for key, value in (("面试问题", "怎么核对重复订单？"), ("情境与任务", "历史批次重复"), ("本人行动", "我核对订单流水"),
+                           ("实际结果", "定位两笔重复记录"), ("下次改进", "导入前先去重")):
+            form.get_by_label(key).fill(value)
+        click(form, "保存这条故事")
+        expect(attached.get_by_text("已保存故事", exact=False)).to_be_visible()
         pick(attached.get_by_label("求职进度"), "offer")
         click(attached, "保存进度与准备")
         next_page.get_by_role("tab", name="求职进度", exact=True).click()
         pipeline = next_page.get_by_role("tabpanel", name="求职进度")
+        next_page.reload()
+        pipeline.locator("summary").filter(has_text="面试故事库").click()
+        search = pipeline.get_by_label("搜索面试故事")
+        stories = pipeline.get_by_role("list", name="可复用的面试故事")
+        search.fill("不匹配的关键词")
+        expect(stories.get_by_role("listitem")).to_have_count(0)
+        search.fill("流水")
+        expect(stories.get_by_role("listitem")).to_have_count(1)
+        expect(stories).to_contain_text("数据质量技术面")
+        expect(stories).to_contain_text("本人行动：我核对订单流水")
+        next_page.evaluate("Object.defineProperty(navigator, 'clipboard', {value:{writeText: async value => window.storyCopy=value}})")
+        click(stories, "复制故事")
+        expect(stories.get_by_text("已复制", exact=True)).to_be_visible()
+        copied = next_page.evaluate("window.storyCopy")
+        assert "我核对订单流水" in copied and company not in copied
+        for width in (320, 390):
+            next_page.set_viewport_size({"width": width, "height": 844})
+            assert next_page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        if screenshots:
+            stories.screenshot(path=screenshots / "story-mobile.png", animations="disabled")
+        next_page.set_viewport_size({"width": 1280, "height": 920})
+        assert workspace(next_page)["resumes"] == list(materials.values())
+        print("Interview story: discarded draft, explicit save, reload, search, copy and narrow screen passed.", flush=True)
         pipeline.get_by_role("button", name=re.compile("已获录用邀约")).click()
         click(pipeline, title)
         workspace_url = origin + "/api/local-preview/workspace"
@@ -1250,7 +1360,7 @@ def main():
         browser = playground.chromium.launch(channel="chrome", args=["--disable-background-networking"])
         try:
             if fixture:
-                seeker_journey(browser, origin, code, fixture)
+                seeker_journey(browser, origin, code, fixture, args.screenshots)
             else:
                 browser_check(browser, origin, code, args.screenshots)
         finally:

@@ -17,14 +17,14 @@
 
 **先决定是否值得投，再跟进每一次沟通和申请。**
 
-[下载 Windows x64 安装包 · v2.5.3][latest] · [版本说明][notes] ·
+[下载 Windows x64 安装包 · v2.6.0][latest] · [版本说明][notes] ·
 [工作台指南](doc/workspace.md)
 
 > 本仓库是 [Doctoryian/get_jobs][fork]，基于 [loks666/get_jobs][upstream]。
 > 沿用 **PolyForm Noncommercial 1.0.0**，仅供个人非商业使用。
 
-[latest]: https://github.com/Doctoryian/get_jobs/releases/download/v2.5.3/GetJob-2.5.3-full-windows-x64.msi
-[notes]: https://github.com/Doctoryian/get_jobs/releases/tag/v2.5.3
+[latest]: https://github.com/Doctoryian/get_jobs/releases/download/v2.6.0/GetJob-2.6.0-full-windows-x64.msi
+[notes]: https://github.com/Doctoryian/get_jobs/releases/tag/v2.6.0
 [fork]: https://github.com/Doctoryian/get_jobs
 [upstream]: https://github.com/loks666/get_jobs
 
@@ -49,6 +49,7 @@
 
 - **零门槛试用**：首页内置「体验示例」，无需账号、数据库或 AI 密钥即可体验完整求职流程；退出示例即丢弃临时编辑。
 - **全流程跟进**：今日必跟进、岗位雷达、简历材料、求职进度、人工留痕与日报、近 7 天复盘和本机试跑。
+- **从简历到面试**：浅色和深色界面共用同一套操作。按原文核对简历、对照调整顺序、检查导出 PDF，再按需保存面试故事。
 - **跨来源收录与对比**：支持手动录入、从 JD 文本自动提取空白字段，或按需从本机四平台分析记录分页导入并去重，支持最多 3 个岗位同屏对比。
 
 ### 2. 同公司同类型岗位被拒自动跳过（工作台 + 后端双端联动）
@@ -67,7 +68,7 @@
 
 ### 4. 统一多渠道通知推送与微信双向遥控
 
-在「AI 与通知」（`/ai-config`）配置任务进度、结果和高分岗位日报。
+在「AI 与通知」（`/ai-config`）配置任务进度、结果和本轮岗位变化日报。
 支持异步发送、可选 AI 摘要和夜间勿扰。人工接管告警可在勿扰期间发送。
 
 - **微信 ClawBot**：支持 iLink 扫码、网关 Webhook 和默认关闭的本人白名单指令。
@@ -81,6 +82,10 @@
 - **共用策略**（`/#channels`）：绑定简历，设置分数门槛、任务节奏、计划和限额。
 - **候选总池**（`/candidates`）：按平台、岗位、公司、地点、分数、双休和风险标签组合筛选。
   条件作用于全部候选，结果每页 25 条。CSV 和 Markdown 导出范围为当前页。
+- **变化雷达**：按轮次查看新岗、薪资和 JD 变化，核对 HR 活跃记录与公司风险线索。
+  已核实关闭的 BOSS 岗位暂停投递和普通跟进，保留历史和面试安排。
+- **投递前核对**：定向操作按当前门槛复查岗位和实际使用的材料，发现变化时暂停。BOSS 可预留部分详情额度供投递前复核。
+- **可选 Jev 复评**：先独立判断，再对照建议。默认关闭，逐次确认才发送给外部服务，可能产生费用；不改写原分或自动投递。
 - **区分未评分与不匹配**：服务异常、缺少资料或未开启评分时不填充达标分。
   未判定的岗位不会进入高分定向申请列表，平均分只统计有效评分。
 - **追溯材料**：转入求职进度时保留首次操作时的匹配简历、开场白草稿和岗位说明。
@@ -101,7 +106,7 @@
 
 ## 📦 方式一：下载 Windows x64 全功能桌面安装包（推荐）
 
-1. 下载 [GetJob-2.5.3-full-windows-x64.msi][latest]。
+1. 下载 [GetJob-2.6.0-full-windows-x64.msi][latest]。
    **安装包未做 Authenticode 签名**。请先对照[正式版说明][notes]核对 SHA-256；
    若系统提示未知发布者，不要关闭系统保护或在校验不一致时继续安装。
 2. 升级前先在工作台导出 JSON，从托盘退出旧版，备份 `%APPDATA%\GetJob`。
@@ -122,7 +127,7 @@
 在应用里取消不会退出；选择「退出并继续卸载」后，程序关闭本地服务，再由 Windows 确认。
 若在 Windows 确认框取消，程序仍已安装，可重新打开。也可先完全退出，再从 Windows「已安装的应用」卸载。
 
-v2.5.3 只移除安装包管理的程序文件、快捷方式与指向本安装的开机自启项。
+自 v2.5.3 起，只移除安装包管理的程序文件、快捷方式与指向本安装的开机自启项。
 **卸载不会清除隐私资料**：简历、投递记录、API 密钥、配置和登录资料仍在本机。请妥善保护备份；
 工作台浏览器记录需另行导出 JSON。重装后使用原 Windows 账户，按需重新开启自启。
 
@@ -235,7 +240,7 @@ Pop-Location
 python -B src/test/fixtures/full-desktop-smoke.py "$env:LOCALAPPDATA\GetJob"
 
 # 4. 可选：另行构建轻量工作台 ZIP，不是上述全功能 MSI
-.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.5.3'
+.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.6.0'
 ```
 
 ### 生成 Windows 全功能 MSI
@@ -256,7 +261,7 @@ $inputs = @{
 .\packaging\windows\package-full-msi.ps1 @inputs
 ```
 
-输出位于 `build/desktop-full/package-2.5.3/msi/`。脚本校验版本、驱动、运行时和空白模板，
+输出位于 `build/desktop-full/package-2.6.0/msi/`。脚本校验版本、驱动、运行时和空白模板，
 不覆盖旧产物，不签名或发布。更换依赖后应先复核来源、许可和内容，再更新脚本的校验值。
 构建时需要 Windows 自带的 cscript 与 MSXML 6；打包脚本检查最终 MSI，拒绝递归删除规则。
 发版前在隔离环境验证升级后只有一条安装记录，取消时不丢自启，卸载和重装保留资料，并运行上述冒烟测试。

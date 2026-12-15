@@ -220,12 +220,20 @@ public class AccountRiskService {
         String activeStart = getActiveStart();
         String activeEnd = getActiveEnd();
         boolean withinActiveHours = isWithinActiveHoursNow();
-        int hourlyCount = getHourlyDeliveredCount();
-        int hourlyCardClicks = getHourlyCardClickCount();
+        long now = System.currentTimeMillis();
+        List<Long> deliveries;
+        List<Long> cards;
+        synchronized (hourlyLock) {
+            deliveries = loadValidTimestamps(KEY_HOURLY_TIMESTAMPS, now);
+            cards = loadValidTimestamps(KEY_HOURLY_CARD_TIMESTAMPS, now);
+        }
+        int hourlyCount = deliveries.size();
+        int hourlyCardClicks = cards.size();
         com.getjobs.worker.common.DeliverySafetyGuard.PacePreset preset =
                 com.getjobs.worker.common.DeliverySafetyGuard.PacePreset.parse(pacePreset);
         int safeHourlyLimit = Math.max(1, hourlyLimit);
-        int safeHourlyCardClickLimit = Math.max(1, preset.maxCardClicksPerHour);
+        var guard = com.getjobs.worker.common.DeliverySafetyGuard.fromPreset(preset.code, null);
+        int safeHourlyCardClickLimit = guard.getMaxCardClicksPerHour();
         int safeDailyLimit = Math.max(1, dailyLimit);
         boolean hasAlert = hasActiveAlert();
 
@@ -240,7 +248,7 @@ public class AccountRiskService {
             healthLevel = "caution";
             healthLabel = "额度已满";
             healthSummary = hourlyCardClicks >= safeHourlyCardClickLimit
-                    ? "本小时详情卡片点击已达上限（" + hourlyCardClicks + "/" + safeHourlyCardClickLimit + "），建议休整 30–60 分钟"
+                    ? "最近一小时详情额度已用完（" + hourlyCardClicks + "/" + safeHourlyCardClickLimit + "），暂停打开新详情"
                     : (hourlyCount >= safeHourlyLimit
                     ? "本小时保守额度已用满（" + hourlyCount + "/" + safeHourlyLimit + "），建议稍作休整"
                     : "今日定量额度已用满（" + todayDelivered + "/" + safeDailyLimit + "），明日自动重置");
@@ -270,8 +278,17 @@ public class AccountRiskService {
         out.put("hourlyLimit", safeHourlyLimit);
         out.put("hourlyCardClicks", hourlyCardClicks);
         out.put("hourlyCardClickLimit", safeHourlyCardClickLimit);
-        out.put("maxSessionMinutes", preset.maxSessionMinutes);
-        out.put("maxCardsPerKeyword", preset.maxCardsPerKeyword);
+        out.put("remainingCardClicks", Math.max(0, safeHourlyCardClickLimit - hourlyCardClicks));
+        out.put("cardRetryAt", nextSlot(cards, safeHourlyCardClickLimit));
+        out.put("remainingDeliveries", Math.max(0, Math.min(safeDailyLimit - todayDelivered, safeHourlyLimit - hourlyCount)));
+        long midnight = java.time.LocalDate.now().plusDays(1).atStartOfDay(java.time.ZoneId.systemDefault())
+                .toInstant().toEpochMilli();
+        out.put("deliveryRetryAt", Math.max(todayDelivered >= safeDailyLimit ? midnight : 0L,
+                nextSlot(deliveries, safeHourlyLimit)));
+        out.put("maxSessionMinutes", guard.getMaxSessionMinutes());
+        out.put("maxCardsPerKeyword", guard.getMaxCardsPerKeyword());
+        out.put("maxCardClicksPerRun", guard.getMaxCardClicksPerRun());
+        out.put("maxDeliveriesPerRun", guard.getMaxPerRun());
         out.put("todayDelivered", Math.max(0, todayDelivered));
         out.put("dailyLimit", safeDailyLimit);
         out.put("pendingHighScoreCount", Math.max(0, pendingHighScoreCount));
@@ -284,6 +301,13 @@ public class AccountRiskService {
         out.put("alertReason", activeAlertReason);
         out.put("alertAt", activeAlertAt);
         return out;
+    }
+
+    private static long nextSlot(List<Long> events, int limit) {
+        if (events.size() < limit) return 0L;
+        events.sort(Long::compare);
+        // 时间窗含起点。即使刚切换到更低的限额，也要等到足够多的旧事件过期。
+        return events.get(events.size() - limit) + ONE_HOUR_MILLIS + 1;
     }
 
     private List<Long> loadValidTimestamps(String configKey, long nowMillis) {
@@ -306,7 +330,9 @@ public class AccountRiskService {
 
     private void persistTimestamps(String configKey, List<Long> timestamps) {
         String joined = timestamps.stream().map(String::valueOf).reduce((a, b) -> a + "," + b).orElse("");
-        configService.updateConfig(configKey, joined);
+        if (!configService.updateConfig(configKey, joined)) {
+            throw new IllegalStateException("本机操作额度未能保存，请先核实操作记录");
+        }
     }
 
     private String getConfigOrDefault(String key, String fallback) {

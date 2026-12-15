@@ -3,7 +3,9 @@ import Link from 'next/link'
 import { ArrowRight, Bot, BriefcaseBusiness, CalendarClock, FileText, PlayCircle, Radar, Settings2, type LucideIcon } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { applicationWorklist, nextApplicationWorklistGroup } from '@/lib/application-worklist'
-import { interviewAgenda, todayFollowUps, type TodayFollowUpAction, type TodayFollowUpReason } from '@/lib/workspace'
+import { interviewAgenda, type TodayFollowUpAction, type TodayFollowUpReason } from '@/lib/workspace'
+import { todayInbox } from '@/lib/follow-up'
+import { PendingActions } from './FeedbackCenter'
 import { ApplicationWorklist, type WorklistNavigation } from './ApplicationWorklist'
 import { GlobalStrategyCenter } from './GlobalStrategyCenter'
 import { InterviewReminders } from './InterviewFollowUp'
@@ -12,6 +14,7 @@ import { ManualWeeklyReview } from './ManualWeeklyReview'
 import { DESKTOP_WORKSPACE, LOCAL_PREVIEW_PATH, selectWorkspaceView, toolHref, type WorkspaceView } from './navigation'
 import type { Desk } from './ui'
 import { OnboardingBanner } from './UsageGuide'
+import { SearchJourney } from './SearchJourney'
 
 type Count = { icon: LucideIcon; label: string; value: number }
 
@@ -30,6 +33,8 @@ const reasonTone = (reason: TodayFollowUpReason) => {
 }
 
 const followUpActionLabel: Record<TodayFollowUpAction, string> = {
+  reply: '处理消息',
+  verify: '核实结果',
   schedule: '设置跟进日期',
   interview: '更新面试',
   'follow-up': '去跟进',
@@ -47,8 +52,8 @@ function Counts({ title, items, ready }: { title: string; items: Count[]; ready:
   </section>
 }
 
-export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
-  desk: Desk; open: (id: string) => void; openFollowUp?: (id: string) => void; openGuide?: () => void
+export function TodayOverview({ desk, open, openFollowUp, openGuide, preferences }: {
+  desk: Desk; open: (id: string) => void; openFollowUp?: (id: string) => void; openGuide?: () => void; preferences: () => void
 }) {
   const { data, today } = desk
   const { jobs, resumes } = data
@@ -57,12 +62,16 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
   const worklist = useRef<WorklistNavigation>(null)
   const suggested = nextApplicationWorklistGroup(board)
   const group = suggested === 'prepare' && !resumes.length ? undefined : suggested
-  const followUps = useMemo(() => todayFollowUps(data, today), [data, today])
-  const due = followUps.filter(item => item.action === 'follow-up').length
-  const unscheduled = followUps.filter(item => item.action === 'schedule').length
+  const followUps = useMemo(() => todayInbox(data, today), [data, today])
+  const countReason = (...kinds: TodayFollowUpReason['kind'][]) =>
+    followUps.filter(item => item.reasons.some(reason => kinds.includes(reason.kind))).length
+  const due = countReason('today_follow_up', 'overdue_follow_up')
+  const unscheduled = countReason('unscheduled_application')
+  const replies = countReason('message')
+  const verify = countReason('verify')
   const agenda = interviewAgenda(jobs, today)
   const scheduleAgenda = {
-    upcoming: agenda.upcoming,
+    upcoming: agenda.upcoming.filter(({ round }) => round.date > today),
     awaiting: agenda.awaiting.filter(({ round }) => !!round.followUp && round.followUp > today),
     overdue: [],
   }
@@ -71,15 +80,23 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
   const interviewCount = pendingRounds + futureRounds
 
   const breakdown = [
+    replies > 0 ? `${replies} 个岗位待回复` : '',
+    verify > 0 ? `${verify} 个岗位结果待核实` : '',
     due > 0 ? `${due} 条到期或逾期` : '',
-    pendingRounds > 0 ? `${pendingRounds} 项面试待更新或待回复` : '',
+    pendingRounds > 0 ? `${pendingRounds} 项今日面试或待跟进轮次` : '',
     unscheduled > 0 ? `${unscheduled} 条已投未设日期` : '',
   ].filter(Boolean)
 
-  const next: WorkspaceView = due || interviewCount || (!group && unscheduled) ? 'pipeline' : resumes.length ? 'radar' : 'materials'
+  const next: WorkspaceView = replies || verify || due || interviewCount || (!group && unscheduled) ? 'pipeline' : resumes.length ? 'radar' : 'materials'
   const handoff = next === 'pipeline' ? undefined : group
+  const firstInterview = followUps[0]?.action === 'interview'
+  const direct = replies > 0 || firstInterview || verify > 0
   const nextCopy = handoff ? { ...worklistSteps[handoff], summary: `${board[handoff].length} 个岗位。${worklistSteps[handoff].text}` } : {
-    pipeline: due
+    pipeline: direct ? {
+      title: replies ? '先回复招聘方消息' : firstInterview ? '先看面试和回访' : '先核实平台操作结果',
+      summary: `共 ${followUps.length} 个岗位需要跟进（${breakdown.join('，')}）。`,
+      action: replies ? '处理首条消息' : firstInterview ? '查看首场面试或回访' : '核实首条结果',
+    } : due
       ? {
           title: '先处理今日必跟进',
           summary: breakdown.length > 1
@@ -105,8 +122,12 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
     materials: { title: '先准备一份可复用的简历', summary: '整理真实经历和项目证据。手头已有岗位，也可以先去收录。', action: '准备简历' },
   }[next]
 
+  const compact = followUps.length > 0 || interviewCount > 0 || !!handoff
+  const journey = !desk.demo && !DESKTOP_WORKSPACE &&
+    <SearchJourney desk={desk} preferences={preferences} compact={compact} />
+
   return <div className="ws-stack">
-    {openGuide && <OnboardingBanner visible={desk.ready && !desk.demo} onOpenGuide={openGuide} />}
+    {!compact && journey}
     <div className="ws-today-grid">
       <section className="ws-panel ws-next">
         <p className="ws-kicker">下一步</p>
@@ -115,10 +136,13 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
           <p className="ws-muted">{nextCopy.summary}</p>
           <div className="ws-actions">
             <Button type="button" aria-controls={handoff ? 'today-application-worklist' : undefined}
-              onClick={() => handoff ? worklist.current?.showAndFocus(handoff) : selectWorkspaceView(next)}>
+              onClick={() => direct ? open(followUps[0].job.id)
+                : handoff ? worklist.current?.showAndFocus(handoff) : selectWorkspaceView(next)}>
               {nextCopy.action}<ArrowRight aria-hidden="true" />
             </Button>
             {!handoff && next === 'materials' && <Button variant="outline" type="button" onClick={() => selectWorkspaceView('radar')}>先看岗位</Button>}
+            {direct && (due > 0 || unscheduled > 0) && <Button type="button" variant="outline"
+              onClick={() => selectWorkspaceView('pipeline')}>{due ? '查看待跟进' : '查看未安排跟进'}</Button>}
           </div>
         </>}
       </section>
@@ -137,7 +161,7 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
         </svg>
         <div className="min-w-0">
           <h3>今日必跟进已全部清零</h3>
-          <p className="ws-muted">当前没有逾期、今日到期、面试待回复或已投未设日期的事项，可以专心筛新岗位或准备材料。</p>
+          <p className="ws-muted">当前浏览器已收录的岗位暂无待办。不含未转入的候选操作，也不代表招聘平台没有新消息。</p>
         </div>
       </section>
     )}
@@ -146,7 +170,7 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
       <div className="ws-heading">
         <div>
           <h2><CalendarClock size={18} aria-hidden="true" />今日必跟进 <span className="ws-pill ws-pill-green">{followUps.length} 个岗位</span></h2>
-          <p>合并展示已逾期、今日到期或面试待回复、以及已确认投递但未设日期的活跃岗位；未来面试单列下方日程。</p>
+          <p>本浏览器按岗位合并待回复消息、操作核实、逾期与未排期跟进。未来面试单列下方日程。</p>
         </div>
         <Button type="button" size="sm" variant="outline" onClick={() => selectWorkspaceView('pipeline')}>
           打开求职进度<ArrowRight aria-hidden="true" />
@@ -162,8 +186,8 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
                 {job.title} · {job.company}
               </button>
               <div className="ws-followup-reasons">
-                {reasons.map(reason => (
-                  <span key={`${reason.kind}:${reason.roundId ?? ''}`} className={`ws-pill ${reasonTone(reason)}`}>{reason.label}</span>
+                {reasons.map((reason, index) => (
+                  <span key={`${reason.kind}:${reason.roundId ?? index}`} className={`ws-pill ${reasonTone(reason)}`}>{reason.label}</span>
                 ))}
               </div>
               {details.length > 0 && <p className="ws-followup-sub">下一步：{details.join('；')}</p>}
@@ -184,7 +208,13 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide }: {
     </section>}
 
     {desk.ready && <InterviewReminders agenda={scheduleAgenda} today={desk.today} open={open} />}
+    {!DESKTOP_WORKSPACE && !desk.demo && desk.ready && <PendingActions desk={desk} open={open} />}
+    {!DESKTOP_WORKSPACE && !desk.demo && desk.ready && <div className="ws-actions">
+      <a className="text-sm font-medium text-primary hover:underline" href="/candidates?blind=1">独立判断新岗位 · 先盲标，再对照 Jev</a>
+    </div>}
+    {compact && journey}
     {desk.ready && <ApplicationWorklist board={board} demo={desk.demo} open={open} navigation={worklist} />}
+    {openGuide && <OnboardingBanner visible={desk.ready && !desk.demo} onOpenGuide={openGuide} />}
     {desk.ready && !desk.demo && <>
       <ManualReviewQueue desk={desk} open={open} />
       <ManualDailyReport desk={desk} open={open} />

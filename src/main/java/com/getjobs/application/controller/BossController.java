@@ -2,6 +2,7 @@ package com.getjobs.application.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.application.service.CookieService;
+import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.worker.dto.JobProgressMessage;
 import com.getjobs.worker.manager.PlaywrightManager;
 import com.getjobs.worker.service.BossJobService;
@@ -19,7 +20,6 @@ import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
@@ -86,12 +86,22 @@ public class BossController {
             ));
         }
 
-        CompletableFuture.runAsync(() -> bossJobService.executeDelivery(this::sendBossProgress));
+        String blocked = bossJobService.startBlock(false);
+        if (blocked != null) return blockedStart(blocked);
+        if (!bossJobService.startAsync(false, null, null, this::sendBossProgress)) return busy();
 
         return ResponseEntity.ok(Map.of(
                 "status", "started",
-                "message", "Boss投递任务已启动"
+                "message", "自动投递请求已受理，请查看运行结果"
         ));
+    }
+
+    private ResponseEntity<Map<String, Object>> blockedStart(String reason) {
+        return ResponseEntity.badRequest().body(Map.of("success", false, "status", "blocked", "message", reason));
+    }
+
+    private ResponseEntity<Map<String, Object>> busy() {
+        return blockedStart("已有 BOSS 任务或工作台正在退出，本次未启动");
     }
 
     /** POST - 启动Boss投递任务（前端使用的接口）*/
@@ -115,12 +125,11 @@ public class BossController {
                 response.put("runningSeconds", seconds);
                 return ResponseEntity.badRequest().body(response);
             }
-            CompletableFuture.runAsync(() -> bossJobService.executeDelivery(pm -> {
-                sendBossProgress(pm);
-                log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
-            }));
+            String blocked = bossJobService.startBlock(false);
+            if (blocked != null) return blockedStart(blocked);
+            if (!bossJobService.startAsync(false, null, null, this::sendBossProgress)) return busy();
             response.put("success", true);
-            response.put("message", "Boss任务启动成功");
+            response.put("message", "自动投递请求已受理，实际操作请查看运行结果");
             response.put("status", "started");
             log.info("通过API启动Boss任务成功");
             return ResponseEntity.ok(response);
@@ -149,17 +158,15 @@ public class BossController {
                 response.put("status", "running");
                 return ResponseEntity.badRequest().body(response);
             }
+            String blocked = bossJobService.startBlock(true);
+            if (blocked != null) return blockedStart(blocked);
             int maxPerKeyword = 20;
             if (body != null && body.get("maxPerKeyword") instanceof Number n) {
                 maxPerKeyword = Math.max(5, Math.min(80, n.intValue()));
             }
-            final int limit = maxPerKeyword;
-            CompletableFuture.runAsync(() -> bossJobService.executeDeliveryWithOptions(true, null, limit, pm -> {
-                sendBossProgress(pm);
-                log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
-            }));
+            if (!bossJobService.startAsync(true, maxPerKeyword, null, this::sendBossProgress)) return busy();
             response.put("success", true);
-            response.put("message", "已开始抓取并 AI 打分（仅预览，不会发送打招呼）");
+            response.put("message", "抓岗预览请求已受理，按配置评分，不会发起沟通");
             response.put("status", "started");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
@@ -187,33 +194,18 @@ public class BossController {
                 response.put("status", "running");
                 return ResponseEntity.badRequest().body(response);
             }
-            List<Long> ids = body.get("candidateIds") instanceof List<?> raw
-                    ? raw.stream().filter(o -> o instanceof Number || (o instanceof String s && s.matches("\\d+")))
-                        .map(o -> o instanceof Number n ? n.longValue() : Long.parseLong(String.valueOf(o)))
-                        .toList()
-                    : List.of();
-            if (ids.isEmpty()) {
-                response.put("success", false);
-                response.put("message", "请至少勾选一个待投递的候选岗位");
-                return ResponseEntity.badRequest().body(response);
-            }
-            var candidates = resumeMatchService.findCandidatesByIds(ids).stream()
-                    .filter(c -> "boss".equalsIgnoreCase(c.getPlatform()) && (c.getDelivered() == null || c.getDelivered() == 0))
-                    .toList();
-            if (candidates.isEmpty()) {
-                response.put("success", false);
-                response.put("message", "勾选的岗位已投递或无可投链接");
-                return ResponseEntity.badRequest().body(response);
-            }
-            CompletableFuture.runAsync(() -> bossJobService.executeSelectedDelivery(candidates, pm -> {
-                sendBossProgress(pm);
-                log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
-            }));
+            var selection = DeliverySelection.parse(body);
+            String blocked = bossJobService.startBlock(false);
+            if (blocked != null) return blockedStart(blocked);
+            var candidates = selection.resolve(resumeMatchService, "boss");
+            if (!bossJobService.startAsync(false, null, candidates, this::sendBossProgress)) return busy();
             response.put("success", true);
-            response.put("message", "已开始精准投递选中的 " + candidates.size() + " 个岗位");
+            response.put("message", "已受理 " + candidates.size() + " 个岗位，实际操作请查看运行结果");
             response.put("count", candidates.size());
             response.put("status", "started");
             return ResponseEntity.ok(response);
+        } catch (IllegalArgumentException | org.springframework.dao.OptimisticLockingFailureException stale) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message", "所选岗位、门槛或投递材料已变化，请刷新核对后重新勾选"));
         } catch (Exception e) {
             log.error("精准投递Boss岗位失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);

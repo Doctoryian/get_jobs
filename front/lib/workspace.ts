@@ -1,4 +1,5 @@
 import { reviewedSource } from './resume-identity.ts'
+import { validComparisons, type Comparison } from './blind-review.ts'
 import { parseSalary } from './salary.ts'
 
 export const SOURCES = { manual: '手动录入', boss: 'BOSS 直聘', liepin: '猎聘', '51job': '前程无忧', zhilian: '智联招聘' } as const
@@ -35,6 +36,10 @@ export type ManualActionDraft = {
   result: keyof typeof MANUAL_ACTION_RESULTS; resumeLabel: string; resumeVersionId?: string
 }
 export type ManualAction = ManualActionDraft & { jobId: string; title: string; company: string; replyOn?: string }
+export const FEEDBACK_KINDS = {
+  resume: '索要简历', question: '招聘方追问', invite: '面试邀请', reject: '暂不合适', offer: '录用邀约', unknown: '待判断',
+} as const
+export type Feedback = { day: string; category: keyof typeof FEEDBACK_KINDS; handled: boolean; applicationKey?: string }
 export type Workplace = keyof typeof WORKPLACES
 export type JobStage = keyof typeof JOB_STAGES
 export type InterviewState = keyof typeof INTERVIEW_STATES
@@ -42,7 +47,12 @@ type Appointment = { date: string; time: string }
 export type InterviewDraft = Appointment & {
   id: string; label: string; state: InterviewState; result: string; nextStep: string; followUp: string
 }
-export type InterviewRound = InterviewDraft & { reschedules: Appointment[]; applicationKey?: string }
+export const STORY_FIELDS = {
+  question: '面试问题', context: '情境与任务', action: '本人行动', result: '实际结果', learning: '下次改进',
+} as const
+export type InterviewStory = Record<keyof typeof STORY_FIELDS, string>
+export const STORY_LIMITS = { question: 500, context: 600, action: 1200, result: 600, learning: 500 } as const
+export type InterviewRound = InterviewDraft & { reschedules: Appointment[]; applicationKey?: string; story?: InterviewStory }
 type OpeningStage = keyof typeof OPENING_STAGES
 type CandidateStage = keyof typeof CANDIDATE_STAGES
 export type PrepStep = keyof typeof PREP_STEPS
@@ -66,7 +76,10 @@ export type Job = JobDraft & {
   id: string; source: Source; sourceApplied: boolean; createdAt: string; stage: JobStage
   appliedOn: string; followUp: string; note: string; resumeId: string; prep: PrepStep[]
   interviews?: InterviewRound[]
+  messages?: Feedback[]
   deliveryTrace?: DeliveryTrace
+  /** 本机平台状态的只读投影，不写入进度或备份。 */
+  sourceClosed?: boolean
 }
 export type Filters = {
   query: string; exclude: string; location: string; source: Source | 'any'; stage: JobStage | 'any'
@@ -86,6 +99,7 @@ export type Workspace = {
   version: 1; jobs: Job[]; resumes: Resume[]; openings: Opening[]; candidates: Candidate[]
   filters: Filters; preferences: Preferences; searches: { id: string; name: string; filters: Filters }[]
   manualActions?: ManualAction[]
+  comparisons?: Comparison[]
 }
 
 export const LIMITS = { jobs: 500, resumes: 16, openings: 100, candidates: 500, searches: 16, manualActions: 2_000, bytes: 2_500_000 }
@@ -112,6 +126,19 @@ export function normalizeLink(value: string): string {
   } catch {
     return '' // Invalid or incomplete URLs are not actionable.
   }
+}
+
+export function bossPostingId(raw: string) {
+  return /^https:\/\/www\.zhipin\.com\/job_detail\/([\w-]{1,128})\.html(?:[?#][^\s]*)?$/.exec(raw)?.[1]
+}
+
+export function withBossClosures(data: Workspace, closed: ReadonlySet<string>): Workspace {
+  if (!closed.size) return data
+  const jobs = data.jobs.map(job => {
+    const id = job.source === 'boss' && bossPostingId(job.url)
+    return id && closed.has(id) ? Object.defineProperty({ ...job }, 'sourceClosed', { value: true }) : job
+  })
+  return { ...data, jobs }
 }
 
 function linkKey(raw: string): string {
@@ -177,6 +204,7 @@ export function updateJobDetails(current: Job[], id: string, draft: JobDraft) {
     ...next, stage: x.stage, appliedOn: x.appliedOn, followUp: x.followUp, note: x.note, resumeId: x.resumeId, prep: x.prep,
     ...(x.deliveryTrace ? { deliveryTrace: x.deliveryTrace } : {}),
     ...(x.interviews ? { interviews: x.interviews } : {}),
+    ...(x.messages ? { messages: x.messages } : {}),
   } : x)
 }
 
@@ -283,7 +311,7 @@ function dueQueue<T extends { followUp: string; stage: string }>(records: T[], t
   return records.filter(x => x.followUp && x.followUp <= today && !inactive.includes(x.stage)).sort((a, b) => a.followUp.localeCompare(b.followUp))
 }
 export function isInactiveJobStage(stage: JobStage) { return stage === 'closed' || stage === 'rejected' }
-export function jobQueue(records: Job[], today: string) { return dueQueue(records, today, ['closed', 'rejected']) }
+export function jobQueue(records: Job[], today: string) { return dueQueue(records.filter(job => !job.sourceClosed), today, ['closed', 'rejected']) }
 
 export function manualActionKey(row: Pick<ManualAction, 'jobId' | 'day' | 'channel' | 'kind'>) {
   return JSON.stringify([row.jobId, row.day, row.channel, row.kind])
@@ -311,12 +339,12 @@ export function jobApplicationSignal(job: Job, manual: ManualApplicationSignal |
 
 // A greeting can need follow-up without being evidence of an application.
 export function hasJobActivity(job: Job, actions: Workspace['manualActions']) {
-  return Boolean(job.followUp || job.interviews?.length || jobApplicationSignal(job, undefined) ||
+  return Boolean(job.followUp || job.interviews?.length || job.messages?.length || jobApplicationSignal(job, undefined) ||
     actions?.some(row => row.jobId === job.id && row.result !== 'failed'))
 }
 
 export function isUnreviewedOpportunity(job: Job, signal: ApplicationSignal | undefined) {
-  return !signal && (job.stage === 'inbox' || job.stage === 'saved') &&
+  return !job.sourceClosed && !signal && (job.stage === 'inbox' || job.stage === 'saved') &&
     !job.interviews?.some(round => round.state !== 'cancelled')
 }
 
@@ -415,6 +443,10 @@ export function saveManualReply(data: Workspace, original: Pick<ManualAction, 'j
   const { replyOn: current, ...application } = target
   if ((current ?? '') === replyOn) return data
   if (current !== original.replyOn) throw new Error('这条回复已在别处更新，请关闭后重新打开。')
+  if (data.jobs.some(job => job.id === target.jobId &&
+    job.messages?.some(m => m.applicationKey === signature && (!replyOn || replyOn > m.day)))) {
+    throw new Error('这条投递已关联招聘消息，首次回复不能清空或晚于已登记的消息。')
+  }
   if (!replyOn && data.jobs.some(job => job.id === target.jobId &&
     job.interviews?.some(round => round.applicationKey === signature))) {
     throw new Error('这条回复已关联面试。请先解除面试与投递的关联，再清除回复日期。')
@@ -511,7 +543,7 @@ function manualFollowUpCandidates(records: readonly ManualAction[], jobs: readon
   }
   return jobs.flatMap(job => {
     const evidence = latest.get(job.id)
-    if (!evidence || isInactiveJobStage(job.stage) || job.stage === 'interview' || job.stage === 'offer' ||
+    if (!evidence || job.sourceClosed || isInactiveJobStage(job.stage) || job.stage === 'interview' || job.stage === 'offer' ||
       job.followUp > today || job.interviews?.some(round => round.state !== 'cancelled')) return []
     return [{ job, day: evidence.day, channels: [...evidence.channels].sort() }]
   }).sort((a, b) => Number(!a.job.followUp) - Number(!b.job.followUp) ||
@@ -552,8 +584,39 @@ export function saveInterview(job: Job, draft: InterviewDraft): Job {
     label: draft.label.trim(), result: draft.result.trim(), nextStep: draft.nextStep.trim(), reschedules,
   }
   if (previous?.applicationKey) next.applicationKey = previous.applicationKey
+  if (previous?.story) next.story = previous.story
   if (!validInterview(next)) throw new Error('请填写轮次名称和有效日期，并核对时间和内容长度。')
   return { ...job, interviews: previous ? rounds.map(row => row.id === draft.id ? next : row) : [...rounds, next] }
+}
+
+const storyKeys = Object.keys(STORY_FIELDS) as (keyof InterviewStory)[]
+
+export function setInterviewStory(data: Workspace, jobId: string, roundId: string,
+  story: InterviewStory | null, expected?: InterviewStory): Workspace {
+  const job = data.jobs.find(row => row.id === jobId)
+  const round = job?.interviews?.find(row => row.id === roundId)
+  if (!job || !round) throw new Error('面试轮次已不存在，请重新打开岗位。')
+  if (storyKeys.some(key => round.story?.[key] !== expected?.[key])) throw new Error('面试故事已变化，请重新打开并核对。')
+  if (story !== null && !validStory(story)) throw new Error('请核对面试故事的必填项和字数。')
+  const updated = { ...round }
+  if (story) updated.story = { ...story }
+  else delete updated.story
+  return { ...data, jobs: data.jobs.map(row => row === job
+    ? { ...job, interviews: job.interviews?.map(item => item === round ? updated : item) } : row) }
+}
+
+export function storyText(story: InterviewStory) {
+  return storyKeys.filter(key => story[key]).map(key => STORY_FIELDS[key] + '：' + story[key]).join('\n')
+}
+
+export function interviewStories(jobs: readonly Job[], query: string) {
+  const term = query.trim().toLowerCase()
+  return jobs.flatMap(job => (job.interviews ?? []).flatMap(round => {
+    if (!round.story) return []
+    const text = storyText(round.story)
+    return [job.company, job.title, round.label, text].some(part => part.toLowerCase().includes(term))
+      ? [{ job, round, text }] : []
+  })).sort((a, b) => b.round.date.localeCompare(a.round.date))
 }
 
 export function setInterviewApplication(data: Workspace, jobId: string, roundId: string, applicationKey: string, expectedKey = ''): Workspace {
@@ -612,9 +675,9 @@ export function interviewAgenda(jobs: Job[], today: string) {
 }
 
 export type TodayFollowUpUrgency = 0 | 1 | 2
-export type TodayFollowUpAction = 'schedule' | 'interview' | 'follow-up'
+export type TodayFollowUpAction = 'schedule' | 'interview' | 'follow-up' | 'reply' | 'verify'
 export type TodayFollowUpReason = {
-  kind: 'overdue_follow_up' | 'today_follow_up' | 'overdue_interview' | 'overdue_reply' | 'today_reply' | 'awaiting_reply' | 'unscheduled_application'
+  kind: 'overdue_follow_up' | 'today_follow_up' | 'today_interview' | 'overdue_interview' | 'overdue_reply' | 'today_reply' | 'awaiting_reply' | 'unscheduled_application' | 'message' | 'verify'
   roundId?: string
   urgency: TodayFollowUpUrgency
   label: string
@@ -666,6 +729,14 @@ export function todayFollowUps(data: Pick<Workspace, 'jobs' | 'manualActions'>, 
   }
 
   const agenda = interviewAgenda(data.jobs, today)
+  for (const { job, round } of agenda.upcoming) {
+    if (round.date !== today) break
+    record(job, {
+      kind: 'today_interview', roundId: round.id, urgency: 0,
+      label: `${round.label} · 今天 ${round.time || '时间待定'}`,
+      detail: round.nextStep || undefined,
+    }, today + 'T' + (round.time || '24:00'), { interview: true })
+  }
   for (const { job, round } of agenda.overdue) {
     record(job, {
       kind: 'overdue_interview', roundId: round.id,
@@ -832,11 +903,17 @@ function validAppointment(value: unknown) {
     (value.time === '' || /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value.time))
 }
 
+function validStory(value: unknown): value is InterviewStory {
+  return isRecord(value) && Object.keys(value).length === storyKeys.length && fields(value, STORY_LIMITS) &&
+    required(value.question) && required(value.context) && required(value.action) && required(value.result)
+}
+
 function validInterview(row: RecordValue) {
   return isWorkspaceId(row.id) && required(row.label) && fields(row, {
     label: INTERVIEW_LIMITS.label, result: INTERVIEW_LIMITS.result, nextStep: INTERVIEW_LIMITS.nextStep,
   }) && key(row.state, INTERVIEW_STATES) && validAppointment(row) && date(row.followUp) &&
     Array.isArray(row.reschedules) && row.reschedules.length <= INTERVIEW_LIMITS.reschedules && row.reschedules.every(validAppointment) &&
+    (!Object.hasOwn(row, 'story') || validStory(row.story)) &&
     (!Object.hasOwn(row, 'applicationKey') || (required(row.applicationKey) && isText(row.applicationKey, 180)))
 }
 
@@ -859,12 +936,24 @@ function validTrace(v: unknown) {
   return isRecord(v) && Object.keys(v).length === 7 && key(v.kind, TRACE_KINDS) && key(v.jdSource, JD_SOURCES) &&
     v.day !== '' && date(v.day) && fields(v, { resumeVersionId: 128, resumeLabel: 120, greetingDraft: 600, jdSummary: 4000 })
 }
+export function validFeedback(v: unknown): v is Feedback {
+  return isRecord(v) && Object.keys(v).length === 3 + Number(Object.hasOwn(v, 'applicationKey')) &&
+    v.day !== '' && date(v.day) && key(v.category, FEEDBACK_KINDS) && typeof v.handled === 'boolean' &&
+    (!Object.hasOwn(v, 'applicationKey') || (required(v.applicationKey) && isText(v.applicationKey, 180)))
+}
+export function feedbackKey(row: Feedback) {
+  return JSON.stringify([row.day, row.category, row.applicationKey ?? ''])
+}
+function validMessages(rows: unknown) {
+  return Array.isArray(rows) && rows.length <= 50 && rows.every(validFeedback) && new Set(rows.map(feedbackKey)).size === rows.length
+}
 function validJob(v: RecordValue) {
   return fields(v, { title: 120, company: 120, location: 100, salary: 100, experience: 100, degree: 100, skills: 400, description: 4000, note: 1600 }) &&
     required(v.title) && required(v.company) && safeLink(v.url) && key(v.workplace, WORKPLACES) &&
     key(v.source, SOURCES) && key(v.stage, JOB_STAGES) && typeof v.sourceApplied === 'boolean' &&
     stamp(v.createdAt) && date(v.appliedOn) && date(v.followUp) && (v.resumeId === '' || isWorkspaceId(v.resumeId)) &&
     (!Object.hasOwn(v, 'deliveryTrace') || (v.source !== 'manual' && validTrace(v.deliveryTrace))) &&
+    (!Object.hasOwn(v, 'messages') || validMessages(v.messages)) &&
     Array.isArray(v.prep) && v.prep.length <= Object.keys(PREP_STEPS).length &&
     v.prep.every(x => key(x, PREP_STEPS)) && new Set(v.prep).size === v.prep.length &&
     (!Object.hasOwn(v, 'interviews') || validInterviews(v.interviews))
@@ -901,11 +990,18 @@ export function parseWorkspace(raw: string): Workspace {
     isWorkspaceId(v.openingId) && date(v.followUp) && stamp(v.updatedAt))
   checkCollection(value.searches, LIMITS.searches, v => required(v.name) && isText(v.name, 60) && validFilters(v.filters))
   if (Object.hasOwn(value, 'manualActions')) validateManualActions(value.manualActions)
+  if (Object.hasOwn(value, 'comparisons') && !validComparisons(value.comparisons)) throw new Error('本机盲评记录格式不符、重复或超出上限。')
   const state = value as Workspace
+  for (const job of state.jobs) delete job.sourceClosed
   if (state.candidates.some(x => !openings.has(x.openingId)) || state.jobs.some(x => x.resumeId && !resumes.has(x.resumeId))) {
     throw new Error('备份引用了不存在的招聘职位或简历版本。')
   }
   const sources = new Map((state.manualActions ?? []).filter(isInterviewApplication).map(row => [manualActionKey(row), row.jobId]))
+  const replies = new Map((state.manualActions ?? []).filter(isInterviewApplication).map(row => [manualActionKey(row), row.replyOn]))
+  if (state.jobs.some(job => job.messages?.some(m => m.applicationKey &&
+    (sources.get(m.applicationKey) !== job.id || (replies.get(m.applicationKey) ?? '') > m.day)))) {
+    throw new Error('备份中的招聘消息与该岗位投递或首次回复日期不符。')
+  }
   if (state.jobs.some(job => job.interviews?.some(round => round.applicationKey && sources.get(round.applicationKey) !== job.id))) {
     throw new Error('备份中的面试关联不是该岗位的一条已回复投递。')
   }

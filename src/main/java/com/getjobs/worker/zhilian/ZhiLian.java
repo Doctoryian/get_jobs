@@ -1,6 +1,7 @@
 package com.getjobs.worker.zhilian;
 
 import com.getjobs.application.entity.ZhilianJobDataEntity;
+import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.ZhilianService;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.JobUtils;
@@ -165,8 +166,9 @@ public class ZhiLian {
         for (int idx = 0; idx < candidates.size(); idx++) {
             if (shouldStop() || safetyGuard.isTripped()) break;
             com.getjobs.application.entity.JobMatchCandidateEntity item = candidates.get(idx);
-            if (item == null || !com.getjobs.application.service.ResumeMatchService.isAllowedPlatformJobUrl("zhilian", item.getJobUrl())) {
-                continue;
+            if (!DeliverySelection.readyForItem(resumeMatchService, candidates, idx, "zhilian")) {
+                sendProgress("岗位、门槛或材料已变化，暂停本批并请重新核对", idx + 1, candidates.size());
+                break;
             }
             com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
                     safetyGuard.checkBeforeDelivery(item.getCompanyName(), item.getJobName(), rejectedRoles);
@@ -193,12 +195,18 @@ public class ZhiLian {
                 }
                 Locator applyBtn = detailPage.locator("button:has-text('申请职位'), button:has-text('立即投递'), a:has-text('申请职位'), .a-job-apply-button").first();
                 if (applyBtn.count() > 0 && applyBtn.isVisible()) {
-                    applyBtn.click();
-                    PlaywrightUtil.sleep(2);
-                    sent++;
-                    if (resumeMatchService != null && item.getId() != null) {
-                        resumeMatchService.markCandidateAction(item);
+                    if (shouldStop() || safetyGuard.isTripped() || !resumeMatchService.isSelectionCurrent(item)
+                            || !DeliverySelection.matchesTarget(item, detailPage.url()) || applyBtn.isDisabled() || shouldStop()) {
+                        sendProgress("岗位或材料已变化、按钮不可用或任务已停止，未点击，暂停本批", idx + 1, candidates.size());
+                        break;
                     }
+                    applyBtn.click();
+                    sent++;
+                    if (!resumeMatchService.markCandidateAction(item)) {
+                        sendProgress("已点击但未能记录，请在原平台核实，暂停本批", idx + 1, candidates.size());
+                        break;
+                    }
+                    PlaywrightUtil.sleep(2);
                     safetyGuard.recordDeliverySuccess();
                     final int stepNum = idx + 1;
                     safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, stepNum, candidates.size()));
@@ -212,7 +220,11 @@ public class ZhiLian {
                 }
             } finally {
                 if (detailPage != null) {
-                    try { detailPage.close(); } catch (Exception ignored) {}
+                    try {
+                        detailPage.close();
+                    } catch (com.microsoft.playwright.PlaywrightException closeError) {
+                        log.warn("关闭定向岗位详情失败：{}", closeError.getClass().getSimpleName());
+                    }
                 }
             }
         }

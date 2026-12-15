@@ -22,6 +22,32 @@ public class JobMatchCandidateEntity {
     public record DeliveryTrace(String day, String kind, String resumeVersionId, String resumeLabel,
                                 String greetingDraft, String jdSummary, String jdSource) {}
 
+    /** 只对主动核对材料的本地请求生成，不入库；图片仅返回文件名及大小。 */
+    public record DeliveryReview(String revision, String message, String repeatMessage, String imageName,
+                                 long imageSize, @JsonIgnore String imageDigest, String blockedReason) {}
+
+    @TableField(exist = false)
+    private DeliveryReview deliveryReview;
+
+    /** 仅在读取时关联本机岗位观察，不再存一份 HR 资料或改变原始评分。 */
+    public record BossFacts(String activity, String observedAt, String status, boolean closed,
+                            String blacklistReason, String outsourcingReason) {
+        public boolean blocked() {
+            return closed || blacklistReason != null || outsourcingReason != null;
+        }
+    }
+
+    @TableField(exist = false)
+    private BossFacts bossFacts;
+
+    /** 与评分、开场白编辑和平台回执分别留痕。首次收录时间使用候选行的 createdAt。 */
+    public record RadarFact(long candidateId, long roundId, String kind, String observedAt, String lastOpenAt,
+                            String previousSalary, String previousJd, String recordedSalary, String recordedJd,
+                            Long repostOf, boolean actionPending) {}
+
+    @TableField(exist = false)
+    private RadarFact radar;
+
     @TableId(type = IdType.AUTO)
     private Long id;
 

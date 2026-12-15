@@ -28,6 +28,9 @@ public final class ResumeRevisionAdvice {
     private static final Pattern CLAUSES = Pattern.compile("[\n。；;、，,]+");
     private static final Pattern LIST_BOUNDARY = Pattern.compile("[ \t]*[、，,；;\n]+[ \t]*");
     private static final Pattern PARAGRAPH = Pattern.compile("\n(?:[ \t]*\n)+");
+    // A list boundary can be inside a quantity or governed by an earlier negation.
+    private static final Pattern AMBIGUOUS_LIST = Pattern.compile(
+            "(?iu)\\p{Nd}\\s*[,，]\\s*\\p{Nd}|未|没有|不具备|不熟悉|不会|无|不含|不包括|排除|\\b(?:no|not|without|never)\\b");
     private static final Pattern TERM = Pattern.compile("[A-Za-z][A-Za-z0-9_+#./-]{1,30}");
     private static final Pattern NEGATION = Pattern.compile(
             "(?iu)(?:从未|没有|未曾|尚未|未取得|未通过|未使用|未参与|未接触|未掌握|不具备|不熟悉|不要求|不会|\\b(?:not|no|without)\\b)[^。；\n，,;.]{0,18}$|(?:^|\\s)(?:无|未)\\s*$");
@@ -82,7 +85,8 @@ public final class ResumeRevisionAdvice {
         }
         if (unique.isEmpty()) throw problem(HttpStatus.BAD_REQUEST, "请填写可核对的岗位要求，建议每行一条。");
         var skills = base.fields().getOrDefault("skills", "");
-        var skillTerms = List.of(LIST_BOUNDARY.split(skills)).stream().map(String::strip)
+        boolean safeSkills = !AMBIGUOUS_LIST.matcher(skills).find();
+        var skillTerms = List.of(LIST_BOUNDARY.split(safeSkills ? skills : "")).stream().map(String::strip)
                 .filter(word -> word.length() >= 2 && word.length() <= 48 && !NEGATION.matcher(word).find())
                 .limit(24).toList();
         var priority = new LinkedHashSet<String>();
@@ -106,8 +110,10 @@ public final class ResumeRevisionAdvice {
         }
         var lead = priority.stream().map(ResumeRevisionAdvice::literal).toList();
         var changes = new ArrayList<Change>();
-        addChange(changes, "skills", skills, LIST_BOUNDARY, item -> lead.stream()
-                .anyMatch(pattern -> pattern.matcher(item.strip()).matches() && !NEGATION.matcher(item).find()));
+        if (safeSkills) {
+            addChange(changes, "skills", skills, LIST_BOUNDARY, item -> lead.stream()
+                    .anyMatch(pattern -> pattern.matcher(item.strip()).matches() && !NEGATION.matcher(item).find()));
+        }
         addChange(changes, "evidence", base.fields().getOrDefault("evidence", ""), PARAGRAPH,
                 item -> lead.stream().anyMatch(pattern -> firstMention(item, pattern) != null));
         return new Proposal(base, comparisons, changes, unique.size() - comparisons.size());
@@ -118,6 +124,7 @@ public final class ResumeRevisionAdvice {
         for (String field : FIELDS) {
             MatchResult match = null;
             String text = fields.getOrDefault(field, "");
+            if ("skills".equals(field) && AMBIGUOUS_LIST.matcher(text).find()) continue;
             for (Pattern term : terms) {
                 match = firstMention(text, term);
                 if (match != null) break;

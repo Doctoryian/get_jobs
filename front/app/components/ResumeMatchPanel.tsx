@@ -21,7 +21,12 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { API_BASE } from '@/lib/api'
-import { actionLabel, candidateLink, canSelectCandidate, jdLabel, scoreLabel, unscoredLabels, type CandidateItem } from '@/lib/candidate-pool'
+import { BossCapacity, BossLastRun, BossSignals, bossBlock, type BossQuota, type BossReport } from './BossStatus'
+import DeliveryReviewDialog from './DeliveryReviewDialog'
+import {
+  actionLabel, candidateLink, canReviewCandidate, currentMinimum, deliveryRequest, isClosedCandidate, jdLabel,
+  matchIssue, sameSelection, scoreLabel, unscoredLabels, type CandidateItem,
+} from '@/lib/candidate-pool'
 
 type PlatformKey = 'boss' | 'liepin' | '51job' | 'zhilian'
 
@@ -36,6 +41,7 @@ interface MatchProfile {
   pacePreset?: string
   paceLabel?: string
   maxCardClicksPerHour?: number
+  previewReserve?: number
   maxSessionMinutes?: number
   suppressFirstImgResume?: boolean
   versions: ResumeVersionItem[]
@@ -55,6 +61,10 @@ interface ResumeMatchPanelProps {
   isDelivering?: boolean
   onConfigUpdated?: () => void
   onDeliveryStateChange?: () => void
+  boss?: {
+    quota: BossQuota | null; lastRun?: BossReport; dirty: boolean; debugging: boolean
+    start: () => void; stop: () => void; refresh: () => void
+  }
 }
 
 const PLATFORM_LABELS: Record<PlatformKey, string> = {
@@ -65,6 +75,7 @@ const PLATFORM_LABELS: Record<PlatformKey, string> = {
 }
 
 const DECISION_LABELS: Record<string, { text: string; cls: string }> = {
+  SKIP_CLOSED: { text: '岗位已关闭', cls: 'bg-muted text-muted-foreground' },
   MATCH: { text: 'AI达标', cls: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300' },
   SKIP_AI: { text: 'AI不符', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' },
   SKIP_AI_REJECT: { text: 'AI 判定不符，未给分', cls: 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300' },
@@ -73,12 +84,6 @@ const DECISION_LABELS: Record<string, { text: string; cls: string }> = {
   SKIP_DUPLICATE: { text: '跨平台去重', cls: 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300' },
   SKIP_SALARY: { text: '薪资不符', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
   SKIP_DEAD_HR: { text: 'HR不活跃', cls: 'bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-300' },
-}
-
-function scoreBadgeClass(score: number): string {
-  if (score >= 80) return 'bg-emerald-600 text-white'
-  if (score >= 65) return 'bg-amber-500 text-white'
-  return 'bg-slate-400 text-white dark:bg-slate-700'
 }
 
 /**
@@ -90,6 +95,7 @@ export default function ResumeMatchPanel({
   platform,
   isLoggedIn = false,
   isDelivering = false,
+  boss,
   onDeliveryStateChange,
 }: ResumeMatchPanelProps) {
   const [profile, setProfile] = useState<MatchProfile>({
@@ -111,10 +117,13 @@ export default function ResumeMatchPanel({
   const [loadingCandidates, setLoadingCandidates] = useState(false)
   const [candidateFilter, setCandidateFilter] = useState<'all' | 'matched' | 'undelivered'>('matched')
   const [showPreview, setShowPreview] = useState(false)
-  const [selectedIds, setSelectedIds] = useState<number[]>([])
+  const [minimum, setMinimum] = useState<number | null>(null)
+  const [selected, setSelected] = useState(new Map<number, CandidateItem>())
+  const [reviewing, setReviewing] = useState<CandidateItem[] | null>(null)
   const [scanning, setScanning] = useState(false)
   const [deliveringSelected, setDeliveringSelected] = useState(false)
-  const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
+  const [notice, setNotice] = useState<{ text: string; error?: boolean; startedAfter?: number } | null>(null)
+  const finishedAt = boss?.lastRun?.finishedAt ?? 0
 
   const loadGlobalSummary = useCallback(async () => {
     try {
@@ -125,7 +134,7 @@ export default function ResumeMatchPanel({
       if (profRes.ok) {
         const pj = await profRes.json()
         if (pj?.success && pj.data) {
-          setProfile(pj.data)
+          setProfile({ ...pj.data, versions: Array.isArray(pj.data.versions) ? pj.data.versions : [] })
         }
       }
       if (schedRes.ok) {
@@ -135,7 +144,7 @@ export default function ResumeMatchPanel({
         }
       }
     } catch {
-      // ignore initial load error
+      setNotice({ text: '未能读取全局策略摘要，请刷新核实。', error: true })
     }
   }, [])
 
@@ -146,10 +155,9 @@ export default function ResumeMatchPanel({
     const { signal } = controller
     setLoadingCandidates(true)
     try {
-      const params = new URLSearchParams({ platform, size: '25' })
+      const params = new URLSearchParams({ platform, size: '25', review: 'true' })
       if (candidateFilter === 'matched') {
         params.set('decision', 'PENDING')
-        params.set('minScore', String(profile.minScore || 70))
       } else if (candidateFilter === 'undelivered') {
         params.set('onlyUndelivered', 'true')
       }
@@ -161,18 +169,19 @@ export default function ResumeMatchPanel({
       const items: CandidateItem[] = json.items
       setCandidates(items)
       setTotal(json.total)
-      const ids = new Set(items.filter(canSelectCandidate).map(item => item.id))
-      setSelectedIds(prev => prev.filter(id => ids.has(id)))
+      setNotice(prev => prev?.startedAfter != null && prev.startedAfter !== finishedAt ? null : prev)
+      setMinimum(currentMinimum(json.minScore))
     } catch {
       if (signal.aborted) return
       setCandidates([])
-      setSelectedIds([])
+      setMinimum(null)
+      setSelected(new Map())
       setTotal(0)
       setNotice({ text: '读取候选预览失败，请刷新后重试。', error: true })
     } finally {
       if (!signal.aborted) setLoadingCandidates(false)
     }
-  }, [platform, candidateFilter, profile.minScore])
+  }, [platform, candidateFilter, finishedAt])
 
   useEffect(() => {
     void loadGlobalSummary()
@@ -180,7 +189,12 @@ export default function ResumeMatchPanel({
 
   useEffect(() => {
     void loadCandidates()
-    return () => request.current?.abort()
+    const refresh = () => void loadCandidates()
+    window.addEventListener('focus', refresh)
+    return () => {
+      request.current?.abort()
+      window.removeEventListener('focus', refresh)
+    }
   }, [loadCandidates])
 
   useEffect(() => {
@@ -205,6 +219,7 @@ export default function ResumeMatchPanel({
       if (res.ok && json?.success) {
         setShowPreview(true)
         setNotice({
+          startedAfter: finishedAt,
           text: json.message || `已开始 ${PLATFORM_LABELS[platform]} 抓岗与 AI 打分（仅预览不投递），下方列表每 5 秒自动刷新。`,
         })
         onDeliveryStateChange?.()
@@ -219,22 +234,24 @@ export default function ResumeMatchPanel({
   }
 
   const handleDeliverSelected = async () => {
-    if (selectedIds.length === 0) return
+    if (!canConfirm || !reviewing) return
+    setReviewing(null)
     setDeliveringSelected(true)
     setNotice(null)
     try {
       const res = await fetch(`${API_BASE}/api/${platform}/deliver-selected`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ candidateIds: selectedIds }),
+        body: JSON.stringify(deliveryRequest(reviewing)),
       })
       const json = await res.json()
       if (res.ok && json?.success) {
-        setNotice({ text: json.message || `已启动精准投递选中的 ${selectedIds.length} 个岗位。` })
-        setSelectedIds([])
+        setNotice({ text: json.message || `已受理 ${reviewing.length} 个岗位，请在原平台核实结果。`, startedAfter: finishedAt })
+        setSelected(new Map())
         onDeliveryStateChange?.()
       } else {
         setNotice({ text: json?.message || '精准投递启动失败', error: true })
+        if (res.status === 409) { setSelected(new Map()); void loadCandidates() }
       }
     } catch {
       setNotice({ text: '精准投递启动失败，请检查服务。', error: true })
@@ -274,7 +291,7 @@ export default function ResumeMatchPanel({
         setLoadingCandidates(false)
         setCandidates([])
         setTotal(0)
-        setSelectedIds([])
+        setSelected(new Map())
         setNotice({ text: `已清空 ${PLATFORM_LABELS[platform]} 候选预览记录。` })
       }
     } catch {
@@ -282,15 +299,22 @@ export default function ResumeMatchPanel({
     }
   }
 
-  const selectableCandidates = candidates.filter(canSelectCandidate)
+  const selectableCandidates = candidates.filter(item => item.platform === platform && canReviewCandidate(item, minimum))
+  const selection = selectableCandidates.filter(item => selected.has(item.id))
+  const stale = selection.length !== selected.size || selection.some(item => !sameSelection(item, selected.get(item.id)))
 
-  const toggleSelect = (id: number) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  const toggleSelect = (item: CandidateItem) => {
+    setSelected(prev => {
+      const next = new Map(prev)
+      if (next.has(item.id)) next.delete(item.id)
+      else next.set(item.id, item)
+      return next
+    })
   }
 
   const selectAllMatched = () => {
-    const ids = selectableCandidates.filter((c) => c.score >= profile.minScore).map((c) => c.id)
-    setSelectedIds(ids)
+    if (stale) return
+    setSelected(new Map(selectableCandidates.map(c => [c.id, c])))
   }
 
   const activeResumeLabel =
@@ -298,10 +322,41 @@ export default function ResumeMatchPanel({
     (profile.versions.length > 0 ? profile.versions[0].label : 'AI 简历简介')
 
   const isRecovery = profile.pacePreset === 'recovery'
+  const busy = !isLoggedIn || isDelivering || scanning || deliveringSelected || !!boss?.dirty
+  const paused = !!boss?.debugging || !!bossBlock(boss?.quota)
+  const canDeliver = !busy && !paused && !loadingCandidates && !stale && selected.size > 0
+  const canConfirm = canDeliver && reviewing?.length === selection.length &&
+    reviewing.every(item => sameSelection(item, selected.get(item.id)))
 
   return (
     <Card className="border-primary/20 bg-card/95 shadow-sm">
+      {reviewing && <DeliveryReviewDialog items={reviewing} disabled={!canConfirm}
+        onCancel={() => setReviewing(null)} onConfirm={() => void handleDeliverSelected()} />}
       <CardContent className="space-y-3 pt-4 pb-4">
+        {boss && <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold">本次运行</h2>
+            <div className="flex items-center gap-2 text-xs">
+              <span className={isLoggedIn ? 'text-primary' : 'text-amber-800 dark:text-amber-300'}>
+                {isDelivering ? '任务运行中' : isLoggedIn ? 'BOSS 已登录' : '等待登录'}
+              </span>
+              <Button size="sm" variant="ghost" type="button" onClick={boss.refresh}><RefreshCw aria-hidden className="mr-1 size-3.5" />刷新余量</Button>
+            </div>
+          </div>
+          <BossCapacity quota={boss.quota} reserve={profile.previewReserve} />
+          <Link className="text-xs text-primary hover:underline" href="/candidates?platform=boss#reserve" prefetch={false}>调整预览预留次数</Link>
+          <div className="grid gap-2 text-xs leading-5 sm:grid-cols-3">
+            {[
+              ['抓岗预览', `每个关键词最多查看 ${Math.min(20, boss.quota?.maxCardsPerKeyword ?? 20)} 条详情，打分但不发消息。`],
+              ['自动投递', '按已保存的条件筛选并发起沟通，不会重投预览列表。'],
+              ['勾选投递', '只处理下方勾选的岗位，逐一核实后联系。'],
+            ].map(([name, text]) => <div key={name} className="rounded-lg bg-muted/60 px-3 py-2">
+              <strong className="text-foreground">{name}</strong><p className="text-muted-foreground">{text}</p>
+            </div>)}
+          </div>
+          {boss.dirty && <p role="status" className="text-xs font-medium text-amber-800 dark:text-amber-300">配置尚未保存。先保存，再按新条件启动。</p>}
+          {boss.debugging && <p className="text-xs text-amber-800 dark:text-amber-300">调试模式只允许预览。要发起沟通，请在「投递行为」中关闭并保存。</p>}
+        </>}
         {/* 第 1 行：四平台共享全局策略摘要（只读展示，唯一编辑入口收口到 /#channels） */}
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/35 px-3 py-2 text-xs">
           <div className="flex flex-wrap items-center gap-2">
@@ -314,7 +369,7 @@ export default function ResumeMatchPanel({
               简历：{activeResumeLabel}
             </span>
             <span className="rounded-full border bg-background px-2 py-0.5 text-[11px] font-medium text-primary">
-              AI 门槛 ≥ {profile.minScore} 分
+              AI 门槛 ≥ {minimum ?? '—'} 分
             </span>
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
@@ -354,12 +409,18 @@ export default function ResumeMatchPanel({
             <Button
               type="button"
               size="sm"
-              disabled={!isLoggedIn || isDelivering || scanning}
+              disabled={busy || !!bossBlock(boss?.quota, true, profile.previewReserve)}
+              variant={boss ? 'outline' : 'default'}
               onClick={handleStartPlatformScan}
             >
               <Filter className="mr-1.5 h-3.5 w-3.5" />
-              {scanning ? '正在启动抓岗打分…' : `先抓 ${PLATFORM_LABELS[platform]} JD 并 AI 打分（不投递）`}
+              {scanning ? '正在启动抓岗打分…' : boss ? '抓岗预览（不投递）' : `先抓 ${PLATFORM_LABELS[platform]} JD 并 AI 打分（不投递）`}
             </Button>
+            {boss && (isDelivering
+              ? <Button type="button" size="sm" variant="destructive" onClick={boss.stop}>停止投递</Button>
+              : <Button type="button" size="sm" onClick={boss.start} disabled={busy || paused}>
+                  <Send className="mr-1.5 size-3.5" aria-hidden />开始自动投递
+                </Button>)}
             <Link
               href={`/candidates?platform=${platform}`}
               prefetch={false}
@@ -380,13 +441,15 @@ export default function ResumeMatchPanel({
               if (next) void loadCandidates()
             }}
           >
-            {showPreview ? '收起本平台候选预览' : `快速预览本平台候选 (${candidates.length}/${total})`}
+            {showPreview ? '收起本平台候选预览' : boss ? `勾选投递 · 查看候选 (${candidates.length}/${total})` : `快速预览本平台候选 (${candidates.length}/${total})`}
             {showPreview ? <ChevronUp className="ml-1 h-3.5 w-3.5" /> : <ChevronDown className="ml-1 h-3.5 w-3.5" />}
           </Button>
         </div>
 
+        {boss && <BossLastRun report={boss.lastRun} />}
         {notice && (
           <div
+            role={notice.error ? 'alert' : 'status'}
             className={`rounded-md border px-3 py-2 text-xs ${
               notice.error
                 ? 'border-destructive/20 bg-destructive/10 text-destructive'
@@ -406,14 +469,14 @@ export default function ResumeMatchPanel({
                   <button
                     key={f}
                     type="button"
-                    onClick={() => { if (f !== candidateFilter) { setSelectedIds([]); setCandidates([]); setCandidateFilter(f) } }}
+                    onClick={() => { if (f !== candidateFilter) { setSelected(new Map()); setCandidates([]); setCandidateFilter(f) } }}
                     className={`rounded-md border px-2.5 py-1 transition ${
                       candidateFilter === f
                         ? 'border-primary bg-primary/10 font-medium text-primary'
                         : 'border-border text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    {f === 'matched' ? `仅达标 (≥${profile.minScore}分)` : f === 'undelivered' ? '仅未投递' : '全部记录'}
+                    {f === 'matched' ? `仅达标 (≥${minimum ?? '—'}分)` : f === 'undelivered' ? '仅未投递' : '全部记录'}
                   </button>
                 ))}
                 <Button type="button" size="sm" variant="ghost" onClick={() => void loadCandidates()}>
@@ -427,31 +490,39 @@ export default function ResumeMatchPanel({
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                <Button type="button" size="sm" variant="outline" onClick={selectAllMatched}>
+                <Button type="button" size="sm" variant="outline" onClick={selectAllMatched}
+                  disabled={loadingCandidates || deliveringSelected || stale || !selectableCandidates.length}>
                   全选达标未投
                 </Button>
+                {selected.size > 0 && <Button type="button" size="sm" variant="ghost" disabled={deliveringSelected}
+                  onClick={() => setSelected(new Map())}>取消勾选</Button>}
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!isLoggedIn || isDelivering || deliveringSelected || selectedIds.length === 0}
-                  onClick={handleDeliverSelected}
+                  disabled={!canDeliver}
+                  onClick={() => setReviewing(selection)}
                 >
                   <Send className="mr-1 h-3.5 w-3.5" />
-                  精准投递已选 ({selectedIds.length})
+                  精准投递已选 ({selected.size})
                 </Button>
               </div>
             </div>
 
+            {!loadingCandidates && minimum === null && <p role="status" className="text-xs">未能核实当前门槛，定向操作已暂停，请刷新。</p>}
+            {!loadingCandidates && stale && <p role="status" className="text-xs text-amber-800 dark:text-amber-300">
+              所选岗位、门槛或材料已变化。本批未启动，请取消勾选后重新核对。
+            </p>}
             {candidates.length === 0 ? (
               <div className="rounded-lg border border-dashed p-5 text-center text-xs text-muted-foreground">
-                暂无 {PLATFORM_LABELS[platform]} 候选打分记录。点击上方「先抓 JD 并 AI 打分（不投递）」即可先筛后投。
+                当前筛选下没有岗位。可切换筛选，或使用上方「{boss ? '抓岗预览（不投递）' : `先抓 ${PLATFORM_LABELS[platform]} JD 并 AI 打分（不投递）`}」。
               </div>
             ) : (
               <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
                 {candidates.map((item) => {
                   const badge = DECISION_LABELS[item.decision] || { text: unscoredLabels[item.decision] || item.decision, cls: 'bg-muted text-muted-foreground' }
-                  const canSelect = canSelectCandidate(item)
-                  const checked = selectedIds.includes(item.id)
+                  const canSelect = selectableCandidates.includes(item)
+                  const checked = selected.has(item.id)
+                  const issue = matchIssue(item, minimum)
                   return (
                     <div
                       key={item.id}
@@ -460,21 +531,25 @@ export default function ResumeMatchPanel({
                       }`}
                     >
                       <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="flex items-start gap-2.5">
+                        <div className="flex min-w-0 items-start gap-2.5 [overflow-wrap:anywhere]">
                           {canSelect && (
                             <input
                               type="checkbox"
                               checked={checked}
-                              onChange={() => toggleSelect(item.id)}
+                              disabled={deliveringSelected || loadingCandidates}
+                              aria-label={`选择 ${item.companyName} · ${item.jobName}`}
+                              onChange={() => toggleSelect(item)}
                               className="mt-1 h-4 w-4 cursor-pointer accent-primary"
                             />
                           )}
                           <div>
                             <div className="flex flex-wrap items-center gap-2">
-                              <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${scoreBadgeClass(item.score)}`}>
+                              <span className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${canSelect ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
                                 {scoreLabel(item)}
                               </span>
-                              <span className={`rounded px-1.5 py-0.5 text-[11px] ${badge.cls}`}>{badge.text}</span>
+                              <span className={`rounded px-1.5 py-0.5 text-[11px] ${issue ? 'bg-muted text-muted-foreground' : badge.cls}`}>
+                                {issue || badge.text}
+                              </span>
                               <span className="text-muted-foreground">{jdLabel(item)}</span>
                               {item.resumeLabel && (
                                 <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[11px] text-primary">
@@ -494,6 +569,9 @@ export default function ResumeMatchPanel({
                               {item.location ? ` · ${item.location}` : ''}
                               {item.keyword ? ` · 词：${item.keyword}` : ''}
                             </div>
+                            <BossSignals item={item} />
+                            {item.deliveryReview?.blockedReason && !isClosedCandidate(item) &&
+                              <p className="text-amber-800 dark:text-amber-300">暂停定向操作：{item.deliveryReview.blockedReason}</p>}
                             {item.matchedEvidence && (
                               <p className="mt-1 text-emerald-700 dark:text-emerald-400">匹配证据：{item.matchedEvidence}</p>
                             )}

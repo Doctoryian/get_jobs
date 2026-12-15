@@ -1,5 +1,6 @@
 package com.getjobs.worker.service;
 
+import com.getjobs.application.controller.BossController;
 import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.service.ConfigService;
 import com.getjobs.application.service.NotificationService;
@@ -18,7 +19,10 @@ import org.springframework.beans.factory.ObjectProvider;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -26,6 +30,72 @@ import static org.mockito.ArgumentMatchers.*;
 import static org.mockito.Mockito.*;
 
 class WorkerServiceLifecycleAuditTest {
+
+    @Test void directBossStartReservesBeforeReplyAndStopCannotBeLostBeforeDispatch() {
+        var browser = mock(PlaywrightManager.class);
+        var pool = mock(ResumeMatchService.class);
+        var notify = mock(NotificationService.class);
+        var service = new BossJobService(browser, mock(ConfigService.class), notify, pool, null, new JobStartGate());
+        var api = new BossController(service, browser, null, pool);
+        when(browser.isLoggedIn("boss")).thenReturn(true);
+        var job = new JobMatchCandidateEntity();
+        job.setId(23L);
+        job.setPlatform("boss");
+        job.setDelivered(0);
+        job.setGreetingDraft("已审核");
+        job.setJobUrl("https://www.zhipin.com/job_detail/fixture-23.html");
+        job.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("a".repeat(64), "已审核", null, null, 0, null, null));
+        when(pool.findCandidatesByIds(List.of(23L))).thenReturn(List.of(job));
+        var pending = new ArrayList<Runnable>();
+        try (var async = mockStatic(CompletableFuture.class)) {
+            async.when(() -> CompletableFuture.runAsync(any(Runnable.class))).thenAnswer(invocation -> {
+                pending.add(invocation.getArgument(0));
+                return new CompletableFuture<Void>();
+            });
+            for (var action : List.of("auto", "scan", "selected", "execute")) {
+                var response = switch (action) {
+                    case "scan" -> api.scanBossCandidates(null);
+                    case "selected" -> api.deliverSelectedBoss(Map.of("candidateIds", List.of(23L),
+                            "expectedGreetings", Map.of("23", "已审核"), "expectedReviews", Map.of("23", "a".repeat(64))));
+                    case "execute" -> api.executeBoss();
+                    default -> api.startBoss();
+                };
+                assertTrue(response.getStatusCode().is2xxSuccessful());
+                assertTrue(service.isRunning(), action);
+                assertTrue(api.startBoss().getStatusCode().is4xxClientError());
+                assertTrue(api.stopBoss().getStatusCode().is2xxSuccessful());
+                assertEquals(1, pending.size());
+                pending.removeFirst().run();
+                assertFalse(service.isRunning());
+                assertEquals(0, service.lastRun().initiated());
+                assertTrue(service.lastRun().stopReason().contains("停止"));
+            }
+            async.when(() -> CompletableFuture.runAsync(any(Runnable.class))).thenThrow(new RejectedExecutionException());
+            assertTrue(api.startBoss().getStatusCode().is5xxServerError());
+            assertFalse(service.isRunning(), "派发失败也应释放占位");
+        }
+        verify(browser, never()).ensureReady();
+        verifyNoInteractions(notify);
+    }
+
+    @Test void bossLimitIsReportedBeforeBrowserStartsAndNeverAsSuccess() {
+        var browser = mock(PlaywrightManager.class);
+        var pool = mock(ResumeMatchService.class);
+        var notify = mock(NotificationService.class);
+        var worker = new BossJobService(browser, mock(ConfigService.class), notify, pool, null, new JobStartGate());
+        when(pool.bossStartBlock(anyBoolean())).thenReturn("最近一小时详情额度已用完");
+        var events = new ArrayList<JobProgressMessage>();
+        assertEquals(0, worker.executeDeliveryWithOptions(true, null, 20, events::add));
+        assertEquals(0, worker.executeSelectedDelivery(List.of(new JobMatchCandidateEntity()), events::add));
+        assertEquals(2, events.size());
+        assertTrue(events.stream().allMatch(e -> "warning".equals(e.getType()) && e.getMessage().contains("详情额度")));
+        assertFalse(worker.isRunning());
+        verifyNoInteractions(browser, notify);
+        var report = (com.getjobs.worker.boss.Boss.RunReport) worker.getStatus().get("lastRun");
+        assertEquals("selected", report.mode());
+        assertEquals(0, report.initiated());
+        assertTrue(report.summary().contains("详情额度"));
+    }
 
     @SuppressWarnings("unchecked")
     private static <T> ObjectProvider<T> providerOf(T instance) {
@@ -164,5 +234,79 @@ class WorkerServiceLifecycleAuditTest {
         verify(rms51, never()).incrementTodayDeliveredCount(2);
         verify(rmsz).incrementTodayDeliveredCount(1);
         verify(notifyz).onTaskFinish(eq("zhilian"), eq(1), anyString());
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.CsvSource({
+            "51job,https://jobs.51job.com/shanghai/123.html",
+            "liepin,https://www.liepin.com/job/123.shtml",
+            "zhilian,https://www.zhaopin.com/jobdetail/abc123.htm"
+    })
+    void selectedWorkerRechecksQueueRedirectStopAndLastMomentChanges(String platform, String url) {
+        for (String scenario : List.of("stale", "redirect", "changed", "stop", "valid", "stale-second")) {
+            var job = new JobMatchCandidateEntity();
+            job.setId(32L);
+            job.setPlatform(platform);
+            job.setCompanyName("合成单位");
+            job.setJobName("合成岗位");
+            job.setJobUrl(url);
+            job.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("a".repeat(64), null, null, null, 0, null, null));
+            var pool = mock(ResumeMatchService.class);
+            var guard = spy(com.getjobs.worker.common.DeliverySafetyGuard.fromPreset("balanced", 1));
+            doNothing().when(guard).humanPacedWaitAndMaybeBreak(any(), any());
+            var second = new JobMatchCandidateEntity();
+            second.setId(33L);
+            second.setPlatform(platform);
+            second.setJobUrl(url.replace("123", "234"));
+            second.setDeliveryReview(job.getDeliveryReview());
+            var batch = scenario.equals("stale-second") ? List.of(job, second) : List.of(job);
+            when(pool.findCandidatesByIds(List.of(32L, 33L))).thenReturn(List.of(job));
+            when(pool.createSafetyGuard(batch.size())).thenReturn(guard);
+            when(pool.isSelectionCurrent(job)).thenReturn(!scenario.equals("stale"), !scenario.equals("changed"));
+            when(pool.markCandidateAction(job)).thenReturn(true);
+            var listing = mock(Page.class);
+            var context = mock(com.microsoft.playwright.BrowserContext.class);
+            var detail = mock(Page.class);
+            var action = mock(com.microsoft.playwright.Locator.class);
+            when(listing.context()).thenReturn(context);
+            when(context.newPage()).thenReturn(detail);
+            when(detail.url()).thenReturn(scenario.equals("redirect") ? url.replace("123", "567") : url + "?from=test");
+            when(detail.locator(anyString())).thenReturn(action);
+            when(action.first()).thenReturn(action);
+            when(action.count()).thenReturn(1);
+            var cancelled = new AtomicBoolean();
+            when(action.isVisible()).thenAnswer(call -> {
+                cancelled.set(scenario.equals("stop"));
+                return true;
+            });
+            Object worker = switch (platform) {
+                case "51job" -> new Job51(null);
+                case "liepin" -> new Liepin();
+                default -> new ZhiLian(null);
+            };
+            org.springframework.test.util.ReflectionTestUtils.setField(worker, "page", listing);
+            org.springframework.test.util.ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
+            org.springframework.test.util.ReflectionTestUtils.setField(worker, "shouldStopCallback",
+                    (java.util.function.Supplier<Boolean>) cancelled::get);
+            int expected = "valid".equals(scenario) ? 1 : 0;
+            try (var pacer = mockStatic(com.getjobs.worker.common.HumanBehaviorPacer.class);
+                 var wait = mockStatic(com.getjobs.worker.utils.PlaywrightUtil.class)) {
+                int actual = switch (worker) {
+                    case Job51 jobs -> jobs.deliverCandidates(batch);
+                    case Liepin jobs -> jobs.deliverCandidates(batch);
+                    case ZhiLian jobs -> jobs.deliverCandidates(batch);
+                    default -> throw new AssertionError(platform);
+                };
+                assertEquals(expected, actual, scenario);
+                if (expected == 1) {
+                    pacer.verify(() -> com.getjobs.worker.common.HumanBehaviorPacer.dwellOnJobCard(
+                            eq(detail), anyString(), anyInt(), any(), any()));
+                    wait.verify(() -> com.getjobs.worker.utils.PlaywrightUtil.sleep(2));
+                }
+            }
+            verify(action, times(expected)).click();
+            verify(pool, times(expected)).markCandidateAction(job);
+            verify(context, times(scenario.startsWith("stale") ? 0 : 1)).newPage();
+        }
     }
 }

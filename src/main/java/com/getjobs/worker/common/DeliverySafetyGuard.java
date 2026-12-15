@@ -289,7 +289,9 @@ public class DeliverySafetyGuard {
         if (supplier != null) {
             try {
                 externalHourly = Math.max(0, supplier.getAsInt());
-            } catch (Exception ignored) {}
+            } catch (RuntimeException error) {
+                return new CheckResult(Decision.STOP_CARD_CLICK_LIMIT, "无法读取详情额度，请检查本机存储后重试");
+            }
         }
         int effectiveHourly = Math.max(localHourly, externalHourly);
         if (effectiveHourly >= maxCardClicksPerHour) {
@@ -310,11 +312,7 @@ public class DeliverySafetyGuard {
         hourlyCardClickWindow.addLast(nowMillis);
         runCardClicks++;
         Runnable recorder = this.externalCardClickRecorder;
-        if (recorder != null) {
-            try {
-                recorder.run();
-            } catch (Exception ignored) {}
-        }
+        if (recorder != null) recorder.run();
     }
 
     public synchronized void recordCardClickSuccess() {

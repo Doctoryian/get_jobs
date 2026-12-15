@@ -220,7 +220,7 @@ function SettingsPanel({ tab, state }: { tab: SettingsTab; state: ReturnType<typ
               <ReleaseLink page={snapshot.releasePage}>前往 GitHub 下载</ReleaseLink>
             )}
           </div>
-          <p className="ws-muted">试用版不会自动下载或安装。查看发行说明后，可自行下载并运行 Windows 安装包。</p>
+          <p className="ws-muted">便携版只提醒，不会自动下载或安装。请在发行说明中核对是否提供对应的便携包；全功能安装版需另行手动更新。</p>
         </section>
         <section className="ws-panel ws-stack">
           <label className="flex min-h-11 cursor-pointer items-center gap-3 text-sm font-medium">
@@ -237,11 +237,13 @@ function SettingsPanel({ tab, state }: { tab: SettingsTab; state: ReturnType<typ
       <TabsContent value="about" className="ws-panel ws-stack">
         <div className="ws-heading"><div>
           <Briefcase aria-hidden="true" className="mb-2 size-7"/>
-          <h2>Get Job</h2><p>本机求职工作台 · Windows x64</p>
+          <h2>Get Job</h2><p>便携版 · 本机求职工作台 · Windows x64</p>
         </div></div>
         <dl className="grid gap-4 sm:grid-cols-2">
           <div><dt className="ws-muted">当前安装版本</dt><dd className="font-semibold">{version}</dd></div>
           <div><dt className="ws-muted">发行渠道</dt><dd className="font-semibold">非商业试用</dd></div>
+          <div><dt className="ws-muted">更新方式</dt><dd>可选自动提醒，手动安装</dd></div>
+          <div><dt className="ws-muted">资料位置</dt><dd className="ws-break">本机数据库：%LOCALAPPDATA%\GetJob<br />求职进度和备份来源：当前浏览器</dd></div>
         </dl>
         <div className="flex flex-wrap gap-2">
           {checkButton(true)}

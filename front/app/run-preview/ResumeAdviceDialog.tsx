@@ -4,6 +4,7 @@ import { useRef, useState } from 'react'
 import { AreaField, Checkbox, Dialog, Message, SelectField, TextField, errorText } from '@/app/workspace/ui'
 import { Button } from '@/components/ui/button'
 import type { Job } from '@/lib/workspace'
+import { movementDetails } from '@/lib/resume-attachment'
 
 export type ConfirmedReference = { sourceId: string; versionId: string; label: string; createdAt: number }
 type TargetJob = Pick<Job, 'id' | 'title' | 'company' | 'skills' | 'description'>
@@ -61,6 +62,9 @@ export function ResumeAdviceDialog({ base, jobs, submit, onClose, onSaved, onUse
     const input = { sourceId: base.sourceId, versionId: base.versionId, requirements }
     try {
       const proposal = await submit<Proposal>('/resume-advice/preview', input)
+      if (proposal.changes.some(change => !movementDetails(change.field, change.before, change.after).length)) {
+        throw new Error('无法把调整后的内容逐项对应到底稿，未采用本次建议。')
+      }
       setReview({ input, proposal })
     } catch (cause) {
       setError(errorText(cause))
@@ -164,6 +168,16 @@ export function ResumeAdviceDialog({ base, jobs, submit, onClose, onSaved, onUse
                   <div className="min-w-0"><strong>原顺序</strong><p className="ws-muted whitespace-pre-wrap break-words">{change.before}</p></div>
                   <div className="min-w-0"><strong>建议顺序</strong><p className="whitespace-pre-wrap break-words">{change.after}</p></div>
                 </div>
+                <details className="ws-disclosure">
+                  <summary>核对每项来自底稿的哪一处</summary>
+                  <ol className="ws-stack pt-2">
+                    {movementDetails(change.field, change.before, change.after).map(({ from, to, text }) =>
+                      <li key={to} className="min-w-0">
+                        <span className="ws-pill">{from === to ? `第 ${from} 项未移动` : `底稿第 ${from} 项 → 新版第 ${to} 项`}</span>
+                        <p className="ws-pre ws-break">{text}</p>
+                      </li>)}
+                  </ol>
+                </details>
               </div>)}
               <TextField label="新版本名称" value={label} maxLength={64} disabled={!!busy} onChange={event => {
                 setLabel(event.target.value)

@@ -1,6 +1,7 @@
 package com.getjobs.worker.service;
 
 import com.getjobs.application.entity.JobMatchCandidateEntity;
+import com.getjobs.application.service.CandidateRadar;
 import com.getjobs.application.service.ConfigService;
 import com.getjobs.application.service.NotificationService;
 import com.getjobs.worker.boss.Boss;
@@ -14,7 +15,9 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
@@ -61,184 +64,154 @@ public class BossJobService implements JobPlatformService {
             Consumer<JobProgressMessage> progressCallback,
             BooleanSupplier cancelled
     ) {
-        if (!jobStartGate.tryStart(running)) {
-            progressCallback.accept(JobProgressMessage.warning(PLATFORM, jobStartGate.isClosed() ? "工作台正在退出" : "任务已在运行中"));
+        return run(scanOnly, maxPerRun, scanMaxPerKeyword, null, progressCallback, cancelled);
+    }
+
+    @Override
+    public int executeSelectedDelivery(List<JobMatchCandidateEntity> candidates,
+                                       Consumer<JobProgressMessage> callback, BooleanSupplier cancelled) {
+        if (candidates == null || candidates.isEmpty()) {
+            callback.accept(JobProgressMessage.warning(PLATFORM, "未选择可投递岗位"));
             return 0;
         }
-        final long currentRunId = runSequence.incrementAndGet();
+        return run(false, null, null, candidates, callback, cancelled);
+    }
+
+    private volatile Boss.RunReport lastRun;
+
+    public Boss.RunReport lastRun() {
+        return lastRun;
+    }
+
+    public String startBlock(boolean scanOnly) {
+        String block = resumeMatchService.bossStartBlock(scanOnly);
+        if (block != null || scanOnly) return block;
+        BossConfig config = configService.getBossConfig();
+        return config != null && Boolean.TRUE.equals(config.getDebugger()) ? "调试模式不发送，请关闭调试后再投递" : null;
+    }
+
+    private synchronized long reserve() {
+        if (!jobStartGate.tryStart(running)) return 0;
         shouldStop = false;
-        BooleanSupplier stopped = () -> cancelled.getAsBoolean() || shouldStop() || runSequence.get() != currentRunId;
         runningSince = System.currentTimeMillis();
-        boolean monitoringPaused = false;
-        int countResult = 0;
+        return runSequence.incrementAndGet();
+    }
 
+    private synchronized void release(long id) {
+        if (runSequence.get() != id) return;
+        shouldStop = false;
+        runningSince = 0L;
+        running.set(false);
+    }
+
+    /** 单平台入口先占位再返回受理，避免线程还未启动时收不到停止指令。 */
+    public boolean startAsync(boolean scanOnly, Integer scanLimit, List<JobMatchCandidateEntity> selection,
+                              Consumer<JobProgressMessage> callback) {
+        if (selection != null && (selection.isEmpty() || scanOnly)) throw new IllegalArgumentException("勾选任务无效");
+        long id = reserve();
+        if (id == 0) return false;
         try {
-            if (stopped.getAsBoolean()) return 0;
-            progressCallback.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
-            playwrightManager.ensureReady();
-
-            Page page = playwrightManager.getBossPage();
-            if (page == null) {
-                progressCallback.accept(JobProgressMessage.error(PLATFORM, "Boss页面未初始化"));
-                return 0;
-            }
-
-            if (!playwrightManager.isLoggedIn(PLATFORM)) {
-                progressCallback.accept(JobProgressMessage.error(PLATFORM, "请先登录Boss直聘"));
-                return 0;
-            }
-
-            playwrightManager.pauseBossMonitoring();
-            monitoringPaused = true;
-
-            if (!scanOnly) {
-                notificationService.onTaskStart(PLATFORM);
-            }
-
-            BossConfig config = configService.getBossConfig();
-            progressCallback.accept(JobProgressMessage.info(PLATFORM, "配置加载成功"));
-            progressCallback.accept(JobProgressMessage.info(PLATFORM,
-                    scanOnly ? "开始抓岗并 AI 匹配打分（不发起聊天）..." : "开始投递任务..."));
-
-            Boss.ProgressCallback bossCallback = (message, current, total) -> {
-                if (current != null && total != null) {
-                    progressCallback.accept(JobProgressMessage.progress(PLATFORM, message, current, total));
-                } else {
-                    progressCallback.accept(JobProgressMessage.info(PLATFORM, message));
-                }
-                if (!scanOnly) {
-                    notificationService.onProgress(PLATFORM, message, current, total);
-                }
-            };
-
-            Boss boss = bossProvider.getObject();
-            boss.setPage(page);
-            boss.setConfig(config);
-            boss.setScanOnlyMode(scanOnly);
-            boss.setScanMaxJobsPerKeyword(scanMaxPerKeyword);
-            boss.setMaxPerRunOverride(maxPerRun);
-            boss.setProgressCallback(bossCallback);
-            boss.setShouldStopCallback(stopped::getAsBoolean);
-            boss.prepare();
-
-            countResult = playwrightManager.callOnPlaywright(() -> stopped.getAsBoolean() ? 0 : boss.execute());
-
-            if (scanOnly) {
-                progressCallback.accept(JobProgressMessage.success(PLATFORM,
-                        String.format("抓岗打分完成，共发现 %d 个达标岗位（未发送打招呼，可在下方预览勾选）", countResult)));
-            } else {
-                if (countResult > 0) {
-                    resumeMatchService.incrementTodayDeliveredCount(countResult);
-                }
-                progressCallback.accept(JobProgressMessage.success(PLATFORM,
-                        String.format("投递任务完成，共发起%d个聊天", countResult)));
-                notificationService.onTaskFinish(PLATFORM, countResult, "任务正常结束");
-            }
-            return countResult;
-        } catch (Exception e) {
-            log.error("Boss任务执行失败", e);
-            progressCallback.accept(JobProgressMessage.error(PLATFORM, "执行失败: " + e.getMessage()));
-            if (!scanOnly) {
-                notificationService.onTaskFinish(PLATFORM, notificationService.deliveredTotal(),
-                        "任务异常中断：" + e.getMessage());
-            }
-            return countResult;
-        } finally {
-            if (runSequence.get() == currentRunId) {
-                shouldStop = false;
-                runningSince = 0L;
-                running.set(false);
-            }
-            if (monitoringPaused) {
-                try {
-                    playwrightManager.resumeBossMonitoring();
-                } catch (Exception ignored) {}
-            }
+            CompletableFuture.runAsync(() -> runReserved(id, scanOnly, null, scanLimit, selection, callback, () -> false))
+                    .exceptionally(failure -> {
+                        log.error("BOSS 任务回调异常：{}", failure.getClass().getSimpleName());
+                        return null;
+                    });
+            return true;
+        } catch (RuntimeException | Error failure) {
+            release(id);
+            throw failure;
         }
     }
 
-    /**
-     * 精准投递用户在候选预览列表中勾选的高分 Boss 岗位。
-     */
-    @Override
-    public int executeSelectedDelivery(
-            java.util.List<JobMatchCandidateEntity> candidates,
-            Consumer<JobProgressMessage> progressCallback,
-            BooleanSupplier cancelled
-    ) {
-        if (candidates == null || candidates.isEmpty()) {
-            progressCallback.accept(JobProgressMessage.warning(PLATFORM, "未选择可投递岗位"));
+    private int run(boolean scanOnly, Integer maxPerRun, Integer scanMaxPerKeyword,
+                    List<JobMatchCandidateEntity> candidates,
+                    Consumer<JobProgressMessage> callback, BooleanSupplier cancelled) {
+        long id = reserve();
+        if (id == 0) {
+            callback.accept(JobProgressMessage.warning(PLATFORM, jobStartGate.isClosed() ? "工作台正在退出" : "任务已在运行中"));
             return 0;
         }
-        if (!jobStartGate.tryStart(running)) {
-            progressCallback.accept(JobProgressMessage.warning(PLATFORM, jobStartGate.isClosed() ? "工作台正在退出" : "任务已在运行中"));
-            return 0;
-        }
-        final long currentRunId = runSequence.incrementAndGet();
-        shouldStop = false;
-        BooleanSupplier stopped = () -> cancelled.getAsBoolean() || shouldStop() || runSequence.get() != currentRunId;
-        runningSince = System.currentTimeMillis();
-        boolean monitoringPaused = false;
-        int deliveredCount = 0;
+        return runReserved(id, scanOnly, maxPerRun, scanMaxPerKeyword, candidates, callback, cancelled);
+    }
 
+    private int runReserved(long currentRunId, boolean scanOnly, Integer maxPerRun, Integer scanMaxPerKeyword,
+                            List<JobMatchCandidateEntity> candidates,
+                            Consumer<JobProgressMessage> callback, BooleanSupplier cancelled) {
+        String mode = scanOnly ? "scan" : candidates == null ? "auto" : "selected";
+        BooleanSupplier stopped = () -> cancelled.getAsBoolean() || shouldStop() || runSequence.get() != currentRunId;
+        boolean monitoringPaused = false;
+        Boss worker = null;
+        String interruption = null;
+        int count = 0;
         try {
             if (stopped.getAsBoolean()) return 0;
+            interruption = startBlock(scanOnly);
+            if (interruption != null) return 0;
+            callback.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensureReady();
             Page page = playwrightManager.getBossPage();
             if (page == null || !playwrightManager.isLoggedIn(PLATFORM)) {
-                progressCallback.accept(JobProgressMessage.error(PLATFORM, "请先登录Boss直聘"));
+                interruption = "请先登录 Boss 直聘";
                 return 0;
             }
+            if (stopped.getAsBoolean()) return 0;
             playwrightManager.pauseBossMonitoring();
             monitoringPaused = true;
-
-            notificationService.onTaskStart(PLATFORM);
-            BossConfig config = configService.getBossConfig();
-            Boss.ProgressCallback bossCallback = (message, current, total) -> {
-                if (current != null && total != null) {
-                    progressCallback.accept(JobProgressMessage.progress(PLATFORM, message, current, total));
-                } else {
-                    progressCallback.accept(JobProgressMessage.info(PLATFORM, message));
-                }
-                notificationService.onProgress(PLATFORM, message, current, total);
-            };
-
+            if (!scanOnly) notificationService.onTaskStart(PLATFORM);
             Boss boss = bossProvider.getObject();
+            worker = boss;
             boss.setPage(page);
-            boss.setConfig(config);
-            boss.setProgressCallback(bossCallback);
+            boss.setConfig(configService.getBossConfig());
+            boss.setScanOnlyMode(scanOnly);
+            boss.setScanMaxJobsPerKeyword(scanMaxPerKeyword);
+            boss.setMaxPerRunOverride(maxPerRun);
+            boss.setProgressCallback((message, current, total) -> {
+                callback.accept(current != null && total != null
+                        ? JobProgressMessage.progress(PLATFORM, message, current, total)
+                        : JobProgressMessage.info(PLATFORM, message));
+                if (!scanOnly) notificationService.onProgress(PLATFORM, message, current, total);
+            });
             boss.setShouldStopCallback(stopped::getAsBoolean);
             boss.prepare();
-
-            deliveredCount = playwrightManager.callOnPlaywright(() -> stopped.getAsBoolean() ? 0 : boss.deliverCandidates(candidates));
-            if (deliveredCount > 0) {
-                resumeMatchService.incrementTodayDeliveredCount(deliveredCount);
-            }
-            progressCallback.accept(JobProgressMessage.success(PLATFORM,
-                    String.format("精准投递完成，共发起 %d 个聊天", deliveredCount)));
-            notificationService.onTaskFinish(PLATFORM, deliveredCount, "精准勾选投递完成");
-            return deliveredCount;
+            count = playwrightManager.callOnPlaywright(CandidateRadar.capture(resumeMatchService, stopped,
+                    () -> candidates == null ? boss.execute() : boss.deliverCandidates(candidates)));
+            return count;
         } catch (Exception e) {
-            log.error("Boss精准投递失败", e);
-            progressCallback.accept(JobProgressMessage.error(PLATFORM, "精准投递失败: " + e.getMessage()));
-            return deliveredCount;
+            interruption = "执行中断，请核实登录、页面与操作记录后再试";
+            log.error("Boss 任务中断：{}", e.getClass().getSimpleName());
+            return worker == null || scanOnly ? 0 : worker.getResultList().size();
         } finally {
-            if (runSequence.get() == currentRunId) {
-                shouldStop = false;
-                runningSince = 0L;
-                running.set(false);
-            }
-            if (monitoringPaused) {
-                try {
-                    playwrightManager.resumeBossMonitoring();
-                } catch (Exception ignored) {}
+            try {
+                if (monitoringPaused && runSequence.get() == currentRunId) {
+                    try {
+                        playwrightManager.resumeBossMonitoring();
+                    } catch (RuntimeException failure) {
+                        log.warn("恢复 BOSS 状态监测失败：{}", failure.getClass().getSimpleName());
+                        interruption = "监测未恢复，请检查浏览器状态";
+                    }
+                }
+                if (worker == null && interruption == null && shouldStop()) interruption = "已在启动前停止";
+                if (runSequence.get() == currentRunId && (worker != null || interruption != null)) {
+                    var report = worker != null ? worker.report(mode, interruption)
+                            : new Boss.RunReport(mode, System.currentTimeMillis(), 0, 0, 0, 0, 0, 0, Map.of(), interruption);
+                    synchronized (this) {
+                        if (runSequence.get() == currentRunId) lastRun = report;
+                    }
+                    String summary = report.summary();
+                    log.info("[BOSS] {}", summary);
+                    callback.accept(report.stopReason() != null || (!scanOnly && count == 0)
+                            ? JobProgressMessage.warning(PLATFORM, summary) : JobProgressMessage.success(PLATFORM, summary));
+                    if (!scanOnly && monitoringPaused) notificationService.onTaskFinish(PLATFORM, report.initiated(), summary);
+                }
+            } finally {
+                release(currentRunId);
             }
         }
     }
 
     @Override
-    public void stopDelivery() {
-        if (!running.get()) {
+    public synchronized void stopDelivery() {
+        if (!running.get() || shouldStop) {
             return;
         }
         final long targetRunId = runSequence.get();
@@ -255,14 +228,19 @@ public class BossJobService implements JobPlatformService {
                     return;
                 }
             }
-            if (running.get() && runSequence.get() == targetRunId) {
+            synchronized (this) {
+                if (!running.get() || runSequence.get() != targetRunId) return;
+                runSequence.incrementAndGet();
                 log.warn("Boss投递任务 (runId={}) 在 {} 秒内未响应停止指令，强制复位运行状态",
                         targetRunId, FORCE_RESET_GRACE_MS / 1000);
-                running.set(false);
-                runningSince = 0L;
                 try {
                     playwrightManager.resumeBossMonitoring();
-                } catch (Exception ignored) {}
+                } catch (RuntimeException error) {
+                    log.warn("停止后未能恢复 BOSS 状态监测：{}", error.getClass().getSimpleName());
+                } finally {
+                    runningSince = 0L;
+                    running.set(false);
+                }
             }
         }, "boss-stop-watchdog");
         watchdog.setDaemon(true);
@@ -284,6 +262,7 @@ public class BossJobService implements JobPlatformService {
         status.put("platform", PLATFORM);
         status.put("isRunning", running.get());
         status.put("isLoggedIn", playwrightManager.isLoggedIn(PLATFORM));
+        status.put("lastRun", lastRun);
         return status;
     }
 

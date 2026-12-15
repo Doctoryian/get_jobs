@@ -27,8 +27,8 @@ public interface BossJobDataMapper extends BaseMapper<BossJobDataEntity> {
     @Select("PRAGMA table_info('boss_data')")
     List<Map<String, Object>> describeBossDataColumns();
 
-    @Update("""
-            CREATE TABLE boss_data_new (
+    String BOSS_DATA_COLUMNS = """
+            (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 encrypt_id TEXT,
                 encrypt_user_id TEXT,
@@ -53,7 +53,9 @@ public interface BossJobDataMapper extends BaseMapper<BossJobDataEntity> {
                 created_at TEXT,
                 updated_at TEXT
             )
-            """)
+            """;
+
+    @Update("CREATE TABLE boss_data_new " + BOSS_DATA_COLUMNS)
     void createBossDataNewTable();
 
     @Update("""
