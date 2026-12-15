@@ -9,19 +9,19 @@ import java.awt.Container;
 
 /** Semantic pairs matching front/app/globals.css. The root pane owns the theme, not the JVM. */
 enum DesktopTone {
-    CANVAS(0xf9f7ff, 0x0e0d1c),
-    HAZE(0xebe3ff, 0x261b46),
-    CARD(0xffffff, 0x1c1930),
-    LINE(0xdfdaf2, 0x393451),
-    CONTROL_LINE(0xdcd6f0, 0x494260),
-    SUBTLE(0xf7f5fe, 0x24203b),
-    INK(0x211d40, 0xf6f4ff),
-    MUTED(0x595672, 0xbdb8d2),
-    DISABLED(0x827c97, 0x918aa9),
-    ACCENT(0x5932c6, 0xc4a7ff),
-    ACCENT_INK(0x4d29ac, 0xd1bbff),
-    ACCENT_BG(0xeee8ff, 0x33265a),
-    ACCENT_LINE(0xd8c9ff, 0x57437e),
+    CANVAS(0xf8f6ff, 0x0b0918),
+    HAZE(0xebe2ff, 0x2d1b57),
+    CARD(0xffffff, 0x17142b),
+    LINE(0xe0daf4, 0x3b335c),
+    CONTROL_LINE(0xd9d2f0, 0x4c4270),
+    SUBTLE(0xf5f2fe, 0x211c3a),
+    INK(0x211d40, 0xf7f5ff),
+    MUTED(0x595672, 0xc2bdd8),
+    DISABLED(0x827c97, 0x948cb0),
+    ACCENT(0x6336d6, 0xc8aaff),
+    ACCENT_INK(0x4b26ab, 0xd8c3ff),
+    ACCENT_BG(0xeee7ff, 0x2f2156),
+    ACCENT_LINE(0xd6c6ff, 0x624999),
     FOCUS(0x6a40ed, 0xbda0ff),
     SUCCESS_BG(0xe2f8ef, 0x133c36),
     SUCCESS_INK(0x10694f, 0x75ebc0),
@@ -31,7 +31,7 @@ enum DesktopTone {
     DANGER_BG(0xfff0f3, 0x442134),
     DANGER_INK(0xb51d45, 0xff9eb6),
     DANGER_LINE(0xf6c2d0, 0x76354e),
-    LOG_BG(0xfcfbff, 0x121021),
+    LOG_BG(0xfcfbff, 0x110e21),
     LOG_INK(0x373053, 0xdcd7f1);
 
     private static final Object DARK = new Object();

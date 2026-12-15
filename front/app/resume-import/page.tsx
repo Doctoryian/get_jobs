@@ -1,6 +1,6 @@
 'use client'
 
-import { Suspense, useEffect, useState, type FormEvent } from 'react'
+import { Suspense, useEffect, useState, type DragEvent, type FormEvent } from 'react'
 import Link from 'next/link'
 import { useSearchParams } from 'next/navigation'
 import { ArrowLeft, ChevronRight, Download, FileCheck2, ScanText } from 'lucide-react'
@@ -40,6 +40,7 @@ function ResumeImportContent() {
   const [selected, setSelected] = useState<string>('')
   const [fields, setFields] = useState<DraftFields>({})
   const [file, setFile] = useState<File | null>(null)
+  const [dragging, setDragging] = useState(false)
   const [uploadKey, setUploadKey] = useState(0)
   const [label, setLabel] = useState('')
   const [confirmed, setConfirmed] = useState(false)
@@ -193,6 +194,24 @@ function ResumeImportContent() {
   const version = detail?.versions.find(item => item.id === selected)
   const disabled = !!busy || loading
   const step = file || !detail ? 1 : version ? 3 : 2
+  const progressPct = step >= 3 ? 100 : step === 2 ? 78 : busy ? 62 : file ? 42 : 28
+  const miniPreviewRows = [
+    ['目标', fields.target ? 86 : 44],
+    ['技能', fields.skills ? 92 : 66],
+    ['经历', fields.experience ? 88 : 54],
+    ['教育', fields.education ? 76 : 38],
+  ] as const
+
+  function handleDrop(event: DragEvent<HTMLLabelElement>) {
+    event.preventDefault()
+    setDragging(false)
+    if (disabled) return
+    const dropped = event.dataTransfer.files?.[0] ?? null
+    if (dropped) {
+      setFile(dropped)
+      setFeedback(null)
+    }
+  }
 
   return <div className="workspace ws-stack">
     <PageHeader title="导入与核对简历" icon={<ScanText aria-hidden="true" />}
@@ -203,9 +222,16 @@ function ResumeImportContent() {
       <li aria-current={step === 1 ? 'step' : undefined}>
         <h2><span>01</span>导入原件</h2>
         <form onSubmit={upload}>
-          <label className="import-drop">
+          <label
+            className="import-drop"
+            data-dragging={dragging}
+            onDragEnter={event => { event.preventDefault(); if (!disabled) setDragging(true) }}
+            onDragOver={event => { event.preventDefault(); if (!disabled) setDragging(true) }}
+            onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false) }}
+            onDrop={handleDrop}
+          >
             <FlowArt kind="file" />
-            <strong className="ws-break">{file ? file.name : '点击或拖入简历'}</strong>
+            <strong className="ws-break">{file ? file.name : dragging ? '松开即可导入简历' : '点击或拖入简历'}</strong>
             <small id="resume-file-limits">PDF、PNG、JPG · 最大 8 MB · PDF 最多 8 页</small>
             <input key={uploadKey} type="file" aria-label="简历文件" aria-describedby="resume-file-limits"
               accept=".pdf,.png,.jpg,.jpeg" disabled={disabled}
@@ -225,6 +251,9 @@ function ResumeImportContent() {
         <ChevronRight aria-hidden="true" className="import-arrow" />
         <h2><span>02</span>核对文字</h2>
         <FlowArt kind="scan" />
+        <div className="import-progress-track" aria-hidden="true" data-busy={!!busy}>
+          <span className="import-progress-fill" style={{ width: `${progressPct}%` }} />
+        </div>
         <div>
           <strong>{step > 1 ? '请对照原件检查' : '本机识别与自动填写'}</strong>
           <p>逐项核对经历、技能和教育信息，缺失的内容可手动补全。</p>
@@ -235,6 +264,29 @@ function ResumeImportContent() {
         <ChevronRight aria-hidden="true" className="import-arrow" />
         <h2><span>03</span>保存版本</h2>
         <FlowArt kind="saved" />
+        <div className="import-preview-rail" aria-hidden="true">
+          <div className="import-mini-rows">
+            {miniPreviewRows.map(([title, width]) => (
+              <div className="import-mini-row" key={title}>
+                <span>{title}</span>
+                <span className="import-mini-bar"><i style={{ width: `${width}%` }} /></span>
+              </div>
+            ))}
+          </div>
+          <div className="import-mini-platforms">
+            {[
+              ['boss', 'B'],
+              ['51job', '51'],
+              ['zhilian', '智'],
+              ['liepin', '猎'],
+            ].map(([key, short]) => (
+              <span className="import-mini-chip" key={key} data-done={step === 3}>
+                <b className="platform-mark" data-platform={key}>{short}</b>
+                <i />
+              </span>
+            ))}
+          </div>
+        </div>
         <div>
           <strong>{step === 3 ? '已选只读版本' : '确认后再使用'}</strong>
           <p>{step === 3 ? version?.label : '为核对后的简历命名，保存只读版本，再按需添加到岗位工作台。'}</p>

@@ -9,13 +9,17 @@ import java.awt.GradientPaint;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.RenderingHints;
+import java.awt.geom.Arc2D;
+import java.awt.geom.Ellipse2D;
 import java.awt.geom.Path2D;
 import java.awt.geom.RoundRectangle2D;
+import java.util.function.DoubleSupplier;
+import java.util.function.Supplier;
 
 /** Small, resolution-independent line icons and the web sidebar's four platform marks. */
 enum DesktopGlyph implements Icon {
     MOON, SUN, TRAY, SCAN, FILE, CALENDAR, METER, COPY, LOG, FOLDER, SLIDERS, SPARK, INFO,
-    POWER, ALERT, SHIELD, SETTINGS, BRIEFCASE, HOME, GRID, REFRESH;
+    POWER, ALERT, SHIELD, SETTINGS, BRIEFCASE, HOME, GRID, REFRESH, CHEVRON;
 
     @Override public int getIconWidth() { return 16; }
     @Override public int getIconHeight() { return 16; }
@@ -148,6 +152,7 @@ enum DesktopGlyph implements Icon {
                     g.drawLine(2, 12, 22, 12);
                     g.drawLine(12, 12, 12, 14);
                 }
+                case CHEVRON -> line(g, 9, 6, 15, 12, 9, 18);
             }
         } finally {
             g.dispose();
@@ -161,12 +166,24 @@ enum DesktopGlyph implements Icon {
         g.draw(path);
     }
 
+    enum PlatformBadge { IDLE, WARMING, LOGGED_IN, RUNNING }
+
     static Icon platform(String key) {
         return switch (key) {
-            case "boss" -> new Mark("B", 0x14cfc1, 0x009592);
-            case "liepin" -> new Mark("猎", 0xffaa45, 0xf3550b);
-            case "51job" -> new Mark("51", 0xff647d, 0xed183f);
-            case "zhilian" -> new Mark("智", 0x589afa, 0x1f4ef7);
+            case "boss" -> new Mark("B", 0x26dacb, 0x009497);
+            case "liepin" -> new Mark("猎", 0xffb24a, 0xf15a14);
+            case "51job" -> new Mark("51", 0xff7784, 0xe91d42);
+            case "zhilian" -> new Mark("智", 0x5b9dff, 0x154be7);
+            default -> throw new IllegalArgumentException("Unknown desktop platform");
+        };
+    }
+
+    static Icon platformTile(String key, Supplier<PlatformBadge> badgeSupplier, DoubleSupplier phaseSupplier) {
+        return switch (key) {
+            case "boss" -> new BadgedMark("B", 0x26dacb, 0x009497, badgeSupplier, phaseSupplier);
+            case "liepin" -> new BadgedMark("猎", 0xffb24a, 0xf15a14, badgeSupplier, phaseSupplier);
+            case "51job" -> new BadgedMark("51", 0xff7784, 0xe91d42, badgeSupplier, phaseSupplier);
+            case "zhilian" -> new BadgedMark("智", 0x5b9dff, 0x154be7, badgeSupplier, phaseSupplier);
             default -> throw new IllegalArgumentException("Unknown desktop platform");
         };
     }
@@ -180,12 +197,103 @@ enum DesktopGlyph implements Icon {
             try {
                 g.translate(x, y);
                 g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                g.setPaint(new GradientPaint(3, 0, new Color(start), 22, 29, new Color(end)));
-                g.fill(new RoundRectangle2D.Double(0, 0, 29, 29, 16, 16));
+                g.setPaint(new GradientPaint(3, 0, new Color(start), 24, 29, new Color(end)));
+                g.fill(new RoundRectangle2D.Double(0, 0, 29, 29, 15, 15));
+                // Subtle glossy top highlight matching web .platform-mark
+                g.setPaint(new GradientPaint(0, 0, new Color(255, 255, 255, 115), 0, 14, new Color(255, 255, 255, 0)));
+                g.fill(new RoundRectangle2D.Double(1, 1, 27, 13, 13, 13));
+                g.setColor(new Color(255, 255, 255, 70));
+                g.draw(new RoundRectangle2D.Double(0.5, 0.5, 28, 28, 15, 15));
                 g.setColor(Color.WHITE);
-                g.setFont(c.getFont().deriveFont(Font.BOLD, 14f));
+                g.setFont(c.getFont().deriveFont(Font.BOLD, 13.5f));
                 var fm = g.getFontMetrics();
                 g.drawString(label, (29 - fm.stringWidth(label)) / 2, (29 - fm.getHeight()) / 2 + fm.getAscent());
+            } finally {
+                g.dispose();
+            }
+        }
+    }
+
+    private record BadgedMark(
+            String label,
+            int start,
+            int end,
+            Supplier<PlatformBadge> badgeSupplier,
+            DoubleSupplier phaseSupplier
+    ) implements Icon {
+        @Override public int getIconWidth() { return 40; }
+        @Override public int getIconHeight() { return 40; }
+
+        @Override public void paintIcon(Component c, Graphics graphics, int x, int y) {
+            var g = (Graphics2D) graphics.create();
+            try {
+                g.translate(x, y);
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+                // Soft downward colored glow shadow
+                Color endColor = new Color(end);
+                g.setColor(new Color(endColor.getRed(), endColor.getGreen(), endColor.getBlue(), DesktopTone.isDark(c) ? 80 : 48));
+                g.fill(new RoundRectangle2D.Double(4, 29, 28, 8, 8, 8));
+                // Main rounded tile
+                g.setPaint(new GradientPaint(3, 1, new Color(start), 32, 35, endColor));
+                g.fill(new RoundRectangle2D.Double(1, 1, 34, 34, 17, 17));
+                // Inner glossy glass sheen
+                g.setPaint(new GradientPaint(0, 1, new Color(255, 255, 255, 125), 0, 17, new Color(255, 255, 255, 0)));
+                g.fill(new RoundRectangle2D.Double(2, 2, 32, 16, 15, 15));
+                g.setColor(new Color(255, 255, 255, 92));
+                g.setStroke(new BasicStroke(1f));
+                g.draw(new RoundRectangle2D.Double(1.5, 1.5, 33, 33, 17, 17));
+                // Letter glyph
+                g.setColor(Color.WHITE);
+                g.setFont(c.getFont().deriveFont(Font.BOLD, 15f));
+                var fm = g.getFontMetrics();
+                g.drawString(label, 1 + (34 - fm.stringWidth(label)) / 2, 1 + (34 - fm.getHeight()) / 2 + fm.getAscent());
+
+                // Bottom-right circular corner badge (matches reference images 1 & 2)
+                PlatformBadge badge = badgeSupplier.get();
+                double bx = 24.5, by = 24.5, bs = 14.0;
+                // Halo cutout ring in card background
+                g.setColor(DesktopTone.CARD.on(c));
+                g.fill(new Ellipse2D.Double(bx - 1.8, by - 1.8, bs + 3.6, bs + 3.6));
+                switch (badge) {
+                    case LOGGED_IN -> {
+                        g.setPaint(new GradientPaint((float) bx, (float) by, new Color(0x2ad27e), (float) (bx + bs), (float) (by + bs), new Color(0x0ea572)));
+                        g.fill(new Ellipse2D.Double(bx, by, bs, bs));
+                        g.setColor(Color.WHITE);
+                        g.setStroke(new BasicStroke(1.85f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        var check = new Path2D.Double();
+                        check.moveTo(bx + 3.6, by + 7.2);
+                        check.lineTo(bx + 6.1, by + 9.8);
+                        check.lineTo(bx + 10.6, by + 4.7);
+                        g.draw(check);
+                    }
+                    case RUNNING -> {
+                        g.setColor(DesktopTone.ACCENT_BG.on(c));
+                        g.fill(new Ellipse2D.Double(bx, by, bs, bs));
+                        g.setColor(DesktopTone.ACCENT_LINE.on(c));
+                        g.setStroke(new BasicStroke(1.6f));
+                        g.draw(new Ellipse2D.Double(bx + 1.5, by + 1.5, bs - 3, bs - 3));
+                        g.setColor(new Color(0x9a65ff));
+                        g.setStroke(new BasicStroke(2.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                        double deg = -Math.toDegrees(phaseSupplier.getAsDouble() * 2.4) % 360.0;
+                        g.draw(new Arc2D.Double(bx + 1.5, by + 1.5, bs - 3, bs - 3, deg, 120, Arc2D.OPEN));
+                    }
+                    case WARMING -> {
+                        g.setColor(DesktopTone.ACCENT_BG.on(c));
+                        g.fill(new Ellipse2D.Double(bx, by, bs, bs));
+                        g.setColor(DesktopTone.ACCENT.on(c));
+                        g.setStroke(new BasicStroke(1.5f));
+                        g.draw(new Ellipse2D.Double(bx + 1.5, by + 1.5, bs - 3, bs - 3));
+                        g.fill(new Ellipse2D.Double(bx + 5, by + 5, 4, 4));
+                    }
+                    case IDLE -> {
+                        g.setColor(DesktopTone.SUBTLE.on(c));
+                        g.fill(new Ellipse2D.Double(bx, by, bs, bs));
+                        g.setColor(DesktopTone.CONTROL_LINE.on(c));
+                        g.setStroke(new BasicStroke(1.5f));
+                        g.draw(new Ellipse2D.Double(bx + 1.5, by + 1.5, bs - 3, bs - 3));
+                    }
+                }
             } finally {
                 g.dispose();
             }

@@ -46,10 +46,13 @@ import java.awt.Dimension;
 import java.awt.FlowLayout;
 import java.awt.Font;
 import java.awt.FontMetrics;
+import java.awt.Frame;
 import java.awt.GradientPaint;
 import java.awt.Graphics;
 import java.awt.Graphics2D;
 import java.awt.GraphicsEnvironment;
+import java.awt.GridBagConstraints;
+import java.awt.GridBagLayout;
 import java.awt.GridLayout;
 import java.awt.Insets;
 import java.awt.RadialGradientPaint;
@@ -67,6 +70,9 @@ import java.awt.event.MouseEvent;
 import java.awt.event.WindowAdapter;
 import java.awt.event.WindowEvent;
 import java.awt.event.WindowFocusListener;
+import java.awt.geom.Arc2D;
+import java.awt.geom.Ellipse2D;
+import java.awt.geom.Path2D;
 import java.awt.geom.RoundRectangle2D;
 import java.io.BufferedReader;
 import java.io.IOException;
@@ -169,7 +175,7 @@ public final class FullDesktopLauncher {
             int port = resolvePort();
             String accessCode = resolveAccessCode(dataDir);
             URI homeUrl = URI.create("http://127.0.0.1:" + port + "/");
-            String version = System.getProperty("getjobs.desktop.version", "2.6.2");
+            String version = System.getProperty("getjobs.desktop.version", "2.6.3");
 
             AtomicReference<ConfigurableApplicationContext> contextRef = new AtomicReference<>();
             AtomicReference<ControlWindow> windowRef = new AtomicReference<>();
@@ -684,12 +690,15 @@ public final class FullDesktopLauncher {
             Graphics2D pen = (Graphics2D) g.create();
             try {
                 pen.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                boolean dark = isDark(this);
                 boolean pressed = getModel().isPressed() && getModel().isArmed();
                 boolean hover = getModel().isRollover();
                 Color fg = INK.on(this);
                 Color bg = CARD.on(this);
                 Color border = CONTROL_LINE.on(this);
                 boolean gradient = false;
+                boolean navDarkActive = false;
+                boolean tabDarkActive = false;
                 if (!isEnabled()) {
                     fg = DISABLED.on(this);
                     bg = SUBTLE.on(this);
@@ -719,10 +728,22 @@ public final class FullDesktopLauncher {
                         }
                         case NAV, GHOST, PLATFORM -> {
                             boolean tab = style == ButtonStyle.PLATFORM;
-                            fg = isSelected() || pressed || hover ? ACCENT_INK.on(this) : MUTED.on(this);
-                            bg = isSelected() ? ACCENT_BG.on(this) : (pressed || hover ? SUBTLE.on(this)
-                                    : (tab ? CARD.on(this) : new Color(0, true)));
-                            border = tab ? (isSelected() ? ACCENT.on(this) : LINE.on(this)) : null;
+                            boolean nav = style == ButtonStyle.NAV;
+                            if (nav && isSelected() && dark) {
+                                navDarkActive = true;
+                                fg = Color.WHITE;
+                                border = new Color(188, 146, 255, 175);
+                            } else if (tab && isSelected() && dark) {
+                                tabDarkActive = true;
+                                fg = Color.WHITE;
+                                border = new Color(188, 146, 255, 195);
+                            } else {
+                                fg = isSelected() || pressed || hover ? ACCENT_INK.on(this) : MUTED.on(this);
+                                bg = isSelected() ? ACCENT_BG.on(this) : (pressed || hover ? SUBTLE.on(this)
+                                        : (tab ? CARD.on(this) : new Color(0, true)));
+                                border = tab ? (isSelected() ? ACCENT.on(this) : LINE.on(this))
+                                        : (nav && isSelected() ? ACCENT_LINE.on(this) : null);
+                            }
                         }
                         case PILL_IDLE, SECONDARY -> {
                             if (style == ButtonStyle.PILL_IDLE) fg = MUTED.on(this);
@@ -738,13 +759,28 @@ public final class FullDesktopLauncher {
                 int h = getHeight();
                 int arc = radius * 2;
                 if (gradient) {
-                    Color start = new Color(pressed ? 0x6033be : hover ? 0x7140ce : 0x8050dc);
-                    Color end = new Color(pressed ? 0x4821a2 : hover ? 0x5530bd : 0x673bd4);
+                    Color start = new Color(pressed ? 0x6537c9 : hover ? 0x9b6eff : 0x8e5ef5);
+                    Color end = new Color(pressed ? 0x4b24ab : hover ? 0x6d3ee0 : 0x673bd4);
                     pen.setPaint(new GradientPaint(0, 0, start, w, h, end));
+                    pen.fillRoundRect(0, 0, w, h, arc, arc);
+                    // Crisp inner top glass highlight
+                    pen.setColor(new Color(255, 255, 255, hover ? 105 : 78));
+                    pen.draw(new RoundRectangle2D.Double(1, 1, w - 2, h - 2, Math.max(2, arc - 2), Math.max(2, arc - 2)));
+                } else if (navDarkActive || tabDarkActive) {
+                    Color start = navDarkActive ? new Color(0x7442cf) : new Color(0x3f276e);
+                    Color end = navDarkActive ? new Color(0x3a2266) : new Color(0x21173e);
+                    pen.setPaint(new GradientPaint(0, 0, start, w, h, end));
+                    pen.fillRoundRect(0, 0, w, h, arc, arc);
+                    pen.setColor(new Color(240, 224, 255, 42));
+                    pen.draw(new RoundRectangle2D.Double(1, 1, w - 2, h - 2, Math.max(2, arc - 2), Math.max(2, arc - 2)));
                 } else {
                     pen.setColor(bg);
+                    pen.fillRoundRect(0, 0, w, h, arc, arc);
                 }
-                pen.fillRoundRect(0, 0, w, h, arc, arc);
+                if (style == ButtonStyle.NAV && isSelected() && !dark) {
+                    pen.setColor(ACCENT.on(this));
+                    pen.fillRoundRect(3, 9, 3, h - 18, 3, 3);
+                }
                 if (border != null) {
                     pen.setColor(border);
                     pen.draw(new RoundRectangle2D.Double(.5, .5, w - 1, h - 1, arc, arc));
@@ -752,7 +788,7 @@ public final class FullDesktopLauncher {
                 pen.setFont(getFont());
                 pen.setColor(fg);
                 FontMetrics fm = pen.getFontMetrics();
-                int x = style == ButtonStyle.NAV ? 13 : (w - fm.stringWidth(getText()) - glyphWidth()) / 2;
+                int x = style == ButtonStyle.NAV ? 14 : (w - fm.stringWidth(getText()) - glyphWidth()) / 2;
                 if (getIcon() != null) getIcon().paintIcon(this, pen, x, (h - getIcon().getIconHeight()) / 2);
                 pen.drawString(getText(), x + glyphWidth() + (style == ButtonStyle.NAV ? 6 : 0), (h - fm.getHeight()) / 2 + fm.getAscent());
                 if (hasFocus() && isEnabled()) {
@@ -839,15 +875,31 @@ public final class FullDesktopLauncher {
         @Override
         protected void paintComponent(Graphics g) {
             Graphics2D g2 = (Graphics2D) g.create();
-            g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-            g2.setColor(fill.on(this));
-            g2.fill(new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), radius * 2, radius * 2));
-            if (stroke != null) {
-                g2.setColor(stroke.on(this));
-                g2.setStroke(new BasicStroke(1f));
-                g2.draw(new RoundRectangle2D.Double(0.5, 0.5, getWidth() - 1, getHeight() - 1, radius * 2, radius * 2));
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                int w = getWidth();
+                int h = getHeight();
+                int arc = radius * 2;
+                boolean dark = isDark(this);
+                Color base = fill.on(this);
+                if (dark && fill == CARD) {
+                    g2.setPaint(new GradientPaint(0, 0, new Color(0x1c1736), w, h, base));
+                } else {
+                    g2.setColor(base);
+                }
+                g2.fill(new RoundRectangle2D.Double(0, 0, w, h, arc, arc));
+                // Subtle frosted top specular sheen
+                g2.setPaint(new GradientPaint(0, 1, new Color(255, 255, 255, dark ? 22 : 165),
+                        0, Math.min(28, Math.max(12, h / 3)), new Color(255, 255, 255, 0)));
+                g2.fill(new RoundRectangle2D.Double(1, 1, w - 2, Math.min(28, Math.max(12, h / 3)), arc - 2, arc - 2));
+                if (stroke != null) {
+                    g2.setColor(stroke.on(this));
+                    g2.setStroke(new BasicStroke(1f));
+                    g2.draw(new RoundRectangle2D.Double(0.5, 0.5, w - 1, h - 1, arc, arc));
+                }
+            } finally {
+                g2.dispose();
             }
-            g2.dispose();
             super.paintComponent(g);
         }
     }
@@ -904,7 +956,11 @@ public final class FullDesktopLauncher {
             g2.setColor(trackColor.on(this));
             g2.fill(new RoundRectangle2D.Double(0, 0, w, h, h, h));
 
-            g2.setColor(fillColor.on(this));
+            Color baseFill = fillColor.on(this);
+            Color endFill = fillColor == ACCENT || fillColor == ACCENT_INK
+                    ? new Color(isDark(this) ? 0xe0c4ff : 0x9c6df8)
+                    : baseFill.brighter();
+            g2.setPaint(new GradientPaint(0, 0, baseFill, w, 0, endFill));
             if (indeterminate) {
                 double barW = Math.max(60, w * 0.28);
                 double x = (slidePhase - 0.28) * w;
@@ -918,6 +974,72 @@ public final class FullDesktopLauncher {
                 g2.fill(new RoundRectangle2D.Double(0, 0, Math.min(w, fillW), h, h, h));
             }
             g2.dispose();
+        }
+    }
+
+    private static final class QuotaRing extends JComponent {
+        @java.io.Serial
+        private static final long serialVersionUID = 4429081726354918201L;
+        private int count = 0;
+        private int limit = 15;
+        private String healthLevel = "healthy";
+
+        QuotaRing() {
+            setOpaque(false);
+            setPreferredSize(new Dimension(38, 38));
+            setMinimumSize(new Dimension(38, 38));
+            setMaximumSize(new Dimension(38, 38));
+        }
+
+        void updateQuota(int count, int limit, String healthLevel) {
+            this.count = Math.max(0, count);
+            this.limit = Math.max(1, limit);
+            this.healthLevel = healthLevel == null ? "healthy" : healthLevel;
+            repaint();
+        }
+
+        @Override
+        protected void paintComponent(Graphics g) {
+            Graphics2D g2 = (Graphics2D) g.create();
+            try {
+                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                g2.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+                boolean dark = isDark(this);
+                double pad = 4.0;
+                double d = Math.min(getWidth(), getHeight()) - pad * 2;
+                // Soft inner frost circle
+                g2.setColor(dark ? new Color(46, 33, 82, 130) : new Color(242, 236, 255, 220));
+                g2.fill(new Ellipse2D.Double(pad, pad, d, d));
+                // Background ring track
+                g2.setColor(dark ? new Color(162, 132, 238, 60) : new Color(188, 166, 245, 115));
+                g2.setStroke(new BasicStroke(3.0f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.draw(new Ellipse2D.Double(pad, pad, d, d));
+
+                double ratio = Math.min(1.0, (double) count / (double) limit);
+                double sweep = ratio <= 0 ? 18.0 : Math.max(24.0, ratio * 360.0);
+                Color start = switch (healthLevel) {
+                    case "alert" -> new Color(0xf43f5e);
+                    case "caution" -> new Color(0xf59e0b);
+                    default -> new Color(dark ? 0xc084fc : 0x8b5cf6);
+                };
+                Color end = switch (healthLevel) {
+                    case "alert" -> new Color(0xfb7185);
+                    case "caution" -> new Color(0xfbbf24);
+                    default -> new Color(dark ? 0x8b5cf6 : 0x6236d6);
+                };
+                g2.setPaint(new GradientPaint(0, 0, start, getWidth(), getHeight(), end));
+                g2.setStroke(new BasicStroke(3.2f, BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND));
+                g2.draw(new Arc2D.Double(pad, pad, d, d, 90.0, -sweep, Arc2D.OPEN));
+
+                // Center mini percentage or icon
+                String text = count == 0 ? "0%" : Math.min(100, (int) Math.round(ratio * 100.0)) + "%";
+                g2.setFont(new Font("Microsoft YaHei UI", Font.BOLD, 9));
+                g2.setColor(dark ? new Color(0xebe3ff) : ACCENT_INK.on(this));
+                FontMetrics fm = g2.getFontMetrics();
+                g2.drawString(text, (getWidth() - fm.stringWidth(text)) / 2, (getHeight() - fm.getHeight()) / 2 + fm.getAscent());
+            } finally {
+                g2.dispose();
+            }
         }
     }
 
@@ -1363,11 +1485,16 @@ public final class FullDesktopLauncher {
         private final RoundedCard progressBanner;
         private final JLabel progressTextLabel;
         private final FlatProgressBar progressBar;
+        private Banner currentBannerTone = Banner.PROGRESS;
+        private double orbPhase = 0.0;
+        private final Timer orbAnimTimer;
+        private final RoundedCard platformStripCard;
 
         private final JLabel feedbackLabel;
         private final JLabel resumeMetricValue;
         private final JLabel scheduleMetricValue;
         private final JLabel quotaMetricValue;
+        private final QuotaRing quotaRing = new QuotaRing();
         private final FlatButton toggleScheduleBtn;
         private final FlatButton stopAllBtn;
 
@@ -1450,10 +1577,25 @@ public final class FullDesktopLauncher {
                 @Override protected void paintComponent(Graphics g) {
                     Graphics2D pen = (Graphics2D) g.create();
                     try {
+                        pen.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        boolean dark = isDark(this);
+                        int w = getWidth();
+                        int h = getHeight();
                         Color canvas = CANVAS.on(this);
-                        pen.setPaint(new RadialGradientPaint(getWidth() * .37f, 35f, Math.max(1f, getWidth() * .79f),
-                                new float[]{0, 1}, new Color[]{HAZE.on(this), canvas}));
-                        pen.fillRect(0, 0, getWidth(), getHeight());
+                        pen.setColor(canvas);
+                        pen.fillRect(0, 0, w, h);
+                        // Primary violet aurora bloom (matches reference images 1 & 2)
+                        pen.setPaint(new RadialGradientPaint(w * .44f, 42f, Math.max(1f, w * .72f),
+                                new float[]{0f, 1f}, new Color[]{
+                                        dark ? new Color(76, 38, 152, 132) : HAZE.on(this),
+                                        new Color(canvas.getRed(), canvas.getGreen(), canvas.getBlue(), 0)}));
+                        pen.fillRect(0, 0, w, h);
+                        // Secondary soft amethyst/lilac mist on the right
+                        pen.setPaint(new RadialGradientPaint(w * .88f, h * .24f, Math.max(1f, w * .48f),
+                                new float[]{0f, 1f}, new Color[]{
+                                        dark ? new Color(122, 54, 218, 72) : new Color(248, 224, 255, 135),
+                                        new Color(canvas.getRed(), canvas.getGreen(), canvas.getBlue(), 0)}));
+                        pen.fillRect(0, 0, w, h);
                     } finally {
                         pen.dispose();
                     }
@@ -1462,12 +1604,21 @@ public final class FullDesktopLauncher {
 
             JPanel rail = new JPanel(new BorderLayout()) {
                 @Override protected void paintComponent(Graphics g) {
-                    super.paintComponent(g);
-                    g.setColor(LINE.on(this));
-                    g.drawLine(getWidth() - 1, 0, getWidth() - 1, getHeight());
+                    Graphics2D pen = (Graphics2D) g.create();
+                    try {
+                        boolean dark = isDark(this);
+                        Color base = CARD.on(this);
+                        pen.setPaint(new GradientPaint(0, 0, dark ? new Color(0x1a1533) : base,
+                                0, getHeight(), dark ? new Color(0x110e24) : new Color(0xfaf8ff)));
+                        pen.fillRect(0, 0, getWidth(), getHeight());
+                        pen.setColor(LINE.on(this));
+                        pen.drawLine(getWidth() - 1, 0, getWidth() - 1, getHeight());
+                    } finally {
+                        pen.dispose();
+                    }
                 }
             };
-            CARD.background(rail);
+            rail.setOpaque(false);
             rail.setBorder(new EmptyBorder(24, 14, 16, 14));
             rail.setPreferredSize(new Dimension(184, 0));
             JPanel top = stack();
@@ -1523,11 +1674,37 @@ public final class FullDesktopLauncher {
 
             // One workbench entry; the other actions live with the task they affect.
             JPanel overview = stack();
-            progressBanner = new RoundedCard(ACCENT_BG, ACCENT_LINE, 19) {
+            progressBanner = new RoundedCard(ACCENT_BG, ACCENT_LINE, 20) {
                 @Override protected void paintComponent(Graphics g) {
-                    super.paintComponent(g);
-                    if (progressTextLabel.getIcon() == DesktopGlyph.SPARK && getWidth() - progressTextLabel.getPreferredSize().width > 258) {
-                        drawOrbit((Graphics2D) g, this);
+                    Graphics2D g2 = (Graphics2D) g.create();
+                    try {
+                        g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                        int w = getWidth();
+                        int h = getHeight();
+                        int arc = 40;
+                        boolean dark = isDark(this);
+                        if (currentBannerTone == Banner.GUIDE || currentBannerTone == Banner.PROGRESS) {
+                            Color c1 = dark ? new Color(0x2c1d54) : new Color(0xf3ecff);
+                            Color c2 = dark ? new Color(0x1a1335) : new Color(0xfbf9ff);
+                            g2.setPaint(new GradientPaint(0, 0, c1, w, h, c2));
+                            g2.fill(new RoundRectangle2D.Double(0, 0, w, h, arc, arc));
+                            // Soft radiant top-right bloom inside the hero banner
+                            g2.setPaint(new RadialGradientPaint(w - 92f, h * .5f, 155f, new float[]{0f, 1f}, new Color[]{
+                                    dark ? new Color(138, 76, 248, 86) : new Color(188, 150, 255, 84),
+                                    new Color(140, 82, 245, 0)}));
+                            g2.fill(new RoundRectangle2D.Double(0, 0, w, h, arc, arc));
+                            // Top glass highlight + glowing rim
+                            g2.setColor(dark ? new Color(192, 154, 255, 115) : new Color(214, 198, 255, 235));
+                            g2.setStroke(new BasicStroke(1f));
+                            g2.draw(new RoundRectangle2D.Double(0.5, 0.5, w - 1, h - 1, arc, arc));
+                        } else {
+                            super.paintComponent(g);
+                        }
+                        if (getWidth() - progressTextLabel.getPreferredSize().width > 200) {
+                            drawOrbit(g2, this, orbPhase, anyRunningNow, currentBannerTone == Banner.WARNING);
+                        }
+                    } finally {
+                        g2.dispose();
                     }
                 }
             };
@@ -1566,8 +1743,8 @@ public final class FullDesktopLauncher {
             var metrics = card(new GridLayout(1, 3, 14, 0));
             metrics.add(metricBlock("使用的简历", resumeMetricValue, DesktopGlyph.FILE));
             metrics.add(metricBlock("定时计划", scheduleMetricValue, DesktopGlyph.CALENDAR));
-            metrics.add(metricBlock("投递 · 近1小时 / 今日", quotaMetricValue, DesktopGlyph.METER));
-            append(overview, metrics, 23);
+            metrics.add(metricBlock("投递 · 近1小时 / 今日", quotaMetricValue, quotaRing));
+            append(overview, metrics, 22);
 
             bossCard = new PlatformCard("BOSS 直聘", "boss", "/boss");
             liepinCard = new PlatformCard("猎聘", "liepin", "/liepin");
@@ -1575,9 +1752,25 @@ public final class FullDesktopLauncher {
             zhilianCard = new PlatformCard("智联招聘", "zhilian", "/zhilian");
             platforms = List.of(bossCard, liepinCard, job51Card, zhilianCard);
             append(overview, label("平台状态", 16, true, INK), 10);
-            var statuses = card(new GridLayout(1, 4, 10, 0));
-            for (var platform : platforms) statuses.add(platform.summary());
-            append(overview, statuses, 22);
+            platformStripCard = card(new GridBagLayout());
+            GridBagConstraints gc = new GridBagConstraints();
+            gc.gridy = 0;
+            gc.fill = GridBagConstraints.BOTH;
+            int col = 0;
+            for (int i = 0; i < platforms.size(); i++) {
+                gc.gridx = col++;
+                gc.weightx = 1.0;
+                platformStripCard.add(platforms.get(i).summary(), gc);
+                if (i < platforms.size() - 1) {
+                    gc.gridx = col++;
+                    gc.weightx = 0.0;
+                    JLabel chev = new JLabel(DesktopGlyph.CHEVRON);
+                    ACCENT.foreground(chev);
+                    chev.setBorder(new EmptyBorder(0, 2, 0, 2));
+                    platformStripCard.add(chev, gc);
+                }
+            }
+            append(overview, platformStripCard, 22);
 
             poolBtn = new FlatButton("候选岗位 ↗", ButtonStyle.SECONDARY, DesktopGlyph.BRIEFCASE);
             poolBtn.setEnabled(false);
@@ -1844,6 +2037,13 @@ public final class FullDesktopLauncher {
                 return t;
             });
             poller.scheduleWithFixedDelay(this::refreshLiveStateAsync, 600, 1500, TimeUnit.MILLISECONDS);
+            orbAnimTimer = new Timer(33, e -> {
+                if (shuttingDownUi || !frame.isShowing() || (frame.getExtendedState() & Frame.ICONIFIED) != 0) return;
+                orbPhase = (orbPhase + (anyRunningNow ? 0.068 : 0.03)) % (Math.PI * 200.0);
+                if (progressBanner.isShowing()) progressBanner.repaint();
+                if (anyRunningNow && platformStripCard.isShowing()) platformStripCard.repaint();
+            });
+            orbAnimTimer.start();
             updateChecks.setAutomatic(prefs.autoCheck());
         }
 
@@ -2073,37 +2273,110 @@ public final class FullDesktopLauncher {
             });
         }
 
-        private static void drawOrbit(Graphics2D graphics, JComponent card) {
+        private static void drawOrbit(Graphics2D graphics, JComponent card, double phase, boolean running, boolean warning) {
             var pen = (Graphics2D) graphics.create();
             try {
                 pen.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
-                pen.clip(new RoundRectangle2D.Double(1, 1, card.getWidth() - 2, card.getHeight() - 2, 38, 38));
-                pen.translate(card.getWidth() - 98, card.getHeight() / 2);
-                Color ink = ACCENT.on(card);
-                pen.setPaint(new RadialGradientPaint(0, 0, 116, new float[]{0, 1}, new Color[]{
-                        new Color(149, 98, 248, 70), new Color(190, 153, 253, 0)}));
-                pen.fillRect(-130, -100, 260, 200);
-                pen.rotate(-.42);
-                for (int i = 0; i < 4; i++) {
-                    pen.setColor(new Color(ink.getRed(), ink.getGreen(), ink.getBlue(), 75 - i * 16));
-                    int a = 76 + i * 24, b = 23 + i * 12;
-                    pen.drawOval(-a, -b, a * 2, b * 2);
+                pen.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE);
+                boolean dark = isDark(card);
+                int w = card.getWidth();
+                int h = card.getHeight();
+                pen.clip(new RoundRectangle2D.Double(1, 1, w - 2, h - 2, 40, 40));
+                double cx = w - 92.0;
+                double cy = h * 0.5 + Math.sin(phase * 0.85) * 2.4;
+                pen.translate(cx, cy);
+
+                double pulse = 1.0 + Math.sin(phase * 1.1) * 0.05;
+                Color primaryGlow = warning ? new Color(244, 63, 94)
+                        : running ? new Color(180, 108, 255) : new Color(149, 98, 248);
+
+                // Outer luminous cosmic halo
+                float haloR = (float) (92.0 * pulse);
+                pen.setPaint(new RadialGradientPaint(0, 0, haloR, new float[]{0f, 0.55f, 1f}, new Color[]{
+                        new Color(primaryGlow.getRed(), primaryGlow.getGreen(), primaryGlow.getBlue(), dark ? 115 : 72),
+                        new Color(primaryGlow.getRed(), primaryGlow.getGreen(), primaryGlow.getBlue(), dark ? 38 : 24),
+                        new Color(primaryGlow.getRed(), primaryGlow.getGreen(), primaryGlow.getBlue(), 0)}));
+                pen.fill(new Ellipse2D.Double(-haloR, -haloR, haloR * 2, haloR * 2));
+
+                // Dual 3D tilted orbital rings with smoothly orbiting glowing satellites
+                double[][] orbits = {
+                        {-0.38, 66.0, 20.0, phase * 0.9, 1.0},
+                        {0.44, 58.0, 24.0, -phase * 0.65 + 2.1, 0.65}
+                };
+                for (double[] o : orbits) {
+                    var ringPen = (Graphics2D) pen.create();
+                    try {
+                        ringPen.rotate(o[0]);
+                        double rx = o[1], ry = o[2];
+                        int alpha = (int) ((dark ? 130 : 95) * o[4]);
+                        ringPen.setColor(new Color(dark ? 214 : 138, dark ? 182 : 98, 255, alpha));
+                        ringPen.setStroke(new BasicStroke(1.25f));
+                        ringPen.draw(new Ellipse2D.Double(-rx, -ry, rx * 2, ry * 2));
+
+                        double sx = Math.cos(o[3]) * rx;
+                        double sy = Math.sin(o[3]) * ry;
+                        ringPen.setPaint(new RadialGradientPaint((float) sx, (float) sy, 8f,
+                                new float[]{0f, 1f}, new Color[]{
+                                        new Color(255, 255, 255, 220),
+                                        new Color(188, 138, 255, 0)}));
+                        ringPen.fill(new Ellipse2D.Double(sx - 8, sy - 8, 16, 16));
+                        ringPen.setColor(Color.WHITE);
+                        ringPen.fill(new Ellipse2D.Double(sx - 2.6, sy - 2.6, 5.2, 5.2));
+                    } finally {
+                        ringPen.dispose();
+                    }
                 }
-                pen.setColor(ink);
-                pen.fillOval(73, -4, 7, 7);
-                pen.fillOval(-105, -3, 6, 6);
-                pen.rotate(.42);
-                pen.setPaint(new GradientPaint(-30, -28, new Color(0xc9acff), 27, 32, new Color(0x7141dc)));
-                var star = new java.awt.geom.Path2D.Double();
-                star.moveTo(0, -37);
-                star.curveTo(5, -11, 10, -6, 37, 0);
-                star.curveTo(10, 5, 6, 10, 0, 37);
-                star.curveTo(-5, 10, -10, 5, -37, 0);
-                star.curveTo(-10, -5, -5, -10, 0, -37);
-                pen.fill(star);
-                pen.setColor(isDark(card) ? Color.WHITE : new Color(0x9f77ef));
-                DesktopGlyph.SPARK.draw(pen, 19, -42, 19);
-                DesktopGlyph.SPARK.draw(pen, -48, 21, 13);
+
+                // Translucent frosted glass sphere (matches reference images 1 & 2)
+                double r = 34.0;
+                pen.setPaint(new RadialGradientPaint(-8f, -10f, (float) (r * 1.45),
+                        new float[]{0f, 0.45f, 0.85f, 1f},
+                        dark ? new Color[]{new Color(0x8e5cf6), new Color(0x45228a), new Color(0x231347), new Color(0xc79bff)}
+                             : new Color[]{new Color(0xffffff), new Color(0xb996ff), new Color(0x8c57eb), new Color(0xf4dbff)}));
+                pen.fill(new Ellipse2D.Double(-r, -r, r * 2, r * 2));
+
+                // Top-left glossy specular crescent inside orb
+                pen.setPaint(new GradientPaint(0, (float) -r, new Color(255, 255, 255, dark ? 105 : 195),
+                        0, 0, new Color(255, 255, 255, 0)));
+                pen.fill(new Ellipse2D.Double(-r * 0.72, -r * 0.84, r * 1.44, r * 0.9));
+
+                // Outer frosted rim on sphere
+                pen.setColor(dark ? new Color(224, 188, 255, 210) : new Color(255, 255, 255, 235));
+                pen.setStroke(new BasicStroke(1.3f));
+                pen.draw(new Ellipse2D.Double(-r, -r, r * 2, r * 2));
+
+                // Luminous inner core
+                double cr = 21.0;
+                pen.setPaint(new RadialGradientPaint(0, 4f, (float) cr,
+                        new float[]{0f, 1f},
+                        dark ? new Color[]{new Color(0x6e3cd6), new Color(0x221242)}
+                             : new Color[]{new Color(0x5c30c8), new Color(0x9a69f8)}));
+                pen.fill(new Ellipse2D.Double(-cr, -cr, cr * 2, cr * 2));
+
+                // Radiant 4-point center star inside the orb
+                double starScale = 0.94 + Math.sin(phase * 1.6) * 0.06;
+                var starPen = (Graphics2D) pen.create();
+                try {
+                    starPen.scale(starScale, starScale);
+                    starPen.setPaint(new GradientPaint(0, -15, Color.WHITE, 0, 15, new Color(0xe7d6ff)));
+                    var star = new Path2D.Double();
+                    star.moveTo(0, -14.5);
+                    star.curveTo(2.4, -4.5, 4.5, -2.4, 14.5, 0);
+                    star.curveTo(4.5, 2.4, 2.4, 4.5, 0, 14.5);
+                    star.curveTo(-2.4, 4.5, -4.5, 2.4, -14.5, 0);
+                    star.curveTo(-4.5, -2.4, -2.4, -4.5, 0, -14.5);
+                    starPen.fill(star);
+                } finally {
+                    starPen.dispose();
+                }
+
+                // Gently twinkling companion micro-stars
+                int twinkleA = 145 + (int) (Math.sin(phase * 1.8) * 90);
+                int twinkleB = 145 + (int) (Math.cos(phase * 1.4) * 90);
+                pen.setColor(new Color(dark ? 255 : 155, dark ? 245 : 112, 255, Math.max(40, Math.min(255, twinkleA))));
+                DesktopGlyph.SPARK.draw(pen, 26, -42, 16);
+                pen.setColor(new Color(dark ? 235 : 148, dark ? 215 : 104, 255, Math.max(40, Math.min(255, twinkleB))));
+                DesktopGlyph.SPARK.draw(pen, -52, 20, 12);
             } finally {
                 pen.dispose();
             }
@@ -2273,6 +2546,7 @@ public final class FullDesktopLauncher {
         }
 
         private void setBannerState(Banner tone, String text, boolean showBar, int percent) {
+            this.currentBannerTone = tone;
             progressBanner.setColors(tone.fill, tone.line);
             tone.ink.foreground(progressTextLabel);
             progressTextLabel.setIcon(tone.icon);
@@ -2299,11 +2573,15 @@ public final class FullDesktopLauncher {
         }
 
         private static JPanel metricBlock(String label, JLabel value, DesktopGlyph glyph) {
-            JPanel metric = new JPanel(new BorderLayout(10, 0));
-            metric.setOpaque(false);
             JLabel icon = new JLabel(glyph);
             ACCENT.foreground(icon);
-            metric.add(icon, BorderLayout.WEST);
+            return metricBlock(label, value, icon);
+        }
+
+        private static JPanel metricBlock(String label, JLabel value, JComponent leading) {
+            JPanel metric = new JPanel(new BorderLayout(10, 0));
+            metric.setOpaque(false);
+            metric.add(leading, BorderLayout.WEST);
             JPanel lines = new JPanel(new BorderLayout(0, 3));
             lines.setOpaque(false);
             JLabel caption = new JLabel(label);
@@ -2333,6 +2611,8 @@ public final class FullDesktopLauncher {
             private final FlatButton actionBtn;
             private boolean loggedIn = false;
             private boolean running = false;
+            private DesktopGlyph.PlatformBadge badgeState = DesktopGlyph.PlatformBadge.IDLE;
+            private JPanel summaryBlock;
 
             PlatformCard(String title, String key, String route) {
                 super(CARD, LINE, 16);
@@ -2396,13 +2676,45 @@ public final class FullDesktopLauncher {
             }
 
             JPanel summary() {
-                var block = row(10);
-                block.add(new JLabel(DesktopGlyph.platform(key)), BorderLayout.WEST);
+                JPanel block = new JPanel(new BorderLayout(9, 0)) {
+                    private boolean hover = false;
+                    {
+                        setOpaque(false);
+                        setBorder(new EmptyBorder(6, 7, 6, 7));
+                        setCursor(Cursor.getPredefinedCursor(Cursor.HAND_CURSOR));
+                        setToolTipText("点击前往「平台与任务」查看 " + title);
+                        addMouseListener(new MouseAdapter() {
+                            @Override public void mouseEntered(MouseEvent e) { hover = true; repaint(); }
+                            @Override public void mouseExited(MouseEvent e) { hover = false; repaint(); }
+                            @Override public void mouseClicked(MouseEvent e) {
+                                showSection(Section.PLATFORMS);
+                                selectPlatform(PlatformCard.this);
+                            }
+                        });
+                    }
+                    @Override protected void paintComponent(Graphics g) {
+                        if (hover) {
+                            Graphics2D g2 = (Graphics2D) g.create();
+                            try {
+                                g2.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON);
+                                g2.setColor(SUBTLE.on(this));
+                                g2.fill(new RoundRectangle2D.Double(0, 0, getWidth(), getHeight(), 16, 16));
+                                g2.setColor(ACCENT_LINE.on(this));
+                                g2.draw(new RoundRectangle2D.Double(0.5, 0.5, getWidth() - 1, getHeight() - 1, 16, 16));
+                            } finally {
+                                g2.dispose();
+                            }
+                        }
+                        super.paintComponent(g);
+                    }
+                };
+                block.add(new JLabel(DesktopGlyph.platformTile(key, () -> badgeState, () -> orbPhase)), BorderLayout.WEST);
                 var text = stack();
                 text.add(label(title, 13, true, INK));
-                text.add(Box.createVerticalStrut(4));
+                text.add(Box.createVerticalStrut(3));
                 text.add(overviewStatus);
-                block.add(text);
+                block.add(text, BorderLayout.CENTER);
+                this.summaryBlock = block;
                 return block;
             }
 
@@ -2443,12 +2755,14 @@ public final class FullDesktopLauncher {
                 configBtn.setVisible(isLoggedIn || isRunning || warmingUp || transitionText != null);
 
                 if (transitionText != null) {
+                    this.badgeState = DesktopGlyph.PlatformBadge.RUNNING;
                     setStatus("● " + transitionText.replace("…", ""), WARNING_BG, WARNING_INK);
                     actionBtn.setText(transitionText);
                     actionBtn.setButtonStyle(transitionText.contains("停止") ? ButtonStyle.DANGER : ButtonStyle.ORANGE);
                     actionBtn.setEnabled(false);
                     scanBtn.setEnabled(false);
                 } else if (isRunning) {
+                    this.badgeState = DesktopGlyph.PlatformBadge.RUNNING;
                     setStatus("● 运行中", WARNING_BG, WARNING_INK);
                     actionBtn.setText("停止");
                     actionBtn.setButtonStyle(ButtonStyle.DANGER);
@@ -2456,12 +2770,14 @@ public final class FullDesktopLauncher {
                     actionBtn.setToolTipText("点击安全停止当前平台任务");
                     scanBtn.setEnabled(false);
                 } else if (warmingUp) {
+                    this.badgeState = DesktopGlyph.PlatformBadge.WARMING;
                     setStatus("● 预热中…", ACCENT_BG, ACCENT_INK);
                     actionBtn.setText("预热中…");
                     actionBtn.setButtonStyle(ButtonStyle.SECONDARY);
                     actionBtn.setEnabled(false);
                     scanBtn.setEnabled(false);
                 } else if (isLoggedIn) {
+                    this.badgeState = DesktopGlyph.PlatformBadge.LOGGED_IN;
                     setStatus("● 已登录", SUCCESS_BG, SUCCESS_INK);
                     if (anotherPlatformBusy) {
                         actionBtn.setText("等待空闲");
@@ -2477,6 +2793,7 @@ public final class FullDesktopLauncher {
                         scanBtn.setEnabled(true);
                     }
                 } else {
+                    this.badgeState = DesktopGlyph.PlatformBadge.IDLE;
                     setStatus("○ 未登录", SUBTLE, MUTED);
                     actionBtn.setText("登录与设置 ↗");
                     actionBtn.setButtonStyle(ButtonStyle.TINT);
@@ -2484,6 +2801,7 @@ public final class FullDesktopLauncher {
                     actionBtn.setToolTipText("打开平台页面，登录或修改求职条件");
                     scanBtn.setEnabled(false);
                 }
+                if (summaryBlock != null) summaryBlock.repaint();
                 revalidate();
                 repaint();
             }
@@ -2665,6 +2983,8 @@ public final class FullDesktopLauncher {
                     (enabled ? SUCCESS_INK : MUTED).foreground(scheduleMetricValue);
                     scheduleMetricValue.setToolTipText(schedText);
                     quotaMetricValue.setText(quotaText);
+                    quotaRing.updateQuota(todayCount, dailyLimit, healthLevel);
+                    quotaRing.setToolTipText("今日配额：" + todayCount + " / " + dailyLimit + " · 本小时：" + hourlyCount + " / " + hourlyLimit);
                     ("alert".equals(healthLevel) ? DANGER_INK
                             : ("caution".equals(healthLevel) ? WARNING_INK : SUCCESS_INK)).foreground(quotaMetricValue);
                     quotaMetricValue.setToolTipText(String.valueOf(risk.getOrDefault("healthSummary", "")));
@@ -3275,6 +3595,7 @@ public final class FullDesktopLauncher {
             updateChecks.close();
             poller.shutdownNow();
             actionExecutor.shutdownNow();
+            orbAnimTimer.stop();
             progressBar.stopAnimation();
             if (trayIcon != null) {
                 try { SystemTray.getSystemTray().remove(trayIcon); } catch (Exception ignored) {}

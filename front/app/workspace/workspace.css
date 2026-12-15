@@ -51,8 +51,12 @@
 .ws-today-grid > * { min-width: 0; }
 .ws-next {
   display: grid; gap: .5rem; align-content: center;
-  background: linear-gradient(135deg, var(--ws-green-soft) 0%, var(--ws-surface) 100%);
+  background: linear-gradient(135deg, hsl(var(--accent) / .85) 0%, hsl(var(--card) / .86) 100%);
   border-inline-start: 3px solid var(--ws-bright);
+}
+.dark .ws-next {
+  background: linear-gradient(135deg, rgba(64, 42, 114, .58) 0%, rgba(22, 17, 42, .86) 100%);
+  border-inline-start-color: #b88cff;
 }
 .ws-kicker {
   color: var(--ws-green); font-size: .74rem; font-weight: 700;
@@ -61,9 +65,19 @@
 .ws-next .ws-actions { margin-top: .25rem; }
 .ws-counts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .55rem; }
 .ws-counts > div {
-  display: grid; gap: .25rem; border-radius: var(--radius);
-  background: var(--ws-page); border: 1px solid var(--ws-line);
-  padding: .65rem .75rem;
+  display: grid; gap: .25rem; border-radius: calc(var(--radius) + 2px);
+  background: hsl(var(--background) / .72); border: 1px solid hsl(var(--border) / .88);
+  padding: .68rem .78rem;
+  transition: border-color .18s ease, box-shadow .18s ease, transform .18s ease;
+}
+.ws-counts > div:hover {
+  border-color: hsl(var(--primary) / .34);
+  box-shadow: var(--shadow-xs);
+  transform: translateY(-1px);
+}
+.dark .ws-counts > div {
+  background: rgba(18, 13, 36, .66);
+  border-color: rgba(176, 140, 252, .2);
 }
 .ws-counts dt { display: flex; align-items: center; gap: .35rem; font-size: .76rem; font-weight: 500; color: var(--ws-muted); overflow-wrap: anywhere; }
 .ws-counts svg { flex-shrink: 0; color: var(--ws-green); }
@@ -107,19 +121,28 @@
   flex-wrap: wrap;
   width: fit-content;
   max-width: 100%;
-  gap: .2rem;
-  background: hsl(var(--card) / .54);
-  border: 1px solid hsl(var(--primary) / .12);
+  gap: .22rem;
+  background: hsl(var(--card) / .68);
+  border: 1px solid hsl(var(--primary) / .16);
   border-radius: 1.65rem;
-  padding: .25rem;
+  padding: .28rem;
+  backdrop-filter: blur(16px) saturate(1.3);
+  -webkit-backdrop-filter: blur(16px) saturate(1.3);
+  box-shadow: var(--shadow-xs);
+}
+.dark .ws-tabs {
+  background: rgba(24, 18, 44, .72);
+  border-color: rgba(182, 144, 255, .28);
+  box-shadow: 0 8px 24px -10px rgba(4, 2, 16, .72), inset 0 1px 1px rgba(240, 226, 255, .1);
 }
 .ws-tabs [role="tab"] {
   position: relative;
   border-radius: 1.4rem;
-  padding: .55rem .9rem;
+  padding: .55rem .92rem;
   background: transparent;
   box-shadow: none;
   color: var(--ws-muted);
+  transition: background-color .18s ease, color .18s ease, box-shadow .2s ease;
 }
 .ws-tabs [role="tab"]:hover {
   background: var(--ws-soft);
@@ -129,12 +152,12 @@
   background: var(--ws-green-soft);
   color: var(--ws-green);
   font-weight: 650;
-  box-shadow: inset 0 0 0 1px hsl(var(--primary) / .12), 0 2px 6px #6436c814;
+  box-shadow: inset 0 0 0 1px hsl(var(--primary) / .18), 0 4px 12px -4px rgba(100, 54, 200, .2);
 }
 .dark .ws-tabs [role="tab"][data-state="active"] {
-  background: linear-gradient(115deg, #7643ca, #432873 64%, #30214f);
+  background: linear-gradient(115deg, #824bde, #4a2a84 64%, #312054);
   color: white;
-  box-shadow: inset 0 0 0 1px #b68bffad, inset 2px 2px 10px #e9ceff44, 0 0 16px #9050fa54;
+  box-shadow: inset 0 0 0 1px rgba(196, 154, 255, .75), inset 2px 2px 10px rgba(238, 212, 255, .3), 0 0 20px rgba(144, 80, 250, .46);
 }
 .ws-tab-content:focus-visible { outline: 2px solid var(--ws-bright); outline-offset: 3px; border-radius: .7rem; }
 
@@ -896,14 +919,15 @@
 
 /* Dialog */
 .ws-dialog {
-  color: var(--ws-ink); background: var(--ws-surface);
-  border: 1px solid var(--ws-line); border-radius: 1rem;
+  color: var(--ws-ink); background: hsl(var(--card) / .94);
+  border: 1px solid hsl(var(--border) / .95); border-radius: 1.2rem;
   padding: 0; width: min(calc(100% - 1.25rem), 43rem); max-width: none;
   max-height: calc(100dvh - 1.5rem); box-shadow: var(--shadow-md);
+  backdrop-filter: blur(20px) saturate(1.25); -webkit-backdrop-filter: blur(20px) saturate(1.25);
   overflow: auto; overscroll-behavior: contain;
 }
 .ws-dialog-wide { width: min(calc(100% - 1.25rem), 66rem); }
-.ws-dialog::backdrop { background: rgba(15, 23, 42, 0.52); backdrop-filter: blur(2px); }
+.ws-dialog::backdrop { background: rgba(14, 9, 32, 0.56); backdrop-filter: blur(4px); }
 .ws-dialog-header {
   position: sticky; top: 0; z-index: 2;
   background: var(--ws-surface); border-bottom: 1px solid var(--ws-line);

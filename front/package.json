@@ -1,6 +1,6 @@
 {
   "name": "front",
-  "version": "2.6.2",
+  "version": "2.6.3",
   "private": true,
   "scripts": {
     "dev": "node start-dev.mjs",

@@ -1,5 +1,5 @@
 import Link from 'next/link'
-import { ArrowUpRight, BriefcaseBusiness, ChevronRight, Coins, MapPin, Monitor, SlidersHorizontal } from 'lucide-react'
+import { ArrowUpRight, BriefcaseBusiness, Check, ChevronRight, Coins, MapPin, Monitor, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { WORKPLACES } from '@/lib/workspace'
 import { platformTools, RESUME_IMPORT_PATH } from './navigation'
 import type { Desk } from './ui'
@@ -33,6 +33,7 @@ export function SearchJourney({ desk, preferences, compact }: {
       </Link>
     </div>
     <button className="journey-preferences" type="button" disabled={!desk.ready} onClick={preferences}>
+      <span className="journey-pref-orb" aria-hidden="true"><Sparkles /></span>
       {fields.map(([Icon, label, value]) => <span className="journey-pref" key={label}>
         <Icon aria-hidden="true" /><span>{label}<strong title={value}>{desk.ready ? value : '—'}</strong></span>
       </span>)}
@@ -42,8 +43,14 @@ export function SearchJourney({ desk, preferences, compact }: {
       {platformTools.map(({ path, label, mark }) => {
         const platform = path.slice(1)
         const count = jobs.filter(job => job.source === platform).length
+        const hasJobs = desk.ready && count > 0
         return <Link key={path} href={path} prefetch={false} title={label + '设置'}>
-          <span className="platform-mark" data-platform={platform} aria-hidden="true">{mark}</span>
+          <span className="platform-mark-wrap" data-platform={platform} aria-hidden="true">
+            <span className="platform-mark" data-platform={platform}>{mark}</span>
+            <span className={'platform-badge' + (hasJobs ? ' is-active' : '')}>
+              {hasJobs ? <Check /> : <span className="platform-badge-dot" />}
+            </span>
+          </span>
           <span><strong>{label}</strong><small>已收录 {desk.ready ? count : '—'} 个岗位</small></span>
           <ChevronRight aria-hidden="true" />
         </Link>
