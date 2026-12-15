@@ -1,30 +1,18 @@
 <!-- Project overview and usage guide for Doctoryian/get_jobs. -->
-# 🍀 Get Jobs · 个人求职工作台与本地求职助手
+# Get Job · 个人求职工作台
 
-[![Release](https://img.shields.io/github/v/release/Doctoryian/get_jobs?include_prereleases&style=flat&label=📦release&labelColor=B8860B&color=DAA520)](https://github.com/Doctoryian/get_jobs/releases)
-[![License](https://img.shields.io/badge/📑license-PolyForm%20Noncommercial%201.0.0-34D058?labelColor=22863A&style=flat)](https://github.com/Doctoryian/get_jobs/blob/main/LICENSE)
-[![Stars](https://img.shields.io/github/stars/Doctoryian/get_jobs?style=flat&label=🌟stars&labelColor=ff4f4f&color=ff8383)](https://github.com/Doctoryian/get_jobs)
-[![Issues](https://img.shields.io/github/issues/Doctoryian/get_jobs?style=flat&label=💬issues&labelColor=008B8B&color=00CCCC)](https://github.com/Doctoryian/get_jobs/issues)
-[![Last Commit](https://img.shields.io/github/last-commit/Doctoryian/get_jobs?style=flat&label=🕒updated&labelColor=4B0082&color=7B68EE)](https://github.com/Doctoryian/get_jobs/commits)
+在本机核对简历，比较四个平台的候选岗位，跟进每一次沟通、投递和面试。
 
-[![JDK](https://img.shields.io/badge/☕JDK-21-FF8C00?labelColor=C04000&style=flat)](https://adoptium.net/temurin/releases/?version=21)
-[![Spring Boot](https://img.shields.io/badge/🍃Spring%20Boot-3.5-6DB33F?labelColor=2E7D32&style=flat)](https://spring.io/projects/spring-boot)
-[![Gradle](https://img.shields.io/badge/🐘Gradle-9.7-26A69A?labelColor=00695C&style=flat)](https://gradle.org/)
-[![Patchright](https://img.shields.io/badge/🎭Patchright-1.62-E2574C?labelColor=A93226&style=flat)](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright)
-[![SQLite](https://img.shields.io/badge/🗃️SQLite-3-4FC3F7?labelColor=0277BD&style=flat)](https://www.sqlite.org/)
-[![Next.js](https://img.shields.io/badge/⚡Next.js-16-B39DDB?labelColor=5E35B1&style=flat)](https://nextjs.org/)
-[![React](https://img.shields.io/badge/⚛️React-19-61DAFB?labelColor=1E88E5&style=flat)](https://react.dev/)
+**[下载 Windows x64 安装包 · v2.6.2][latest]** · [版本说明与 SHA-256][notes] ·
+[界面预览](#界面预览) · [工作台指南](doc/workspace.md)
 
-**先决定是否值得投，再跟进每一次沟通和申请。**
-
-[下载 Windows x64 安装包 · v2.6.0][latest] · [版本说明][notes] ·
-[工作台指南](doc/workspace.md)
+![Get Job 的「今天」页：导入简历、AI 匹配与优化、核对候选与投递](doc/imgs/workspace-today.png)
 
 > 本仓库是 [Doctoryian/get_jobs][fork]，基于 [loks666/get_jobs][upstream]。
 > 沿用 **PolyForm Noncommercial 1.0.0**，仅供个人非商业使用。
 
-[latest]: https://github.com/Doctoryian/get_jobs/releases/download/v2.6.0/GetJob-2.6.0-full-windows-x64.msi
-[notes]: https://github.com/Doctoryian/get_jobs/releases/tag/v2.6.0
+[latest]: https://github.com/Doctoryian/get_jobs/releases/download/v2.6.2/GetJob-2.6.2-full-windows-x64.msi
+[notes]: https://github.com/Doctoryian/get_jobs/releases/tag/v2.6.2
 [fork]: https://github.com/Doctoryian/get_jobs
 [upstream]: https://github.com/loks666/get_jobs
 
@@ -92,7 +80,7 @@
   点击沟通或申请不代表平台收件。历史记录没有日期或材料证据时不会补造。
 - **求职助理**（`/assistant`）：从候选进入指定岗位，获取简历修改建议、回复草稿和模拟面试题。
   提交给招聘方前请核对所有经历、数字和附件。
-- **桌面控制中心**：可切换工作台、筛选和任务页面，查看运行日志，设置关窗时退出或缩到托盘。
+- **桌面控制中心**：从「概览」打开工作台，在「平台与任务」切换平台。「设置」可切换主题、查看日志或记住关窗行为。
 
 ### 6. 本机访问和任务安全
 
@@ -106,26 +94,28 @@
 
 ## 📦 方式一：下载 Windows x64 全功能桌面安装包（推荐）
 
-1. 下载 [GetJob-2.6.0-full-windows-x64.msi][latest]。
+1. 下载 [GetJob-2.6.2-full-windows-x64.msi][latest]。普通用户只需这一份文件。
    **安装包未做 Authenticode 签名**。请先对照[正式版说明][notes]核对 SHA-256；
    若系统提示未知发布者，不要关闭系统保护或在校验不一致时继续安装。
 2. 升级前先在工作台导出 JSON，从托盘退出旧版，备份 `%APPDATA%\GetJob`。
    **从旧版升级前**，若在安装目录（默认 `%LOCALAPPDATA%\GetJob`）存放了自己的文件，请先移出。
    升级仍会调用旧包的卸载程序，v2.5.2 会递归清理该目录。
    不要用空白数据库模板覆盖现有数据库。旧版试用包和全功能版的数据目录不同。
-3. 双击 MSI 安装或覆盖升级，再从桌面或开始菜单启动 GetJob。
+3. 双击 MSI。首次安装可以更改目标文件夹，升级沿用原目录。核对确认页的路径和版本，安装后从桌面或开始菜单启动 GetJob。
    安装包自带 Java、Node 和 PDFBox；使用招聘网站还需本机 Chrome 或 Microsoft Edge。
 4. 从控制中心打开工作台，默认地址是 `http://127.0.0.1:9527/`。首次使用先核对简历，
-   再按需配置 AI、消息渠道和平台账号。先用“抓岗打分”核对结果，确认后再申请。
+   再按需配置 AI、消息渠道和平台账号。先用「抓岗预览」核对结果，确认后再申请。
 
-全功能版从 [GitHub Releases](https://github.com/Doctoryian/get_jobs/releases)
-手动下载安装更新。便携试用版的更新提醒不适用于全功能版。
+**检查更新：** 从 v2.6.2 起，全功能版可在「关于与更新」手动检查，或开启默认关闭的「自动检查更新」。
+开启后会在启动时及运行中每 6 小时检查一次。发现新版时由你决定是否打开下载页，不会静默安装。
+使用旧版时，请先从 [GitHub Releases](https://github.com/Doctoryian/get_jobs/releases) 手动升级。
 
 ### 安全卸载与重装
 
-在桌面控制中心底部点「安全卸载」。若有抓岗、投递或排队任务，请先等它结束或点「全部停止」。
+在桌面控制中心的「设置」中点「安全卸载」。若有抓岗、投递或排队任务，请先等它结束或点「全部停止」。
 在应用里取消不会退出；选择「退出并继续卸载」后，程序关闭本地服务，再由 Windows 确认。
-若在 Windows 确认框取消，程序仍已安装，可重新打开。也可先完全退出，再从 Windows「已安装的应用」卸载。
+若在 Windows 确认框取消，程序仍已安装，可重新打开。完全退出后，也可用安装目录或开始菜单里的「卸载 GetJob」，
+或从 Windows「已安装的应用」卸载。
 
 自 v2.5.3 起，只移除安装包管理的程序文件、快捷方式与指向本安装的开机自启项。
 **卸载不会清除隐私资料**：简历、投递记录、API 密钥、配置和登录资料仍在本机。请妥善保护备份；
@@ -137,7 +127,12 @@
 
 ### 环境要求
 
-- **JDK 21**（推荐 Eclipse Temurin 21）
+技术栈：[Spring Boot 3.5](https://spring.io/projects/spring-boot) ·
+[Gradle 9.7](https://gradle.org/) · [SQLite 3](https://www.sqlite.org/) ·
+[Patchright 1.62](https://github.com/Kaliiiiiiiiii-Vinyzu/patchright) ·
+[Next.js 16](https://nextjs.org/) · [React 19](https://react.dev/)
+
+- **JDK 21**（推荐 [Eclipse Temurin 21](https://adoptium.net/temurin/releases/?version=21)）
 - **SQLite 空白模板** `db/getjobs.db.template`
 - **Node.js 24 / pnpm**（编译前端和运行浏览器驱动）
 - **可选 Python 3.11+**（替代 PDF 解析器需要 `pypdfium2` 和 `Pillow`）
@@ -240,7 +235,7 @@ Pop-Location
 python -B src/test/fixtures/full-desktop-smoke.py "$env:LOCALAPPDATA\GetJob"
 
 # 4. 可选：另行构建轻量工作台 ZIP，不是上述全功能 MSI
-.\gradlew.bat --offline desktopPortableZip '-PdesktopPackageVersion=2.6.0'
+.\gradlew.bat --offline desktopPortableZip
 ```
 
 ### 生成 Windows 全功能 MSI
@@ -261,7 +256,7 @@ $inputs = @{
 .\packaging\windows\package-full-msi.ps1 @inputs
 ```
 
-输出位于 `build/desktop-full/package-2.6.0/msi/`。脚本校验版本、驱动、运行时和空白模板，
+本版默认输出到 `build/desktop-full/package-2.6.2/msi/`。脚本校验版本、驱动、运行时和空白模板，
 不覆盖旧产物，不签名或发布。更换依赖后应先复核来源、许可和内容，再更新脚本的校验值。
 构建时需要 Windows 自带的 cscript 与 MSXML 6；打包脚本检查最终 MSI，拒绝递归删除规则。
 发版前在隔离环境验证升级后只有一条安装记录，取消时不丢自启，卸载和重装保留资料，并运行上述冒烟测试。
@@ -270,14 +265,17 @@ $inputs = @{
 
 ---
 
-## 🖼️ 界面预览
+## 界面预览
 
-![运行日志](doc/imgs/%E8%BF%90%E8%A1%8C%E6%97%A5%E5%BF%97.png)
-![AI与通知配置](doc/imgs/AI%E9%85%8D%E7%BD%AE.png)
-![BOSS配置](doc/imgs/boss%E9%85%8D%E7%BD%AE.png)
-![BOSS岗位分析](doc/imgs/boss%E5%B2%97%E4%BD%8D%E5%88%86%E6%9E%90.png)
-![猎聘配置](doc/imgs/%E7%8C%8E%E8%81%98%E9%85%8D%E7%BD%AE.png)
-![猎聘岗位分析](doc/imgs/%E7%8C%8E%E8%81%98%E5%B2%97%E4%BD%8D%E5%88%86%E6%9E%90.png)
+以下为 v2.6.2 的实际界面，使用示例岗位和模拟登录状态。点击图片可查看原图。
+
+| 桌面 · 概览 | 桌面 · 平台与任务 |
+| --- | --- |
+| [![浅色概览：简历、定时计划、投递用量和四平台状态](doc/imgs/desktop-overview.png)](doc/imgs/desktop-overview.png) | [![深色任务页：按平台预览、核对和投递岗位](doc/imgs/desktop-tasks.png)](doc/imgs/desktop-tasks.png) |
+
+| 工作台 · 导入与核对简历 | 工作台 · 候选岗位 |
+| --- | --- |
+| [![本机识别简历后核对文字并保存版本](doc/imgs/resume-import.png)](doc/imgs/resume-import.png) | [![筛选岗位，查看薪资变化、HR 活跃记录和黑名单提示](doc/imgs/candidate-radar.png)](doc/imgs/candidate-radar.png) |
 
 ---
 
