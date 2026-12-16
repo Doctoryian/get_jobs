@@ -4,8 +4,84 @@ import { useEffect, useMemo, useSyncExternalStore } from 'react'
 import { bossPostingId, emptyWorkspace, parseWorkspace, withBossClosures, type Workspace } from './workspace.ts'
 
 const KEY = 'get-jobs:workspace:v1'
+const MIRROR_OPT_IN_KEY = 'get-jobs:workspace-mirror:v1'
 const UPDATE = 'get-jobs:workspace-updated'
 const EMPTY = emptyWorkspace()
+let mirrorTimer: ReturnType<typeof setTimeout> | undefined
+
+export function isWorkspaceMirrorEnabled(): boolean {
+  try {
+    return window.localStorage.getItem(MIRROR_OPT_IN_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
+export function setWorkspaceMirrorEnabled(enabled: boolean): void {
+  try {
+    if (enabled) window.localStorage.setItem(MIRROR_OPT_IN_KEY, '1')
+    else window.localStorage.removeItem(MIRROR_OPT_IN_KEY)
+  } catch {
+    // ignore storage restriction
+  }
+}
+
+export async function syncWorkspaceMirrorNow(data: Workspace): Promise<{
+  updatedAt: string; jobsCount: number; resumesCount: number; sizeBytes: number
+}> {
+  const raw = JSON.stringify(data)
+  const response = await fetch('/api/workspace/mirror', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ payload: raw }),
+  })
+  const json = await response.json().catch(() => null)
+  if (!response.ok || !json?.success) {
+    throw new Error(typeof json?.message === 'string' ? json.message : '同步本机数据库镜像失败，请确认本机服务正在运行。')
+  }
+  const saved = json.data ?? json
+  return {
+    updatedAt: String(saved.updatedAt || ''),
+    jobsCount: Number(saved.jobsCount ?? data.jobs.length),
+    resumesCount: Number(saved.resumesCount ?? data.resumes.length),
+    sizeBytes: Number(saved.bytesSize ?? saved.sizeBytes ?? raw.length),
+  }
+}
+
+export async function fetchWorkspaceMirror(): Promise<{
+  exists: boolean; rawJson?: string; updatedAt?: string; jobsCount?: number; resumesCount?: number
+}> {
+  const response = await fetch('/api/workspace/mirror', { cache: 'no-store' })
+  const json = await response.json().catch(() => null)
+  if (!response.ok || !json?.success) {
+    throw new Error(typeof json?.message === 'string' ? json.message : '读取本机数据库镜像失败，请确认本机服务正在运行。')
+  }
+  const mirror = json.data ?? json
+  const rawJson = typeof mirror.payload === 'string' ? mirror.payload : (typeof mirror.rawJson === 'string' ? mirror.rawJson : undefined)
+  if (!mirror.exists || !rawJson) {
+    return { exists: false }
+  }
+  return {
+    exists: true,
+    rawJson,
+    updatedAt: String(mirror.updatedAt || ''),
+    jobsCount: Number(mirror.jobsCount ?? 0),
+    resumesCount: Number(mirror.resumesCount ?? 0),
+  }
+}
+
+function scheduleBackgroundMirror(raw: string) {
+  if (!isWorkspaceMirrorEnabled()) return
+  if (mirrorTimer) clearTimeout(mirrorTimer)
+  mirrorTimer = setTimeout(() => {
+    mirrorTimer = undefined
+    void fetch('/api/workspace/mirror', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ payload: raw }),
+    }).catch(() => { /* silent background mirror: localStorage is already authoritative */ })
+  }, 1500)
+}
 type Snapshot = { data: Workspace; ready: boolean; error: string }
 const SERVER: Snapshot = { data: EMPTY, ready: false, error: '' }
 const UNAVAILABLE: Snapshot = { data: EMPTY, ready: true, error: '浏览器存储不可用。可体验示例，但无法保存工作台。' }
@@ -129,6 +205,7 @@ function writeWorkspace(data: Workspace, beforeWrite?: () => void) {
   }
   current = { raw, snapshot: { data, ready: true, error: '' } }
   window.dispatchEvent(new Event(UPDATE))
+  scheduleBackgroundMirror(raw)
 }
 
 export function clearWorkspace(checkpoint: WorkspaceCheckpoint) {

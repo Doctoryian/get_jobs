@@ -48,6 +48,15 @@ public class JobMatchCandidateEntity {
     @TableField(exist = false)
     private RadarFact radar;
 
+    /** 0-Token 站内企业画像与风控摘要，列表渲染时本地附带，不产生外网请求。 */
+    public record CompanyBrief(String industry, String scale, String financingStage,
+                               String riskLevel, int riskScore, String stance,
+                               String insuredCount, int postingCount, int repostCount,
+                               String topAlert, boolean aiReviewed) {}
+
+    @TableField(exist = false)
+    private CompanyBrief companyBrief;
+
     @TableId(type = IdType.AUTO)
     private Long id;
 

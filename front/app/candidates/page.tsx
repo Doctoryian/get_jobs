@@ -8,12 +8,14 @@ import {
   Ban,
   BarChart3,
   BookmarkPlus,
+  Building2,
   ChevronDown,
   ChevronUp,
   Copy,
   Download,
   ExternalLink,
   FileText,
+  Keyboard,
   Layers,
   Loader2,
   Play,
@@ -32,6 +34,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { API_BASE } from '@/lib/api'
 import { BossCapacity, BossLastRun, BossSignals, bossBlock, type BossQuota, type BossReport } from '@/app/components/BossStatus'
+import CompanyDossierDrawer, { companyStanceLabel } from '@/app/components/CompanyDossierDrawer'
 import DeliveryReviewDialog from '@/app/components/DeliveryReviewDialog'
 import PageHeader from '@/app/components/PageHeader'
 import JevReview from './JevReview'
@@ -260,6 +263,10 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const [savingGreetingId, setSavingGreetingId] = useState<number | null>(null)
   const [queueBusy, setQueueBusy] = useState(false)
   const [delivering, setDelivering] = useState(false)
+  const [exportAllBusy, setExportAllBusy] = useState(false)
+  const [groupByCompany, setGroupByCompany] = useState(false)
+  const [activeIndex, setActiveIndex] = useState<number>(-1)
+  const [dossierTarget, setDossierTarget] = useState<{ companyName: string; candidateId?: number } | null>(null)
   const [handoff, setHandoff] = useState<{ candidateId: number; jobId: string } | null>(null)
   const [notice, setNotice] = useState<{ text: string; isError: boolean; candidateId?: number } | null>(null)
 
@@ -445,6 +452,57 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
 
   const visibleCandidates = candidates
   const deliverableItems = useMemo(() => candidates.filter(item => canReviewCandidate(item, minimum)), [candidates, minimum])
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.ctrlKey || event.metaKey || event.altKey || dossierTarget || reviewing) return
+      const el = event.target as HTMLElement | null
+      const isTextInput = !!el && (
+        el.tagName === 'TEXTAREA' ||
+        el.tagName === 'SELECT' ||
+        el.isContentEditable ||
+        (el.tagName === 'INPUT' && !['checkbox', 'radio', 'button', 'submit'].includes((el as HTMLInputElement).type))
+      )
+      if (isTextInput) return
+      if (!visibleCandidates.length) return
+      const key = event.key.toLowerCase()
+      if (key === 'j' || key === 'k') {
+        event.preventDefault()
+        setActiveIndex(prev => {
+          const next = key === 'j'
+            ? (prev < 0 ? 0 : Math.min(visibleCandidates.length - 1, prev + 1))
+            : (prev <= 0 ? 0 : prev - 1)
+          const item = visibleCandidates[next]
+          if (item) {
+            requestAnimationFrame(() => document.getElementById(`candidate-card-${item.id}`)?.scrollIntoView({ behavior: 'smooth', block: 'center' }))
+          }
+          return next
+        })
+      } else if (key === 'e' || key === 'b' || key === 'y') {
+        const idx = activeIndex >= 0 && activeIndex < visibleCandidates.length ? activeIndex : 0
+        const current = visibleCandidates[idx]
+        if (!current) return
+        if (activeIndex < 0) setActiveIndex(idx)
+        if (key === 'e' && current.companyName?.trim()) {
+          event.preventDefault()
+          setDossierTarget({ companyName: current.companyName, candidateId: current.id })
+        } else if (key === 'b') {
+          event.preventDefault()
+          setExpandedId(prev => prev === current.id ? null : current.id)
+        } else if (key === 'y' && canReviewCandidate(current, minimum) && !delivering && !loading && !savingPolicy) {
+          event.preventDefault()
+          setSelectedDrafts(prev => {
+            const next = new Map(prev)
+            if (next.has(current.id)) next.delete(current.id)
+            else next.set(current.id, current)
+            return next
+          })
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [visibleCandidates, activeIndex, dossierTarget, reviewing, minimum, delivering, loading, savingPolicy])
   const selection = deliverableItems.filter(item => selectedDrafts.has(item.id))
   const incomplete = selection.length !== selectedDrafts.size
   const draftIssue = (item: CandidateItem) => {
@@ -520,6 +578,64 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     ].map(spreadsheetText))
     exportCsvFile(`GetJob-候选岗位-${localDateKey()}.csv`, headers, rows)
     showNotice(`已导出 ${visibleCandidates.length} 条候选岗位至 CSV（Excel 可直接打开）。`)
+  }
+
+  const handleExportAllCsv = async () => {
+    if (total === 0 || exportAllBusy) {
+      if (total === 0) showNotice('当前筛选结果为空，无法导出。', true)
+      return
+    }
+    setExportAllBusy(true)
+    try {
+      const collected: CandidateItem[] = []
+      const batchSize = 300
+      const pagesToFetch = Math.min(20, Math.ceil(total / batchSize))
+      for (let p = 1; p <= pagesToFetch; p++) {
+        const params = new URLSearchParams({ platform, page: String(p), size: String(batchSize) })
+        if (view.radar !== 'ALL') params.set('radar', view.radar)
+        if (target) params.set('candidateId', target)
+        if (view.roundId) params.set('roundId', view.roundId)
+        if (view.sort !== 'SCORE') params.set('sort', view.sort)
+        if (view.signal !== 'ALL') params.set('signal', view.signal)
+        if (decision !== 'all') params.set('decision', decision)
+        if (minScoreFilter > 0) params.set('minScore', String(minScoreFilter))
+        if (queryText.trim()) params.set('q', queryText.trim())
+        if (onlyDoubleRest) params.set('onlyDoubleRest', 'true')
+        if (hideRedFlags) params.set('hideRedFlags', 'true')
+        const res = await fetch(`${API_BASE}/api/match/candidates?${params}`, { cache: 'no-store' })
+        if (!res.ok) throw new Error('拉取全部候选失败')
+        const json = await res.json()
+        const chunk: CandidateItem[] = Array.isArray(json?.items) ? json.items : []
+        collected.push(...chunk)
+        if (chunk.length < batchSize) break
+      }
+      if (!collected.length) {
+        showNotice('未读取到可导出的候选岗位。', true)
+        return
+      }
+      const headers = ['分数', '平台', '状态', '公司', '岗位', '薪资', '城市', '福利标签', '风险标签', '匹配亮点', '风险/拦截原因', '命中简历', '岗位链接']
+      const rows = collected.map((c) => [
+        scoreLabel(c),
+        PLATFORM_META[c.platform]?.label || c.platform,
+        exportStatus(c, minimum),
+        c.companyName,
+        c.jobName,
+        c.salary || '',
+        c.location || '',
+        c.benefitTags || '',
+        c.redFlagTags || '',
+        c.matchedEvidence || '',
+        c.riskReason || '',
+        c.delivered === 1 ? (c.deliveryTrace?.resumeLabel || '未记录') : (c.resumeLabel || ''),
+        candidateLink(c),
+      ].map(spreadsheetText))
+      exportCsvFile(`GetJob-全部候选-${localDateKey()}.csv`, headers, rows)
+      showNotice(`已导出全部命中结果共 ${collected.length} 条至 CSV。`)
+    } catch (e) {
+      showNotice(e instanceof Error ? e.message : '导出全部失败。', true)
+    } finally {
+      setExportAllBusy(false)
+    }
   }
 
   const handleExportMarkdown = () => {
@@ -1136,12 +1252,25 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                 />
                 <span>隐藏红旗风险</span>
               </label>
+              <label className="flex cursor-pointer items-center gap-1 rounded-md border px-2 py-1 text-xs">
+                <input
+                  type="checkbox"
+                  className="h-3.5 w-3.5 accent-primary"
+                  checked={groupByCompany}
+                  onChange={(e) => setGroupByCompany(e.target.checked)}
+                />
+                <span>按公司聚类</span>
+              </label>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
-            <div className="text-xs text-muted-foreground">
-              共 <strong>{total}</strong> 条 · 本页 {visibleCandidates.length} 条 · 可选 {deliverableItems.length} 条 · 已选 {selectedDrafts.size} 条
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span>共 <strong>{total}</strong> 条 · 本页 {visibleCandidates.length} 条 · 可选 {deliverableItems.length} 条 · 已选 {selectedDrafts.size} 条</span>
+              <span className="hidden items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] lg:inline-flex" title="焦点不在输入框时可用键盘极速审岗">
+                <Keyboard className="size-3 text-primary" aria-hidden />
+                J/K 切岗 · E 企业风险 · Y 勾选 · B 诊断
+              </span>
             </div>
             <div className="flex items-center gap-2 text-xs">
               <Button type="button" size="sm" variant="outline" disabled={page <= 1 || loading} onClick={() => changePage(page - 1)}>上一页</Button>
@@ -1171,6 +1300,12 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                 <Download className="mr-1 h-3.5 w-3.5" />
                 导出本页 CSV
               </Button>
+              {total > PAGE_SIZE && (
+                <Button type="button" size="sm" variant="outline" disabled={exportAllBusy || loading} onClick={() => void handleExportAllCsv()}>
+                  {exportAllBusy ? <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" /> : <Download className="mr-1 h-3.5 w-3.5" />}
+                  导出全部 CSV
+                </Button>
+              )}
               <Button type="button" size="sm" variant="outline" onClick={handleExportMarkdown}>
                 <FileText className="mr-1 h-3.5 w-3.5" />
                 导出本页 MD
@@ -1215,13 +1350,15 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         </Card>
       ) : (
         <div className="space-y-3">
-          {visibleCandidates.map((item) => {
+          {(() => {
+            const renderCard = (item: CandidateItem, index: number) => {
             const pMeta = PLATFORM_META[item.platform] || { label: item.platform, cls: 'bg-muted text-foreground' }
             const dMeta = DECISION_META[item.decision] || { label: unscoredLabels[item.decision] || item.decision, cls: 'bg-muted text-muted-foreground' }
             const canSelect = canReviewCandidate(item, minimum)
             const issue = matchIssue(item, minimum)
             const checked = selectedDrafts.has(item.id)
             const expanded = expandedId === item.id
+            const isKeyboardActive = index === activeIndex
             const edit = greetingDrafts[item.id]
             const saved = item.greetingDraft ?? ''
             const draftVal = edit?.text ?? saved
@@ -1230,9 +1367,21 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             const excess = draftVal.length - GREETING_LIMIT
             const bTags = splitTags(item.benefitTags)
             const rTags = splitTags(item.redFlagTags)
+            const brief = item.companyBrief
+            const stanceTag = companyStanceLabel(brief?.stance)
+            const riskBadgeCls = brief?.riskLevel === 'HIGH'
+              ? 'border-rose-300 bg-rose-100 text-rose-800 dark:border-rose-700/60 dark:bg-rose-950/70 dark:text-rose-200'
+              : brief?.riskLevel === 'MEDIUM'
+                ? 'border-amber-300 bg-amber-100 text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/70 dark:text-amber-200'
+                : 'border-emerald-300 bg-emerald-100 text-emerald-800 dark:border-emerald-700/60 dark:bg-emerald-950/70 dark:text-emerald-200'
+            const riskLabelText = brief?.riskLevel === 'HIGH' ? '高风险' : brief?.riskLevel === 'MEDIUM' ? '需核实' : '低风险'
 
             return (
-              <Card key={item.id} className={checked ? 'border-primary ring-1 ring-primary/30' : ''}>
+              <Card
+                key={item.id}
+                id={`candidate-card-${item.id}`}
+                className={checked ? 'border-primary ring-1 ring-primary/30' : isKeyboardActive ? 'border-primary/70 ring-2 ring-primary/25' : ''}
+              >
                 <CardContent className="p-4 text-xs">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="flex min-w-0 items-start gap-3">
@@ -1262,6 +1411,21 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                           <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${issue ? 'bg-muted text-muted-foreground' : dMeta.cls}`}>
                             {issue || dMeta.label}
                           </span>
+                          {brief && (
+                            <button
+                              type="button"
+                              onClick={() => setDossierTarget({ companyName: item.companyName, candidateId: item.id })}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition hover:opacity-85 ${riskBadgeCls}`}
+                              title="点击展开站内企业档案与五维风险测评"
+                            >
+                              企业{riskLabelText} {brief.riskScore}
+                            </button>
+                          )}
+                          {stanceTag && (
+                            <span className="rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">
+                              {stanceTag}
+                            </span>
+                          )}
                           {item.resumeLabel && (
                             <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[11px] text-primary">
                               命中简历：{item.resumeLabel}
@@ -1289,6 +1453,10 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                           <span className="text-muted-foreground">
                             {item.companyName}
                             {item.location ? ` · ${item.location}` : ''}
+                            {brief && (brief.industry || brief.scale || brief.financingStage)
+                              ? ` · ${[brief.industry, brief.scale, brief.financingStage].filter(Boolean).join(' / ')}`
+                              : ''}
+                            {brief?.insuredCount ? ` · 参保 ${brief.insuredCount}` : ''}
                             {item.keyword ? ` · 搜索词：${item.keyword}` : ''}
                           </span>
                         </div>
@@ -1317,6 +1485,18 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                     </div>
 
                     <div className="flex max-w-full flex-wrap items-center gap-1.5">
+                      {item.companyName?.trim() && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => setDossierTarget({ companyName: item.companyName, candidateId: item.id })}
+                          title="在当前页直接查看企业画像、五维风险测评、工商档案与避坑备注"
+                        >
+                          <Building2 className="mr-1 h-3.5 w-3.5 text-primary" />
+                          企业档案与风险
+                        </Button>
+                      )}
                       <Button
                         type="button"
                         size="sm"
@@ -1474,8 +1654,58 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                 </CardContent>
               </Card>
             )
-          })}
+            }
+
+            if (!groupByCompany) {
+              return visibleCandidates.map((item, idx) => renderCard(item, idx))
+            }
+
+            const grouped = new Map<string, Array<{ item: CandidateItem; idx: number }>>()
+            visibleCandidates.forEach((item, idx) => {
+              const key = item.companyName?.trim() || '未知公司'
+              const list = grouped.get(key) ?? []
+              list.push({ item, idx })
+              grouped.set(key, list)
+            })
+            return Array.from(grouped.entries()).map(([company, entries]) => {
+              const firstBrief = entries[0]?.item.companyBrief
+              return (
+                <details key={company} open className="rounded-xl border border-border bg-card/60 p-3">
+                  <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 text-sm font-semibold">
+                    <span className="flex flex-wrap items-center gap-2">
+                      <Building2 className="size-4 text-primary" aria-hidden />
+                      <span>{company}</span>
+                      <span className="rounded-full bg-muted px-2 py-0.5 text-xs font-normal text-muted-foreground">{entries.length} 个岗位</span>
+                      {firstBrief && (firstBrief.industry || firstBrief.scale) && (
+                        <span className="text-xs font-normal text-muted-foreground">
+                          {[firstBrief.industry, firstBrief.scale, firstBrief.financingStage].filter(Boolean).join(' · ')}
+                        </span>
+                      )}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={(e) => { e.preventDefault(); setDossierTarget({ companyName: company, candidateId: entries[0]?.item.id }) }}
+                      className="rounded-md border border-primary/30 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary hover:bg-primary/20"
+                    >
+                      查看企业档案与风险
+                    </button>
+                  </summary>
+                  <div className="mt-3 space-y-3">
+                    {entries.map(({ item, idx }) => renderCard(item, idx))}
+                  </div>
+                </details>
+              )
+            })
+          })()}
         </div>
+      )}
+      {dossierTarget && (
+        <CompanyDossierDrawer
+          companyName={dossierTarget.companyName}
+          candidateId={dossierTarget.candidateId}
+          onClose={() => setDossierTarget(null)}
+          onUpdated={() => void loadAll()}
+        />
       )}
     </div>
   )

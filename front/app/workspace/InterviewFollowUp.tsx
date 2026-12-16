@@ -1,8 +1,9 @@
 'use client'
 
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { CalendarClock, Plus } from 'lucide-react'
+import { CalendarClock, Plus, Sparkles } from 'lucide-react'
 import { Button } from '@/components/ui/button'
+import { parseInterviewInvite } from '@/lib/interview-parser'
 import { ACTION_CHANNELS, INTERVIEW_LIMITS, INTERVIEW_STATES, manualActionKey, saveInterview, setInterviewApplication,
   type InterviewDraft, type InterviewRound, type InterviewState, type InterviewTask, type Job, type interviewAgenda } from '@/lib/workspace'
 import { AreaField, Message, SelectField, TextField, errorText, todayName, uuid, type Desk } from './ui'
@@ -57,6 +58,8 @@ export function InterviewRounds({ job, desk }: { job: Job; desk: Desk }) {
   const [edit, setEdit] = useState<InterviewDraft>()
   const [error, setError] = useState('')
   const [saved, setSaved] = useState(false)
+  const [inviteText, setInviteText] = useState('')
+  const [parseHint, setParseHint] = useState('')
   const rounds = job.interviews ?? []
   const applications = new Map((desk.data.manualActions ?? []).filter(row => row.jobId === job.id && row.replyOn)
     .map(row => [manualActionKey(row), row]))
@@ -65,6 +68,21 @@ export function InterviewRounds({ job, desk }: { job: Job; desk: Desk }) {
     setEdit(row)
     setError('')
     setSaved(false)
+  }
+
+  function parseInviteIntoForm() {
+    const parsed = parseInterviewInvite(inviteText, desk.today)
+    if (parsed.matchedFields === 0) {
+      setParseHint('未识别到明确的日期、时间或轮次。可直接点上方「新增面试记录」手动填写。')
+      return
+    }
+    const draft = newInterviewDraft(rounds.length, parsed.date || desk.today)
+    draft.time = parsed.time
+    if (parsed.label) draft.label = parsed.label
+    if (parsed.nextStep) draft.nextStep = parsed.nextStep
+    setParseHint(`已识别 ${parsed.matchedFields} 项信息并预填下方表单，请核对后保存。`)
+    setInviteText('')
+    begin(draft)
   }
 
   function save(row: InterviewDraft) {
@@ -96,6 +114,28 @@ export function InterviewRounds({ job, desk }: { job: Job; desk: Desk }) {
     </div>
     {saved && <Message>面试记录已保存。</Message>}
     {error && <Message error>{error}</Message>}
+    {parseHint && <Message>{parseHint}</Message>}
+    {!edit && rounds.length < INTERVIEW_LIMITS.rounds && (
+      <details className="ws-disclosure">
+        <summary><Sparkles size={14} className="mr-1 inline-block" aria-hidden="true" />粘贴 HR 约面消息一键解析（0 Token）</summary>
+        <div className="ws-stack">
+          <textarea
+            rows={2}
+            value={inviteText}
+            onChange={e => setInviteText(e.target.value)}
+            placeholder="例如：您好，约明天下午 2 点半技术一面，腾讯会议号 123-456-789"
+            className="ws-control min-h-[4rem] w-full py-2 text-xs"
+            aria-label="HR 约面消息原文"
+          />
+          <div className="ws-actions">
+            <Button type="button" size="sm" variant="outline" disabled={!inviteText.trim()} onClick={parseInviteIntoForm}>
+              解析并预填表单
+            </Button>
+            <span className="ws-muted text-xs">纯本机正则解析，不会自动保存，预填后由你核对确认。</span>
+          </div>
+        </div>
+      </details>
+    )}
     {edit && <InterviewForm key={edit.id} draft={edit} onSave={save} onCancel={() => { setEdit(undefined); setError('') }} />}
     {!rounds.length && !edit && <p className="ws-muted">暂无面试记录。收到通知后，可以先记一条。</p>}
     {rounds.length > 0 && <ul className="ws-stack">

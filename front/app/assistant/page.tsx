@@ -1,16 +1,20 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import {
   AlertTriangle,
   ArrowLeft,
+  BookmarkPlus,
   CheckCircle2,
   Copy,
+  Download,
   FileEdit,
   Loader2,
   MessageSquareQuote,
   Mic,
+  Printer,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -22,6 +26,8 @@ import { Textarea } from '@/components/ui/textarea'
 import PageHeader from '@/app/components/PageHeader'
 import { API_BASE } from '@/lib/api'
 import { jdLabel, scoreLabel, type CandidateItem as CandidateOption } from '@/lib/candidate-pool'
+import { LIMITS, RESUME_SECTION_LIMITS, type Resume } from '@/lib/workspace'
+import { commitWorkspace } from '@/lib/workspace-store'
 
 type AssistantTab = 'tailor' | 'reply' | 'interview'
 
@@ -86,6 +92,10 @@ export default function CareerAssistantPage() {
 
   // 模式 1：定向改简历
   const [tailorData, setTailorData] = useState<TailorResult | null>(null)
+  const [selectedBulletIdxs, setSelectedBulletIdxs] = useState<number[]>([])
+  const [editedBullets, setEditedBullets] = useState<Record<number, string>>({})
+  const [editingBulletIdx, setEditingBulletIdx] = useState<number | null>(null)
+  const [printPreviewOpen, setPrintPreviewOpen] = useState(false)
 
   // 模式 2：HR 回复起草器
   const [hrMessage, setHrMessage] = useState('')
@@ -114,6 +124,10 @@ export default function CareerAssistantPage() {
     cancelPending()
     setSelectedCandidateId('')
     setTailorData(null)
+    setSelectedBulletIdxs([])
+    setEditedBullets({})
+    setEditingBulletIdx(null)
+    setPrintPreviewOpen(false)
     setReplyData(null)
     setQuestions([])
     setActiveQuestionIdx(0)
@@ -223,13 +237,116 @@ export default function CareerAssistantPage() {
 
   const handleTailorResume = () => {
     setTailorData(null)
+    setSelectedBulletIdxs([])
+    setEditedBullets({})
+    setEditingBulletIdx(null)
+    setPrintPreviewOpen(false)
     return request<TailorResult>('tailor', 'tailor-resume', { jdText }, '生成定向改简历失败', data => {
       const sections = [data.matchedHighlights, data.tailoredBullets, data.honestGaps, data.atsKeywords]
       if (!sections.every(Array.isArray) || !sections.some(section => section.length)) return false
       setTailorData(data)
-      showNotice('已生成简历建议，请逐条核实经历和指标。')
+      setSelectedBulletIdxs(data.tailoredBullets.map((_, idx) => idx))
+      showNotice('已生成简历建议，请逐条核实经历和指标，勾选后可导出单岗定制 PDF 或保存为工作台副本。')
       return true
     })
+  }
+
+  const toggleBullet = (idx: number) => {
+    setSelectedBulletIdxs(prev => (prev.includes(idx) ? prev.filter(i => i !== idx) : [...prev, idx].sort((a, b) => a - b)))
+  }
+
+  const resolvedBulletText = (idx: number, fallback: string) => (editedBullets[idx] ?? fallback).trim()
+
+  const buildTailoredResumeDoc = () => {
+    if (!tailorData) return null
+    const targetCompany = (company || tailorData.targetCompany || '目标公司').trim()
+    const targetRole = (jobTitle || tailorData.targetTitle || '目标岗位').trim()
+    const baseLabel = (tailorData.resumeLabel || '当前绑定简历').trim()
+    const chosenBullets = tailorData.tailoredBullets
+      .map((b, idx) => ({ idx, section: b.section, text: resolvedBulletText(idx, b.rewritten) }))
+      .filter(item => selectedBulletIdxs.includes(item.idx) && item.text.length > 0)
+    const uniqueHighlights = Array.from(new Set(tailorData.matchedHighlights.map(s => s.trim()).filter(Boolean)))
+    const uniqueKeywords = Array.from(new Set(tailorData.atsKeywords.map(s => s.trim()).filter(Boolean)))
+    const hasPlaceholder = chosenBullets.some(b => /【请补充|请核实|待补充/.test(b.text))
+    const evidenceLines = chosenBullets.map(b => `[${b.section}] ${b.text}`).join('\n\n')
+    const summaryText = uniqueHighlights.map(h => `• ${h}`).join('\n')
+    const skillsText = uniqueKeywords.join('、')
+    const plainText = [
+      `${targetCompany} · ${targetRole}（定向简历摘要）`,
+      `基准简历：${baseLabel}`,
+      '',
+      uniqueHighlights.length ? `【核心契合亮点】\n${summaryText}` : '',
+      uniqueKeywords.length ? `【核心关键词】\n${skillsText}` : '',
+      chosenBullets.length ? `【定向优化经历要点】\n${evidenceLines}` : '',
+    ].filter(Boolean).join('\n\n')
+    return {
+      targetCompany,
+      targetRole,
+      baseLabel,
+      chosenBullets,
+      uniqueHighlights,
+      uniqueKeywords,
+      hasPlaceholder,
+      summaryText,
+      skillsText,
+      evidenceLines,
+      plainText,
+    }
+  }
+
+  const handleDownloadTailoredTxt = () => {
+    const doc = buildTailoredResumeDoc()
+    if (!doc) return
+    try {
+      const blob = new Blob([doc.plainText], { type: 'text/plain;charset=utf-8' })
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      const safeName = `${doc.targetCompany}-${doc.targetRole}-定制简历.txt`.replace(/[\\/:*?"<>|]/g, '_')
+      a.download = safeName
+      a.click()
+      URL.revokeObjectURL(url)
+      showNotice('已下载定向简历纯文本。')
+    } catch {
+      showNotice('下载失败，请尝试复制正文。', true)
+    }
+  }
+
+  const handleSaveTailoredToWorkspace = () => {
+    const doc = buildTailoredResumeDoc()
+    if (!doc) return
+    if (doc.chosenBullets.length === 0 && doc.uniqueHighlights.length === 0) {
+      showNotice('请至少勾选一条改写要点后再保存到工作台。', true)
+      return
+    }
+    try {
+      let savedName = ''
+      commitWorkspace(before => {
+        if (before.resumes.length >= LIMITS.resumes) {
+          throw new Error(`工作台简历已达上限（${LIMITS.resumes} 份），请先在「简历材料」整理后再保存。`)
+        }
+        const rawBase = `${doc.targetCompany}·${doc.targetRole}定制版`.replace(/\s+/g, '')
+        let candidate = rawBase.slice(0, 64)
+        let seq = 2
+        while (before.resumes.some(r => r.name === candidate)) {
+          const suffix = `(${seq++})`
+          candidate = rawBase.slice(0, 64 - suffix.length) + suffix
+        }
+        savedName = candidate
+        const nextResume: Resume = {
+          id: globalThis.crypto.randomUUID(),
+          name: candidate,
+          target: `${doc.targetCompany} · ${doc.targetRole}`.slice(0, 120),
+          summary: doc.summaryText.slice(0, 1200),
+          skills: doc.skillsText.slice(0, 400),
+          evidence: doc.evidenceLines.slice(0, RESUME_SECTION_LIMITS.evidence),
+        }
+        return { ...before, resumes: [nextResume, ...before.resumes] }
+      })
+      showNotice(`已保存为工作台简历副本「${savedName}」，可在首页「简历材料」中关联目标岗位或打印 PDF。`)
+    } catch (e) {
+      showNotice(e instanceof Error ? e.message : '保存工作台副本失败。', true)
+    }
   }
 
   const editReply = (message: string, intent: string) => {
@@ -460,21 +577,128 @@ export default function CareerAssistantPage() {
                 </div>
 
                 <div className="space-y-2.5">
-                  <div className="font-semibold text-foreground">AI 改写草稿 · 尚未核实</div>
-                  <p className="text-sm text-muted-foreground">请逐句核对经历、数字和单位。没有依据的表述不要采用；复制不会写入简历。</p>
-                  {tailorData.tailoredBullets.map((b) => (
-                    <div key={JSON.stringify(b)} className="rounded-lg border bg-muted/30 p-3.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-semibold text-primary">{b.section}</span>
-                        <Button type="button" size="sm" variant="ghost" onClick={() => void copyText(b.rewritten)}>
-                          <Copy className="mr-1 h-3.5 w-3.5" /> 复制
-                        </Button>
-                      </div>
-                      {b.beforeHint && <div className="mt-1 text-[11px] text-muted-foreground">原侧重点：{b.beforeHint}</div>}
-                      <p className="mt-1.5 leading-relaxed text-foreground">{b.rewritten}</p>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="font-semibold text-foreground">AI 改写草稿 · 尚未核实（已勾选 {selectedBulletIdxs.length} / {tailorData.tailoredBullets.length} 条）</div>
+                      <p className="text-xs text-muted-foreground">请逐句核对经历、数字和单位，可点击「修改/补指标」把占位符替换为你的真实数据，再导出定制 PDF 或存为工作台副本。</p>
                     </div>
-                  ))}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button type="button" size="sm" variant="outline" onClick={() => setPrintPreviewOpen(v => !v)}>
+                        <Printer className="mr-1.5 h-3.5 w-3.5" />
+                        {printPreviewOpen ? '收起定制 PDF 预览' : '预览并导出本岗定制 PDF'}
+                      </Button>
+                      <Button type="button" size="sm" variant="secondary" onClick={handleSaveTailoredToWorkspace}>
+                        <BookmarkPlus className="mr-1.5 h-3.5 w-3.5" />
+                        保存为工作台定制简历副本
+                      </Button>
+                    </div>
+                  </div>
+                  {(() => {
+                    const doc = buildTailoredResumeDoc()
+                    return doc?.hasPlaceholder ? (
+                      <div className="flex items-start gap-2 rounded-lg border border-amber-300/80 bg-amber-50/80 px-3 py-2 text-[11px] text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/35 dark:text-amber-200">
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                        <span>已勾选的要点中仍包含「【请补充…】」等占位提示，建议先点击对应条目的「修改/补指标」填入真实可核实数据，再打印 PDF。</span>
+                      </div>
+                    ) : null
+                  })()}
+                  {tailorData.tailoredBullets.map((b, idx) => {
+                    const checked = selectedBulletIdxs.includes(idx)
+                    const currentText = resolvedBulletText(idx, b.rewritten)
+                    const isEditing = editingBulletIdx === idx
+                    return (
+                      <div key={`${b.section}-${idx}`} className={`rounded-lg border p-3.5 transition-colors ${checked ? 'border-primary/30 bg-muted/30' : 'border-border/60 bg-muted/10 opacity-70'}`}>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <label className="inline-flex cursor-pointer items-center gap-2">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleBullet(idx)}
+                              className="h-3.5 w-3.5 accent-primary"
+                            />
+                            <span className="font-semibold text-primary">{b.section}</span>
+                          </label>
+                          <div className="flex items-center gap-1">
+                            <Button type="button" size="sm" variant="ghost" onClick={() => setEditingBulletIdx(isEditing ? null : idx)}>
+                              <FileEdit className="mr-1 h-3.5 w-3.5" /> {isEditing ? '完成修改' : '修改/补指标'}
+                            </Button>
+                            <Button type="button" size="sm" variant="ghost" onClick={() => void copyText(currentText)}>
+                              <Copy className="mr-1 h-3.5 w-3.5" /> 复制
+                            </Button>
+                          </div>
+                        </div>
+                        {b.beforeHint && <div className="mt-1 text-[11px] text-muted-foreground">原侧重点：{b.beforeHint}</div>}
+                        {isEditing ? (
+                          <Textarea
+                            rows={3}
+                            value={editedBullets[idx] ?? b.rewritten}
+                            onChange={e => setEditedBullets(prev => ({ ...prev, [idx]: e.target.value }))}
+                            className="mt-2 text-xs leading-relaxed"
+                          />
+                        ) : (
+                          <p className="mt-1.5 whitespace-pre-wrap leading-relaxed text-foreground">{currentText}</p>
+                        )}
+                      </div>
+                    )
+                  })}
                 </div>
+
+                {printPreviewOpen && (() => {
+                  const doc = buildTailoredResumeDoc()
+                  if (!doc) return null
+                  return (
+                    <div className="rounded-xl border border-primary/35 bg-card p-4 shadow-sm space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
+                        <div>
+                          <div className="text-sm font-semibold text-foreground">单岗定制简历 A4 打印预览</div>
+                          <p className="text-[11px] text-muted-foreground">单栏极简 ATS 友好排版；点击「打印 / 另存 A4 PDF」时页面会自动隐藏导航栏，只输出下方简历正文。</p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Button type="button" size="sm" variant="outline" onClick={handleDownloadTailoredTxt}>
+                            <Download className="mr-1.5 h-3.5 w-3.5" /> 下载纯文本 (.txt)
+                          </Button>
+                          <Button type="button" size="sm" onClick={() => window.print()}>
+                            <Printer className="mr-1.5 h-3.5 w-3.5" /> 打印 / 另存 A4 PDF
+                          </Button>
+                        </div>
+                      </div>
+                      <div className="rounded-lg border bg-background p-4 space-y-3 text-xs leading-relaxed">
+                        <div>
+                          <h3 className="text-base font-bold text-foreground">{doc.targetCompany} · {doc.targetRole}</h3>
+                          <p className="text-[11px] text-muted-foreground">基于已核对版本：{doc.baseLabel}</p>
+                        </div>
+                        {doc.uniqueHighlights.length > 0 && (
+                          <section>
+                            <div className="font-semibold text-foreground mb-1">核心契合亮点</div>
+                            <p className="whitespace-pre-wrap text-muted-foreground">{doc.summaryText}</p>
+                          </section>
+                        )}
+                        {doc.uniqueKeywords.length > 0 && (
+                          <section>
+                            <div className="font-semibold text-foreground mb-1">核心技能与关键词</div>
+                            <p className="text-muted-foreground">{doc.skillsText}</p>
+                          </section>
+                        )}
+                        {doc.chosenBullets.length > 0 && (
+                          <section>
+                            <div className="font-semibold text-foreground mb-1">定向优化项目经历</div>
+                            <p className="whitespace-pre-wrap text-foreground">{doc.evidenceLines}</p>
+                          </section>
+                        )}
+                      </div>
+                      {typeof document !== 'undefined' && createPortal(
+                        <article className="ws-resume-print" aria-hidden="true">
+                          <h1>{doc.targetCompany} · {doc.targetRole}</h1>
+                          <p>定向简历摘要（基准版本：{doc.baseLabel}）</p>
+                          {doc.summaryText && <section><h2>核心契合亮点</h2><p>{doc.summaryText}</p></section>}
+                          {doc.skillsText && <section><h2>核心技能与关键词</h2><p>{doc.skillsText}</p></section>}
+                          {doc.evidenceLines && <section><h2>定向优化项目经历</h2><p>{doc.evidenceLines}</p></section>}
+                        </article>,
+                        document.body,
+                      )}
+                    </div>
+                  )
+                })()}
 
                 {tailorData.atsKeywords.length > 0 && (
                   <div className="rounded-lg border p-3.5">

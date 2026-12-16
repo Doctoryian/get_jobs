@@ -106,6 +106,9 @@ public class ResumeMatchService {
     @Autowired(required = false)
     private BossResumeImageService bossResumeImageService;
 
+    @Autowired(required = false)
+    private CompanyDossierService companyDossierService;
+
     private volatile Map<String, Set<String>> deliveredKeyCache = Map.of();
     private volatile long deliveredKeyCacheAt = 0L;
 
@@ -1239,7 +1242,9 @@ public class ResumeMatchService {
         JobMatchCandidateMapper.filterTags(q, onlyDoubleRest, hideRedFlags);
         options.filter(q);
         if (options.needsSignals()) {
-            return options.signalPage(view, candidateMapper, bossService, page, size, minimum);
+            var signalResult = options.signalPage(view, candidateMapper, bossService, page, size, minimum);
+            if (companyDossierService != null) companyDossierService.attachBriefs(signalResult.items());
+            return signalResult;
         }
         long total = candidateMapper.selectCount(q);
         JobMatchCandidateMapper.selectPoolFields(view);
@@ -1249,6 +1254,7 @@ public class ResumeMatchService {
         var items = candidateMapper.selectList(q);
         if (bossService != null) bossService.attachBossFacts(items);
         CandidateRadar.attach(candidateMapper, items, options.round());
+        if (companyDossierService != null) companyDossierService.attachBriefs(items);
         return new CandidatePage(items, total, current, size, minimum);
     }
 

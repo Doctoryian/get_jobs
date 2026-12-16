@@ -1,20 +1,84 @@
 'use client'
 
 import { useRef, useState } from 'react'
-import { Download, ShieldCheck } from 'lucide-react'
+import { Database, Download, Loader2, RefreshCw, ShieldCheck, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { LIMITS, parseWorkspace, type Workspace } from '@/lib/workspace'
-import { captureWorkspaceCheckpoint, clearWorkspace, replaceWorkspace, WorkspaceChangedError, type WorkspaceCheckpoint } from '@/lib/workspace-store'
+import {
+  captureWorkspaceCheckpoint,
+  clearWorkspace,
+  fetchWorkspaceMirror,
+  isWorkspaceMirrorEnabled,
+  replaceWorkspace,
+  setWorkspaceMirrorEnabled,
+  syncWorkspaceMirrorNow,
+  WorkspaceChangedError,
+  type WorkspaceCheckpoint,
+} from '@/lib/workspace-store'
 import { Checkbox, Dialog, Field, Message, downloadLocal, errorText, type Desk } from './ui'
 
 export function DataTools({ desk, close, damaged, resetView }: { desk: Desk; close: () => void; damaged: boolean; resetView: () => void }) {
-  const [backup, setBackup] = useState<{ data: Workspace; checkpoint: WorkspaceCheckpoint }>()
+  const [backup, setBackup] = useState<{ data: Workspace; checkpoint: WorkspaceCheckpoint; sourceLabel?: string }>()
   const [agree, setAgree] = useState(false)
   const [clearing, setClearing] = useState<WorkspaceCheckpoint>()
   const [error, setError] = useState('')
+  const [mirrorStatus, setMirrorStatus] = useState('')
+  const [mirrorBusy, setMirrorBusy] = useState<'save' | 'load' | null>(null)
+  const [autoMirror, setAutoMirror] = useState(() => isWorkspaceMirrorEnabled())
   const loadToken = useRef(0)
   const backupInput = useRef<HTMLInputElement>(null)
   const clearTrigger = useRef<HTMLButtonElement>(null)
+
+  async function saveToLocalDb() {
+    setError('')
+    setMirrorStatus('')
+    setMirrorBusy('save')
+    try {
+      const res = await syncWorkspaceMirrorNow(desk.data)
+      setMirrorStatus(`已镜像到本机 SQLite 数据库（${res.jobsCount} 个岗位、${res.resumesCount} 份简历，更新于 ${res.updatedAt || '刚刚'}）。`)
+    } catch (cause) {
+      setError(errorText(cause))
+    } finally {
+      setMirrorBusy(null)
+    }
+  }
+
+  async function loadFromLocalDb() {
+    const token = ++loadToken.current
+    setAgree(false); setBackup(undefined); setError(''); setMirrorStatus('')
+    setClearing(undefined)
+    setMirrorBusy('load')
+    try {
+      const checkpoint = captureWorkspaceCheckpoint()
+      const res = await fetchWorkspaceMirror()
+      if (loadToken.current !== token) return
+      if (!res.exists || !res.rawJson) {
+        setMirrorStatus('本机 SQLite 数据库中尚无工作台镜像。点击左侧「同步到本机数据库」即可创建。')
+        return
+      }
+      const data = parseWorkspace(res.rawJson)
+      setBackup({
+        data,
+        checkpoint,
+        sourceLabel: res.updatedAt ? `本机数据库镜像（更新于 ${res.updatedAt}）` : '本机数据库镜像',
+      })
+    } catch (cause) {
+      if (loadToken.current === token) setError(errorText(cause))
+    } finally {
+      if (loadToken.current === token) setMirrorBusy(null)
+    }
+  }
+
+  function toggleAutoMirror(checked: boolean) {
+    setAutoMirror(checked)
+    setWorkspaceMirrorEnabled(checked)
+    setMirrorStatus(checked ? '已开启自动镜像：后续工作台变动会在 1.5 秒后静默同步至本机 SQLite。' : '已关闭自动镜像，你仍可随时手动点击同步。')
+    if (checked && !damaged) {
+      void syncWorkspaceMirrorNow(desk.data).then(res => {
+        setMirrorStatus(`已开启自动镜像并完成首次同步（${res.jobsCount} 个岗位、${res.resumesCount} 份简历）。`)
+      }).catch(() => { /* ignore if server offline */ })
+    }
+  }
 
   async function readFile(file?: File) {
     const token = ++loadToken.current
@@ -70,8 +134,32 @@ export function DataTools({ desk, close, damaged, resetView }: { desk: Desk; clo
       <Field label="选择本机备份（JSON）" tip="预览并确认覆盖之前，不会更改任何记录。">
         {binding => <input {...binding} ref={backupInput} className="ws-control ws-file" type="file" accept=".json,application/json" onChange={e => readFile(e.target.files?.[0])} />}
       </Field>
+      <section className="ws-panel ws-stack" aria-label="本机数据库镜像备份">
+        <div className="ws-heading">
+          <div>
+            <h3><Database size={16} aria-hidden="true" />本机数据库镜像（SQLite 防丢同步）</h3>
+            <p className="ws-muted">将浏览器工作台同步到本机 SQLite，换浏览器、换端口或清理缓存后可随时一键找回，不上传云端。</p>
+          </div>
+        </div>
+        <div className="ws-actions">
+          {!damaged && (
+            <Button type="button" variant="outline" disabled={mirrorBusy !== null} onClick={() => void saveToLocalDb()}>
+              {mirrorBusy === 'save' ? <Loader2 className="animate-spin" aria-hidden="true" /> : <Upload aria-hidden="true" />}
+              同步到本机数据库
+            </Button>
+          )}
+          <Button type="button" variant="outline" disabled={mirrorBusy !== null} onClick={() => void loadFromLocalDb()}>
+            {mirrorBusy === 'load' ? <Loader2 className="animate-spin" aria-hidden="true" /> : <RefreshCw aria-hidden="true" />}
+            从本机数据库读取预览
+          </Button>
+        </div>
+        <Checkbox checked={autoMirror} onChange={e => toggleAutoMirror(e.target.checked)}>
+          每次修改工作台后自动镜像到本机 SQLite 数据库（仅本机存储）
+        </Checkbox>
+        {mirrorStatus && <Message>{mirrorStatus}</Message>}
+      </section>
       {backup && <div className="ws-panel ws-stack">
-        <p>备份含 {backup.data.jobs.length} 个岗位、{backup.data.resumes.length} 份简历。</p>
+        <p>{backup.sourceLabel ? `${backup.sourceLabel}：` : ''}备份含 {backup.data.jobs.length} 个岗位、{backup.data.resumes.length} 份简历。</p>
         {(backup.data.openings.length > 0 || backup.data.candidates.length > 0) && <p className="ws-muted">旧版历史记录会随备份一起恢复，不在求职工作台中展示。</p>}
         <Checkbox checked={agree} onChange={e => setAgree(e.target.checked)}>我确认使用这份备份覆盖当前工作台。</Checkbox>
         <Button type="button" disabled={!agree} onClick={() => {

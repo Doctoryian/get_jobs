@@ -21,6 +21,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import PageHeader from '@/app/components/PageHeader'
+import CompanyRegistryConfigCard from '@/app/components/CompanyRegistryConfigCard'
 import { DESKTOP_WORKSPACE } from '@/app/workspace/navigation'
 import { Checkbox, SelectField } from '@/app/workspace/ui'
 import { API_BASE } from '@/lib/api'
@@ -1603,6 +1604,9 @@ export default function AiConfigPage() {
             </div>
           </CardContent>
         </Card>
+
+        {/* 可选合规企业工商查询 API */}
+        <CompanyRegistryConfigCard />
 
         {/* 使用说明 */}
         <Card className="border-primary/20 bg-primary/5 animate-in fade-in slide-in-from-bottom-6 duration-700">

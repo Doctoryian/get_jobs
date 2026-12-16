@@ -16,6 +16,7 @@ import {
 import { ApplicationSignalPill, FitPill } from './JobRadar'
 import { ResumePreviewContent } from './CareerMaterials'
 import { InterviewReminders, InterviewRounds } from './InterviewFollowUp'
+import { OfferComparator } from './OfferComparator'
 import { StoryLibrary } from './InterviewStories'
 import { ManualActionLog, type ManualActionHandoff } from './ManualActions'
 import { jobAdviceHref, jobAttachmentHref, offerDecisionHref, workspaceJobHref } from './navigation'
@@ -467,6 +468,7 @@ export function Pipeline({ desk, open, openFollowUp, goRadar }: {
       ]} />
     </section>
     <InterviewReminders agenda={interviewAgenda(tracked, desk.today)} today={desk.today} open={open} />
+    <OfferComparator jobs={data.jobs} />
     <StoryLibrary desk={desk} open={open} />
     <section className="ws-panel ws-stack">
       <h3><CalendarClock size={19} aria-hidden="true" />今天与逾期 <span className="ws-pill">{due.length} 项</span></h3>

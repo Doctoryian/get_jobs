@@ -21,6 +21,8 @@ import {
 import { applicationResume, applicationResumeText } from '../lib/resume-attachment.ts'
 import { adoptReviewedVersion, attachReviewedVersionToJob, reviewedSource } from '../lib/resume-import.ts'
 import { exampleWorkspace } from '../lib/workspace-demo.ts'
+import { parseInterviewInvite } from '../lib/interview-parser.ts'
+import { evaluateOffer, parseOfferSalaryHint } from '../lib/offer-calc.ts'
 import { captureWorkspaceCheckpoint, clearWorkspace, replaceWorkspace, WorkspaceChangedError } from '../lib/workspace-store.ts'
 
 const NOW = '2026-11-28T12:00:00.000Z'
@@ -1604,4 +1606,53 @@ test('归档同类岗位保留原备注，空间不足时不截断原文或追�
   assert.equal(result.archivedCount, 2)
   assert.ok(result.jobs[1].note.startsWith(jobs[1].note + '\n同公司同类岗位已被拒'))
   assert.equal(result.jobs[2].note, jobs[2].note)
+})
+
+test('0-Token HR 约面消息解析正确识别相对/绝对日期、中英文时间、轮次和会议信息', () => {
+  // 2026-12-16 是周三
+  const r1 = parseInterviewInvite('您好，约明天下午 2 点半技术一面，腾讯会议号 123-456-789', '2026-12-16')
+  assert.equal(r1.date, '2026-12-17')
+  assert.equal(r1.time, '14:30')
+  assert.equal(r1.label, '技术一面')
+  assert.ok(r1.nextStep.includes('腾讯会议'))
+  assert.ok(r1.nextStep.includes('123-456-789'))
+  assert.equal(r1.matchedFields, 4)
+
+  const r2 = parseInterviewInvite('邀请您参加下周一上午10:15的HR面（飞书视频）', '2026-12-16')
+  assert.equal(r2.date, '2026-12-21')
+  assert.equal(r2.time, '10:15')
+  assert.equal(r2.label, 'HR 面')
+  assert.ok(r2.nextStep.includes('飞书会议'))
+
+  const r3 = parseInterviewInvite('12月28日 晚上7点 终面，现场面试地址：科兴科学园B4栋', '2026-12-16')
+  assert.equal(r3.date, '2026-12-28')
+  assert.equal(r3.time, '19:00')
+  assert.equal(r3.label, '终面')
+  assert.ok(r3.nextStep.includes('现场面试'))
+  assert.ok(r3.nextStep.includes('科兴科学园'))
+
+  const r4 = parseInterviewInvite('你好，收到您的简历了，稍后同步', '2026-12-16')
+  assert.equal(r4.matchedFields, 0)
+})
+
+test('Offer 对比器准确计算税前年包、双边公积金与含通勤折算的等效时薪', () => {
+  const m = evaluateOffer({
+    id: 'o1', company: '甲公司', role: '后端', monthlyK: 25, months: 14,
+    annualBonusW: 3, equityAnnualW: 2, housingFundPct: 12,
+    commuteMinutesOneWay: 30, workHoursPerDay: 9, workDaysPerYear: 250,
+    riskLevel: 'LOW', note: '',
+  })
+  assert.equal(m.annualBaseW, 35)
+  assert.equal(m.annualCashW, 38)
+  assert.equal(m.annualPreFundW, 40)
+  // 25K * 12 * 12% * 2 / 10 = 7.2 万
+  assert.equal(m.annualHousingFundW, 7.2)
+  assert.equal(m.annualComprehensiveW, 47.2)
+  assert.equal(m.dailyTotalHours, 10)
+  // 472000 / (250 * 10) = 188.8 -> 189
+  assert.equal(m.effectiveHourlyYuan, 189)
+
+  assert.deepEqual(parseOfferSalaryHint('20-30K·14薪'), { monthlyK: 25, months: 14 })
+  assert.deepEqual(parseOfferSalaryHint('18-24k'), { monthlyK: 21, months: 12 })
+  assert.deepEqual(parseOfferSalaryHint('25000-35000元'), { monthlyK: 30, months: 12 })
 })

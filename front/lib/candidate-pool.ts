@@ -49,6 +49,19 @@ export interface CandidateItem {
     activity?: string | null; observedAt?: string | null; status?: string | null; closed: boolean
     blacklistReason?: string | null; outsourcingReason?: string | null
   }
+  companyBrief?: {
+    industry?: string
+    scale?: string
+    financingStage?: string
+    riskLevel: 'LOW' | 'MEDIUM' | 'HIGH'
+    riskScore: number
+    stance: 'NONE' | 'FAVORITE' | 'WATCH' | 'CAUTION' | 'BLOCKED'
+    insuredCount?: string
+    postingCount: number
+    repostCount: number
+    topAlert?: string
+    aiReviewed?: boolean
+  } | null
 }
 
 const domains = { boss: 'zhipin.com', liepin: 'liepin.com', '51job': '51job.com', zhilian: 'zhaopin.com' }
