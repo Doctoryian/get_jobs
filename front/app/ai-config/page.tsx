@@ -1,15 +1,15 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useSearchParams } from 'next/navigation'
+import { Bell, Building2, Cloud, Scale } from 'lucide-react'
 import {
   BiSave,
   BiBrain,
   BiInfoCircle,
   BiBell,
-  BiCloudUpload,
   BiCheckCircle,
   BiErrorCircle,
-  BiTestTube,
   BiQr,
   BiRefresh,
   BiSend,
@@ -20,25 +20,15 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/com
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import CompanyRegistryConfigCard from '@/app/components/CompanyRegistryConfigCard'
 import { DESKTOP_WORKSPACE } from '@/app/workspace/navigation'
 import { Checkbox, SelectField } from '@/app/workspace/ui'
 import { API_BASE } from '@/lib/api'
 import { encodeQrMatrix, qrSvgPath } from '@/lib/qrcode'
-
-type ProviderItem = {
-  key: string
-  label: string
-  note?: string
-  defaultBaseUrl?: string
-  defaultModel?: string
-  baseUrlConfigured?: boolean
-  modelConfigured?: boolean
-  apiKeyConfigured?: boolean
-  configured?: boolean
-  active?: boolean
-}
+import ProviderSettingsCard from './ProviderSettingsCard'
+import JevSettingsCard from './JevSettingsCard'
 
 type FeishuReceiveType = 'open_id' | 'chat_id' | 'user_id' | 'email'
 type ClawbotMode = 'ilink' | 'webhook'
@@ -259,11 +249,12 @@ function QrPreview({ content }: { content: string }) {
   )
 }
 
-function Toggle({ value, onToggle, label }: { value: boolean; onToggle: () => void; label: string }) {
+function Toggle({ value, onToggle, label, disabled }: { value: boolean; onToggle: () => void; label: string; disabled?: boolean }) {
   return (
     <button
       type="button"
       role="switch"
+      disabled={disabled}
       aria-checked={value}
       aria-label={label}
       onClick={onToggle}
@@ -280,33 +271,377 @@ function Toggle({ value, onToggle, label }: { value: boolean; onToggle: () => vo
   )
 }
 
+const sections = [
+  { key: 'ai', label: 'AI 服务商', icon: Cloud, component: AiSettings },
+  ...(!DESKTOP_WORKSPACE ? [
+    { key: 'jev', label: 'Jev 复评', icon: Scale, component: JevSettingsCard },
+    { key: 'registry', label: '工商 API', icon: Building2, component: CompanyRegistryConfigCard },
+  ] : []),
+  { key: 'notifications', label: '消息通知', icon: Bell, component: NotificationSettings },
+]
+
 export default function AiConfigPage() {
+  return (
+    <div className="space-y-5">
+      <PageHeader
+        icon={<BiBrain className="text-2xl" />}
+        title="AI 与通知"
+        subtitle={DESKTOP_WORKSPACE ? '管理 AI 模型、生成策略和消息提醒。' : '各项服务独立配置。切换分区会保留本页输入，不会自动保存。'}
+      />
+      <Suspense fallback={<p role="status">正在打开设置…</p>}>
+        <SettingsTabs />
+      </Suspense>
+    </div>
+  )
+}
+
+function SettingsTabs() {
+  const requested = useSearchParams().get('section')
+  const active = sections.find(s => s.key === requested)?.key ?? 'ai'
+  // 只在首次进入时读取该分区；切换时保留草稿，不写入浏览器存储。
+  const [opened, setOpened] = useState([active])
+  function selectSection(next: string) {
+    if (!opened.includes(next)) setOpened([...opened, next])
+    const url = new URL(window.location.href)
+    url.searchParams.set('section', next)
+    window.history.replaceState(null, '', url)
+  }
+
+  return (
+    <Tabs value={active} onValueChange={selectSection}>
+      <TabsList aria-label="服务设置" className={'grid grid-cols-2 ' + (DESKTOP_WORKSPACE ? '' : 'sm:grid-cols-4')}>
+        {sections.map(({ key, label, icon: Icon }) => (
+          <TabsTrigger key={key} value={key} className="min-h-11 px-1.5 data-[state=active]:text-primary">
+            <Icon className="size-4" aria-hidden />{label}
+          </TabsTrigger>
+        ))}
+      </TabsList>
+      {sections.map(({ key, component: Section }) => (
+        <TabsContent key={key} value={key} forceMount className="mt-4 min-w-0 data-[state=inactive]:hidden">
+          {(opened.includes(key) || key === active) && <Section />}
+        </TabsContent>
+      ))}
+    </Tabs>
+  )
+}
+
+function AiSettings() {
+  return (
+    <div className="space-y-5">
+      <ProviderSettingsCard />
+      <GenerationSettings />
+      {!DESKTOP_WORKSPACE && <RuntimeGuard />}
+    </div>
+  )
+}
+
+function GenerationSettings() {
   const [aiConfig, setAiConfig] = useState({ introduce: '', prompt: '' })
   const [loading, setLoading] = useState(false)
-  const [enableAi, setEnableAi] = useState<number>(0)
+  const [loaded, setLoaded] = useState(false)
+  const [enableAi, setEnableAi] = useState<number | null>(null)
+  const [toggleBusy, setToggleBusy] = useState(false)
+  const [toggleError, setToggleError] = useState(false)
   const [strategyMessage, setStrategyMessage] = useState<{ ok: boolean; text: string } | null>(null)
 
-  // AI 供应商
-  const [providers, setProviders] = useState<ProviderItem[]>([])
-  const [activeProvider, setActiveProvider] = useState<string>('')
-  const [selectedProvider, setSelectedProvider] = useState<string>('deepseek')
-  const [aiForm, setAiForm] = useState({ baseUrl: '', model: '', apiKey: '' })
-  const [aiBusy, setAiBusy] = useState(false)
-  const [aiMessage, setAiMessage] = useState<{ ok: boolean; text: string } | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    const { signal } = controller
+    async function readStrategy() {
+      try {
+        const response = await fetch(API_BASE + '/api/ai/config', { signal })
+        const result = await response.json()
+        if (!response.ok || !result.success || !result.data) throw new Error()
+        if (signal.aborted) return
+        setAiConfig({ introduce: result.data.introduce || '', prompt: result.data.prompt || '' })
+        setLoaded(true)
+      } catch {
+        if (!signal.aborted) setStrategyMessage({ ok: false, text: '生成策略读取失败，请刷新后重试。' })
+      }
+    }
+    async function readSwitch() {
+      try {
+        const response = await fetch(API_BASE + '/api/boss/config', { signal })
+        const result = await response.json()
+        if (!response.ok || !result.config) throw new Error()
+        const value = String(result.config.enableAi ?? '').trim().toLowerCase()
+        if (!signal.aborted) setEnableAi(['1', 'true', 'on'].includes(value) ? 1 : 0)
+      } catch {
+        if (!signal.aborted) setToggleError(true)
+      }
+    }
+    void readStrategy()
+    if (!DESKTOP_WORKSPACE) void readSwitch()
+    return () => controller.abort()
+  }, [])
+
+  const toggleEnableAi = async () => {
+    if (enableAi == null || toggleBusy) return
+    setToggleBusy(true)
+    setStrategyMessage(null)
+    const next = enableAi ? 0 : 1
+    try {
+      const response = await fetch(API_BASE + '/api/boss/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enableAi: next }),
+      })
+      const saved = await response.json()
+      if (!response.ok || saved?.enableAi == null || Number(saved.enableAi) !== next) throw new Error()
+      setEnableAi(next)
+      setStrategyMessage({ ok: true, text: next ? '已启用 AI 生成招呼语' : '已关闭 AI 生成招呼语' })
+    } catch {
+      setStrategyMessage({ ok: false, text: '未确认切换结果，请刷新后核对。' })
+    } finally {
+      setToggleBusy(false)
+    }
+  }
+
+  const handleSaveAiContent = async () => {
+    if (!loaded || loading) return
+    setLoading(true)
+    setStrategyMessage(null)
+    try {
+      const response = await fetch(API_BASE + '/api/ai/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(aiConfig),
+      })
+      const result = await response.json()
+      if (response.ok && result.success) {
+        setStrategyMessage({ ok: true, text: '生成策略（技能介绍与提示词）已保存' })
+      } else {
+        setStrategyMessage({ ok: false, text: '保存失败：' + (result.message || '请稍后重试') })
+      }
+    } catch {
+      setStrategyMessage({ ok: false, text: '保存失败，请检查后端服务连接' })
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex items-center gap-2"><BiBrain className="text-primary" />生成策略</CardTitle>
+        <CardDescription>这里只保存技能介绍和提示词，不更改服务商或 API Key。</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-5">
+        {!DESKTOP_WORKSPACE && <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-muted/40 p-3 text-sm">
+          <span>BOSS 直聘 · AI 生成招呼语（切换即生效）</span>
+          {toggleError ? <span role="alert" className="text-destructive">无法读取开关状态</span> :
+            <Toggle label="AI启用开关" value={enableAi === 1} onToggle={toggleEnableAi} disabled={enableAi == null || toggleBusy || loading || !loaded} />}
+        </div>}
+        <fieldset className="min-w-0 space-y-5" disabled={!loaded || loading || toggleBusy}>
+          <div className="space-y-2">
+            <Label htmlFor="introduce">技能介绍</Label>
+            <Textarea
+              id="introduce"
+              value={aiConfig.introduce}
+              onChange={(e) => setAiConfig({ ...aiConfig, introduce: e.target.value })}
+              placeholder="例如：我熟练使用 Java、Python 进行开发…"
+              className="min-h-28 resize-y"
+            />
+            <p className="text-xs text-muted-foreground">
+              填写技能、经验和专业背景，避免包含联系方式等隐私信息。
+            </p>
+          </div>
+
+          <div className="space-y-2">
+            <Label htmlFor="prompt">AI提示词</Label>
+            <Textarea
+              id="prompt"
+              value={aiConfig.prompt}
+              onChange={(e) => setAiConfig({ ...aiConfig, prompt: e.target.value })}
+              placeholder="请输入AI提示词模板，例如：我目前在找工作，%s，我期望的岗位方向是【%s】..."
+              className="min-h-28 resize-y"
+            />
+            <p className="text-xs text-muted-foreground">
+              支持使用 %s 作为占位符，动态插入内容。
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <Button type="button" onClick={handleSaveAiContent} disabled={loading}>
+              <BiSave className="mr-1" /> 保存生成策略
+            </Button>
+            {strategyMessage ? (
+              <span role={strategyMessage.ok ? 'status' : 'alert'} className={'flex items-center gap-1 text-sm ' + (strategyMessage.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
+                {strategyMessage.ok ? <BiCheckCircle className="shrink-0" /> : <BiErrorCircle className="shrink-0" />}
+                <span>{strategyMessage.text}</span>
+              </span>
+            ) : null}
+          </div>
+        </fieldset>
+      </CardContent>
+    </Card>
+  )
+}
+
+function RuntimeGuard() {
   const [aiStats, setAiStats] = useState<AiRuntimeStats | null>(null)
-  const [riskCfg, setRiskCfg] = useState<RiskConfigState>({
-    activeHoursEnabled: true,
-    activeStart: '08:30',
-    activeEnd: '22:30',
-    withinActiveHours: true,
-    aiFailClosed: true,
-    healthLabel: '风控健康',
-    healthSummary: '',
-  })
+  const [riskCfg, setRiskCfg] = useState<RiskConfigState | null>(null)
   const [riskBusy, setRiskBusy] = useState(false)
   const [riskMessage, setRiskMessage] = useState<{ ok: boolean; text: string } | null>(null)
 
-  // 统一通知
+  const fetchStats = useCallback(async () => {
+    try {
+      const response = await fetch(API_BASE + '/api/ai/stats')
+      const result = await response.json()
+      if (!response.ok || !result.success || !result.data) throw new Error()
+      setAiStats(result.data)
+    } catch {
+      setAiStats(null)
+    }
+  }, [])
+
+  const fetchGuard = useCallback(async () => {
+    setRiskBusy(true)
+    setRiskMessage(null)
+    try {
+      const response = await fetch(API_BASE + '/api/risk/status')
+      const result = await response.json()
+      const data = result.data
+      if (!response.ok || !result.success || !data?.activeStart || !data.activeEnd
+        || typeof data.activeHoursEnabled !== 'boolean' || typeof data.aiFailClosed !== 'boolean'
+        || typeof data.withinActiveHours !== 'boolean') throw new Error()
+      setRiskCfg(data)
+    } catch {
+      setRiskMessage({ ok: false, text: '未读到完整策略，已禁止覆盖。' })
+    } finally {
+      setRiskBusy(false)
+    }
+  }, [])
+
+  useEffect(() => {
+    void fetchStats()
+    void fetchGuard()
+  }, [fetchStats, fetchGuard])
+
+  const saveRiskGuard = async () => {
+    if (!riskCfg || riskBusy) return
+    setRiskBusy(true)
+    setRiskMessage(null)
+    try {
+      const res = await fetch(API_BASE + '/api/risk/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          activeHoursEnabled: riskCfg.activeHoursEnabled,
+          activeStart: riskCfg.activeStart,
+          activeEnd: riskCfg.activeEnd,
+          aiFailClosed: riskCfg.aiFailClosed,
+        }),
+      })
+      const json = await res.json()
+      if (res.ok && json?.success && json.data) {
+        setRiskCfg(json.data)
+        setRiskMessage({ ok: true, text: json.message || '风控护号策略已保存' })
+      } else {
+        setRiskMessage({ ok: false, text: json?.message || '保存失败' })
+      }
+    } catch {
+      setRiskMessage({ ok: false, text: '保存失败，请检查后端连接' })
+    } finally {
+      setRiskBusy(false)
+    }
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="flex flex-wrap items-center justify-between gap-2">
+          <span className="flex items-center gap-2"><BiBrain className="text-primary" />AI 用量与运行保护</span>
+          <Button type="button" size="sm" variant="ghost" onClick={() => void fetchStats()}>
+            <BiRefresh className="mr-1" /> 刷新指标
+          </Button>
+        </CardTitle>
+        <CardDescription>本次运行的请求与缓存统计。更换服务商或更新其配置后，不再复用原评分缓存。</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="rounded-lg border bg-muted/40 p-3">
+            <div className="text-xs text-muted-foreground">本轮运行 AI 请求</div>
+            <div className="mt-1 text-lg font-bold">{aiStats?.totalRequests ?? '—'}</div>
+          </div>
+          <div className="rounded-lg border bg-muted/40 p-3">
+            <div className="text-xs text-muted-foreground">429/5xx 自动重试</div>
+            <div className="mt-1 text-lg font-bold text-amber-600">{aiStats?.totalRetries ?? '—'}</div>
+          </div>
+          <div className="rounded-lg border bg-muted/40 p-3">
+            <div className="text-xs text-muted-foreground">24h 评分缓存命中</div>
+            <div className="mt-1 text-lg font-bold text-emerald-600">{aiStats?.scoreCacheHits ?? '—'}</div>
+          </div>
+          <div className="rounded-lg border bg-muted/40 p-3">
+            <div className="text-xs text-muted-foreground">评分缓存命中率</div>
+            <div className="mt-1 text-lg font-bold text-primary">{aiStats?.scoreCacheHitRate == null ? '—' : aiStats.scoreCacheHitRate + '%'}</div>
+          </div>
+        </div>
+        {riskCfg && <fieldset className="min-w-0 space-y-4" disabled={riskBusy}>
+          <div className="grid gap-4 md:grid-cols-2">
+            <div className="flex items-start justify-between gap-4 rounded-xl border border-border bg-muted/40 p-4">
+              <div>
+                <p className="text-sm font-medium">AI 异常时保守跳过（推荐开启）</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  遇到超时或限流等 AI 异常时，先跳过岗位，留待核实。
+                </p>
+              </div>
+              <Toggle
+                label="AI异常保守跳过"
+                value={riskCfg.aiFailClosed}
+                onToggle={() => setRiskCfg({ ...riskCfg, aiFailClosed: !riskCfg.aiFailClosed })}
+              />
+            </div>
+
+            <div className="space-y-3 rounded-xl border border-border bg-muted/40 p-4">
+              <div className="flex items-start justify-between gap-3">
+                <div>
+                  <p className="text-sm font-medium">工作时段限制</p>
+                  <p className="text-xs text-muted-foreground">限制定时任务与微信远程抓岗的执行时段。</p>
+                </div>
+                <Toggle
+                  label="安全工作时段护栏"
+                  value={riskCfg.activeHoursEnabled}
+                  onToggle={() => setRiskCfg({ ...riskCfg, activeHoursEnabled: !riskCfg.activeHoursEnabled })}
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <Input
+                  aria-label="安全时段开始"
+                  type="time"
+                  value={riskCfg.activeStart}
+                  onChange={(e) => setRiskCfg({ ...riskCfg, activeStart: e.target.value })}
+                  className="h-8 w-28"
+                />
+                <span className="text-muted-foreground">至</span>
+                <Input
+                  aria-label="安全时段结束"
+                  type="time"
+                  value={riskCfg.activeEnd}
+                  onChange={(e) => setRiskCfg({ ...riskCfg, activeEnd: e.target.value })}
+                  className="h-8 w-28"
+                />
+                <StatusPill ok={riskCfg.withinActiveHours} text={riskCfg.withinActiveHours ? '当前在安全时段内' : '当前为非活跃时段'} />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-3">
+            <Button type="button" onClick={() => void saveRiskGuard()} disabled={riskBusy}>
+              <BiSave className="mr-1" /> 保存风控护号策略
+            </Button>
+          </div>
+        </fieldset>}
+        {riskMessage && <div className="flex flex-wrap items-center gap-2">
+          <span role={riskMessage.ok ? 'status' : 'alert'} className={riskMessage.ok ? 'text-emerald-800 dark:text-emerald-300' : 'text-destructive'}>{riskMessage.text}</span>
+          {!riskCfg && <Button type="button" variant="outline" disabled={riskBusy} onClick={() => void fetchGuard()}>重试读取策略</Button>}
+        </div>}
+      </CardContent>
+    </Card>
+  )
+}
+
+function NotificationSettings() {
   const [notify, setNotify] = useState<NotifyConfig>(EMPTY_NOTIFY)
   const [notifyLoaded, setNotifyLoaded] = useState(false)
   const [notifyEdit, setNotifyEdit] = useState(EMPTY_NOTIFY_EDIT)
@@ -338,55 +673,11 @@ export default function AiConfigPage() {
 
   useEffect(() => stopQrPolling, [stopQrPolling])
 
-  const fetchAiConfig = useCallback(async () => {
-    try {
-      const response = await fetch(API_BASE + '/api/ai/config')
-      const result = await response.json()
-      if (result.success && result.data) {
-        setAiConfig({
-          introduce: result.data.introduce || '',
-          prompt: result.data.prompt || '',
-        })
-      }
-    } catch (error) {
-      console.error('加载AI配置失败:', error)
-    }
-  }, [])
-
-  const fetchEnableAi = useCallback(async () => {
-    if (DESKTOP_WORKSPACE) return
-    try {
-      const response = await fetch(API_BASE + '/api/boss/config')
-      if (!response.ok) return
-      const result = await response.json()
-      const raw = result?.config?.enableAi
-      const val = String(raw ?? '').trim().toLowerCase()
-      setEnableAi(val === '1' || val === 'true' || val === 'on' ? 1 : Number(raw) === 1 ? 1 : 0)
-    } catch (e) {
-      console.error('加载enable_ai失败:', e)
-    }
-  }, [])
-
-  const fetchProviders = useCallback(async () => {
-    try {
-      const response = await fetch(API_BASE + '/api/ai/providers')
-      const result = await response.json()
-      const list: ProviderItem[] = result.providers || []
-      setProviders(list)
-      const active = result.activeProvider || ''
-      setActiveProvider(active)
-      const initial = active || list[0]?.key || 'deepseek'
-      setSelectedProvider(initial)
-    } catch (error) {
-      console.error('加载AI供应商失败:', error)
-    }
-  }, [])
-
   const fetchNotify = useCallback(async () => {
     try {
       const response = await fetch(API_BASE + '/api/notify/config')
       const result = await response.json()
-      if (result.success && result.data) {
+      if (response.ok && result.success && result.data) {
         setNotify(notifyStatus(result.data))
         setNotifyLoaded(true)
       } else {
@@ -397,180 +688,10 @@ export default function AiConfigPage() {
     }
   }, [])
 
-  const fetchRuntimeGuard = useCallback(async () => {
-    try {
-      const [statsRes, riskRes] = await Promise.all([
-        fetch(API_BASE + '/api/ai/stats'),
-        fetch(API_BASE + '/api/risk/status'),
-      ])
-      if (statsRes.ok) {
-        const sj = await statsRes.json()
-        if (sj?.success && sj.data) setAiStats(sj.data)
-      }
-      if (riskRes.ok) {
-        const rj = await riskRes.json()
-        if (rj?.success && rj.data) {
-          setRiskCfg({
-            activeHoursEnabled: rj.data.activeHoursEnabled !== false,
-            activeStart: rj.data.activeStart || '08:30',
-            activeEnd: rj.data.activeEnd || '22:30',
-            withinActiveHours: rj.data.withinActiveHours !== false,
-            aiFailClosed: rj.data.aiFailClosed !== false,
-            healthLabel: rj.data.healthLabel || '风控健康',
-            healthSummary: rj.data.healthSummary || '',
-          })
-        }
-      }
-    } catch {
-      // ignore offline
-    }
-  }, [])
-
-  const saveRiskGuard = async () => {
-    setRiskBusy(true)
-    setRiskMessage(null)
-    try {
-      const res = await fetch(API_BASE + '/api/risk/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          activeHoursEnabled: riskCfg.activeHoursEnabled,
-          activeStart: riskCfg.activeStart,
-          activeEnd: riskCfg.activeEnd,
-          aiFailClosed: riskCfg.aiFailClosed,
-        }),
-      })
-      const json = await res.json()
-      if (res.ok && json?.success) {
-        setRiskMessage({ ok: true, text: json.message || '风控护号策略已保存' })
-        void fetchRuntimeGuard()
-      } else {
-        setRiskMessage({ ok: false, text: json?.message || '保存失败' })
-      }
-    } catch {
-      setRiskMessage({ ok: false, text: '保存失败，请检查后端连接' })
-    } finally {
-      setRiskBusy(false)
-    }
-  }
-
-  useEffect(() => {
-    fetchAiConfig()
-    fetchEnableAi()
-    fetchProviders()
-    fetchNotify()
-    fetchRuntimeGuard()
-  }, [fetchAiConfig, fetchEnableAi, fetchProviders, fetchNotify, fetchRuntimeGuard])
-
-  // 只为未配置的字段填入公开预设；已经保存的值不会进入表单。
-  useEffect(() => {
-    const item = providers.find((p) => p.key === selectedProvider)
-    if (!item) return
-    setAiForm({
-      baseUrl: item.baseUrlConfigured ? '' : item.defaultBaseUrl || '',
-      model: item.modelConfigured ? '' : item.defaultModel || '',
-      apiKey: '',
-    })
-  }, [selectedProvider, providers])
-
-  const toggleEnableAi = async () => {
-    setStrategyMessage(null)
-    const next = enableAi ? 0 : 1
-    setEnableAi(next)
-    try {
-      const response = await fetch(API_BASE + '/api/boss/config', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ enableAi: next }),
-      })
-      if (!response.ok) {
-        throw new Error('HTTP ' + response.status)
-      }
-      setStrategyMessage({ ok: true, text: next ? '已启用 AI 生成招呼语' : '已关闭 AI 生成招呼语' })
-    } catch (e) {
-      console.error('更新enable_ai失败:', e)
-      setEnableAi((prev) => (prev ? 0 : 1))
-      setStrategyMessage({ ok: false, text: '切换失败，请确认本机授权与后端连接' })
-    }
-  }
-
-  const handleSaveAiContent = async () => {
-    setLoading(true)
-    setStrategyMessage(null)
-    try {
-      const response = await fetch(API_BASE + '/api/ai/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(aiConfig),
-      })
-      const result = await response.json()
-      if (response.ok && result.success) {
-        setStrategyMessage({ ok: true, text: '生成策略（技能介绍与提示词）已保存' })
-      } else {
-        setStrategyMessage({ ok: false, text: '保存失败：' + (result.message || '请稍后重试') })
-      }
-    } catch (error) {
-      console.error('保存AI配置失败:', error)
-      setStrategyMessage({ ok: false, text: '保存失败，请检查后端服务连接' })
-    } finally {
-      setLoading(false)
-    }
-  }
-
-  const saveProvider = async (activate: boolean) => {
-    setAiBusy(true)
-    setAiMessage(null)
-    try {
-      const response = await fetch(API_BASE + '/api/ai/providers', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          provider: selectedProvider,
-          baseUrl: aiForm.baseUrl,
-          model: aiForm.model,
-          apiKey: aiForm.apiKey,
-          activate: activate ? 'true' : 'false',
-        }),
-      })
-      const result = await response.json()
-      if (result.success) {
-        setProviders(result.providers || [])
-        setActiveProvider(result.activeProvider || '')
-        setAiForm({ baseUrl: '', model: '', apiKey: '' })
-        setAiMessage({ ok: true, text: result.message || '已保存' })
-      } else {
-        setAiMessage({ ok: false, text: result.message || '保存失败' })
-      }
-    } catch (error) {
-      setAiMessage({ ok: false, text: '保存失败，请检查后端服务连接' })
-      console.error('保存供应商失败:', error)
-    } finally {
-      setAiBusy(false)
-    }
-  }
-
-  const testAi = async () => {
-    setAiBusy(true)
-    setAiMessage(null)
-    try {
-      const response = await fetch(
-        API_BASE + '/api/ai/chat?content=' + encodeURIComponent('用一句话确认你已就绪')
-      )
-      const result = await response.json()
-      if (result.success) {
-        setAiMessage({ ok: true, text: '连通正常：' + String(result.data).slice(0, 80) })
-      } else {
-        setAiMessage({ ok: false, text: '连通失败：' + (result.message || '未知错误') })
-      }
-    } catch (error) {
-      setAiMessage({ ok: false, text: '连通失败，请检查 baseUrl 与网络' })
-      console.error('测试AI失败:', error)
-    } finally {
-      setAiBusy(false)
-    }
-  }
+  useEffect(() => { void fetchNotify() }, [fetchNotify])
 
   const saveNotify = async () => {
+    if (!notifyLoaded || notifyBusy) return
     setNotifyBusy(true)
     setNotifyMessage(null)
     try {
@@ -600,7 +721,7 @@ export default function AiConfigPage() {
         dndEnabled: notify.dndEnabled,
         dndStart: notify.dndStart,
         dndEnd: notify.dndEnd,
-        clawbotRemoteEnabled: notify.clawbotRemoteEnabled,
+        ...(!DESKTOP_WORKSPACE && { clawbotRemoteEnabled: notify.clawbotRemoteEnabled }),
       }
       const response = await fetch(API_BASE + '/api/notify/config', {
         method: 'PUT',
@@ -608,7 +729,7 @@ export default function AiConfigPage() {
         body: JSON.stringify(payload),
       })
       const result = await response.json()
-      if (result.success) {
+      if (response.ok && result.success && result.data) {
         setNotify(notifyStatus(result.data))
         setNotifyEdit(EMPTY_NOTIFY_EDIT)
         setNotifyMessage({ ok: true, text: '通知配置已保存' })
@@ -766,7 +887,6 @@ export default function AiConfigPage() {
     }
   }
 
-  const current = providers.find((p) => p.key === selectedProvider)
   const receivePlaceholder =
     notify.feishuAppReceiveIdType === 'chat_id'
       ? '输入群聊 chat_id（例如 oc_xxxxxxxx）'
@@ -777,214 +897,7 @@ export default function AiConfigPage() {
           : '输入接收人 open_id（例如 ou_xxxxxxxx）'
 
   return (
-    <div className="space-y-6">
-      <PageHeader
-        icon={<BiBrain className="text-2xl" />}
-        title="AI 与通知"
-        subtitle="按需设置模型、生成策略，以及飞书与微信的统一消息提醒。"
-        actions={
-          <Button
-            onClick={handleSaveAiContent}
-            size="sm"
-            type="button"
-            disabled={loading}
-          >
-            <BiSave className="mr-1" /> 保存生成策略
-          </Button>
-        }
-      />
-
-      <div className="space-y-6">
-        {/* AI 服务商 */}
-        <Card className="animate-in fade-in slide-in-from-bottom-4 duration-500">
-          <CardHeader>
-            <CardTitle className="flex items-center gap-2">
-              <BiCloudUpload className="text-primary" />
-              AI 服务商
-            </CardTitle>
-            <CardDescription>
-              选择服务商后填入自己的 API Key，再保存并启用。已保存的值不显示，留空保留原配置。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-5">
-            <div className="flex flex-wrap gap-2">
-              {providers.map((p) => {
-                const isSelected = p.key === selectedProvider
-                const isActive = p.key === activeProvider
-                return (
-                  <button
-                    key={p.key}
-                    type="button"
-                    aria-pressed={isSelected}
-                    onClick={() => { setSelectedProvider(p.key); setAiMessage(null) }}
-                    className={
-                      'min-h-11 rounded-md border px-4 py-2 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring ' +
-                      (isSelected
-                        ? 'border-ring bg-accent text-accent-foreground'
-                        : 'border-border bg-card text-foreground hover:bg-muted')
-                    }
-                  >
-                    {p.label}
-                    {isActive ? <span className="ml-2 text-xs text-accent-foreground">启用中</span> : null}
-                    {p.configured && !isActive ? <span className="ml-2 text-xs text-muted-foreground">已配置</span> : null}
-                  </button>
-                )
-              })}
-            </div>
-
-            {current?.note ? (
-              <p className="text-xs text-muted-foreground">{current.note}</p>
-            ) : null}
-
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="space-y-2">
-                <Label htmlFor="ai-base-url">Base URL</Label>
-                <Input
-                  id="ai-base-url"
-                  value={aiForm.baseUrl}
-                  onChange={(e) => setAiForm({ ...aiForm, baseUrl: e.target.value })}
-                  autoComplete="off"
-                  placeholder={current?.baseUrlConfigured ? '已配置，留空保留原值' : current?.defaultBaseUrl || 'https://api.example.com/v1'}
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="ai-model">模型名称</Label>
-                <Input
-                  id="ai-model"
-                  value={aiForm.model}
-                  onChange={(e) => setAiForm({ ...aiForm, model: e.target.value })}
-                  placeholder={current?.modelConfigured ? '已配置，留空保留原值' : current?.defaultModel || '例如 deepseek-chat'}
-                />
-              </div>
-            </div>
-
-            <div className="space-y-2">
-              <Label htmlFor="ai-key">API Key</Label>
-              <Input
-                id="ai-key"
-                type="password"
-                value={aiForm.apiKey}
-                onChange={(e) => setAiForm({ ...aiForm, apiKey: e.target.value })}
-                placeholder={current?.apiKeyConfigured ? '已配置，留空保留原值' : '粘贴你的 API Key'}
-                autoComplete="new-password"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <Button type="button" onClick={() => saveProvider(true)} disabled={!current || aiBusy}>
-                <BiSave className="mr-1" /> 保存并启用
-              </Button>
-              <Button type="button" variant="outline" onClick={testAi} disabled={aiBusy}>
-                <BiTestTube className="mr-1" /> 测试连通
-              </Button>
-              {aiMessage ? (
-                <span className={'flex items-center gap-1 text-sm ' + (aiMessage.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
-                  {aiMessage.ok ? <BiCheckCircle /> : <BiErrorCircle />}
-                  {aiMessage.text}
-                </span>
-              ) : null}
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* AI 省费缓存统计与合规防风控护栏（v2.4.0） */}
-        <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
-          <CardHeader>
-            <CardTitle className="flex items-center justify-between gap-2">
-              <span className="flex items-center gap-2">
-                <BiBrain className="text-primary" />
-                AI 省费缓存统计与合规防风控护栏
-              </span>
-              <Button type="button" size="sm" variant="ghost" onClick={() => void fetchRuntimeGuard()}>
-                <BiRefresh className="mr-1" /> 刷新指标
-              </Button>
-            </CardTitle>
-            <CardDescription>
-              自动对 429/5xx 限流做指数退避重试，同岗位 24h 内 0-Token 缓存复用；配置安全工作时段与 AI 异常保守跳过策略以保护账号安全。
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="space-y-4">
-            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-              <div className="rounded-lg border bg-muted/40 p-3">
-                <div className="text-xs text-muted-foreground">本轮运行 AI 请求</div>
-                <div className="mt-1 text-lg font-bold">{aiStats?.totalRequests ?? 0}</div>
-              </div>
-              <div className="rounded-lg border bg-muted/40 p-3">
-                <div className="text-xs text-muted-foreground">429/5xx 自动重试</div>
-                <div className="mt-1 text-lg font-bold text-amber-600">{aiStats?.totalRetries ?? 0}</div>
-              </div>
-              <div className="rounded-lg border bg-muted/40 p-3">
-                <div className="text-xs text-muted-foreground">24h 评分缓存命中</div>
-                <div className="mt-1 text-lg font-bold text-emerald-600">{aiStats?.scoreCacheHits ?? 0}</div>
-              </div>
-              <div className="rounded-lg border bg-muted/40 p-3">
-                <div className="text-xs text-muted-foreground">评分缓存命中率</div>
-                <div className="mt-1 text-lg font-bold text-primary">{aiStats?.scoreCacheHitRate ?? 0}%</div>
-              </div>
-            </div>
-
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="flex items-start justify-between gap-4 rounded-xl border border-border bg-muted/40 p-4">
-                <div>
-                  <p className="text-sm font-medium">AI 异常时保守跳过（推荐开启）</p>
-                  <p className="mt-1 text-xs text-muted-foreground">
-                    开启后，若 AI 接口超时或限流失败，系统会跳过该岗位而绝不盲目投递，避免把外包或不匹配岗位误投出去。
-                  </p>
-                </div>
-                <Toggle
-                  label="AI异常保守跳过"
-                  value={riskCfg.aiFailClosed}
-                  onToggle={() => setRiskCfg({ ...riskCfg, aiFailClosed: !riskCfg.aiFailClosed })}
-                />
-              </div>
-
-              <div className="space-y-3 rounded-xl border border-border bg-muted/40 p-4">
-                <div className="flex items-start justify-between gap-3">
-                  <div>
-                    <p className="text-sm font-medium">安全工作时段护栏</p>
-                    <p className="text-xs text-muted-foreground">定时巡航与微信远程抓岗仅在安全时段执行，深夜自动避让</p>
-                  </div>
-                  <Toggle
-                    label="安全工作时段护栏"
-                    value={riskCfg.activeHoursEnabled}
-                    onToggle={() => setRiskCfg({ ...riskCfg, activeHoursEnabled: !riskCfg.activeHoursEnabled })}
-                  />
-                </div>
-                <div className="flex items-center gap-2 text-xs">
-                  <Input
-                    aria-label="安全时段开始"
-                    type="time"
-                    value={riskCfg.activeStart}
-                    onChange={(e) => setRiskCfg({ ...riskCfg, activeStart: e.target.value })}
-                    className="h-8 w-28"
-                  />
-                  <span className="text-muted-foreground">至</span>
-                  <Input
-                    aria-label="安全时段结束"
-                    type="time"
-                    value={riskCfg.activeEnd}
-                    onChange={(e) => setRiskCfg({ ...riskCfg, activeEnd: e.target.value })}
-                    className="h-8 w-28"
-                  />
-                  <StatusPill ok={riskCfg.withinActiveHours} text={riskCfg.withinActiveHours ? '当前在安全时段内' : '当前为非活跃时段'} />
-                </div>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-3">
-              <Button type="button" onClick={() => void saveRiskGuard()} disabled={riskBusy}>
-                <BiSave className="mr-1" /> 保存风控护号策略
-              </Button>
-              {riskMessage ? (
-                <span className={'flex items-center gap-1 text-sm ' + (riskMessage.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
-                  {riskMessage.ok ? <BiCheckCircle className="shrink-0" /> : <BiErrorCircle className="shrink-0" />}
-                  <span>{riskMessage.text}</span>
-                </span>
-              ) : null}
-            </div>
-          </CardContent>
-        </Card>
-
+    <div className="space-y-5">
         {/* 统一通知推送 */}
         <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
           <CardHeader>
@@ -1490,7 +1403,7 @@ export default function AiConfigPage() {
                 </div>
               </div>
 
-              <div className="space-y-2 rounded-xl border border-border bg-muted/40 p-4">
+              {!DESKTOP_WORKSPACE && <div className="space-y-2 rounded-xl border border-border bg-muted/40 p-4">
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <p className="text-sm font-medium">微信 ClawBot 双向远程遥控</p>
@@ -1509,7 +1422,7 @@ export default function AiConfigPage() {
                     ? '前提已满足（iLink 已绑定），保存后约 12 秒内开始监听本人微信指令。'
                     : '需先开启上方微信 ClawBot（iLink 直连模式）并完成扫码绑定。'}
                 </p>
-              </div>
+              </div>}
             </div>
 
             <div className="flex flex-wrap items-center gap-6">
@@ -1544,70 +1457,6 @@ export default function AiConfigPage() {
           </CardContent>
         </Card>
 
-        {/* AI配置（生成策略） */}
-        <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
-          <CardHeader className="flex items-start gap-4">
-            <div className="min-w-0 space-y-2">
-              <CardTitle className="flex items-center gap-2">
-                <BiBrain className="text-primary" />
-                生成策略
-              </CardTitle>
-              <CardDescription>配置AI相关的技能介绍和提示词，用于生成个性化求职内容</CardDescription>
-            </div>
-            {!DESKTOP_WORKSPACE && (
-              <div>
-                <Toggle label="AI启用开关" value={enableAi === 1} onToggle={toggleEnableAi} />
-              </div>
-            )}
-          </CardHeader>
-          <CardContent>
-            <div className="space-y-6">
-              <div className="space-y-2">
-                <Label htmlFor="introduce">技能介绍</Label>
-                <Textarea
-                  id="introduce"
-                  value={aiConfig.introduce}
-                  onChange={(e) => setAiConfig({ ...aiConfig, introduce: e.target.value })}
-                  placeholder="请输入您的技能介绍，例如：我熟练使用Java、Python等语言进行开发..."
-                  className="min-h-[150px] resize-y"
-                />
-                <p className="text-xs text-muted-foreground">
-                  详细描述您的技能、经验和专业背景，AI将使用这些信息生成个性化的求职文本
-                </p>
-              </div>
-
-              <div className="space-y-2">
-                <Label htmlFor="prompt">AI提示词</Label>
-                <Textarea
-                  id="prompt"
-                  value={aiConfig.prompt}
-                  onChange={(e) => setAiConfig({ ...aiConfig, prompt: e.target.value })}
-                  placeholder="请输入AI提示词模板，例如：我目前在找工作，%s，我期望的岗位方向是【%s】..."
-                  className="min-h-[150px] resize-y"
-                />
-                <p className="text-xs text-muted-foreground">
-                  AI使用的提示词模板，支持使用 %s 作为占位符，用于动态插入内容
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                <Button type="button" onClick={handleSaveAiContent} disabled={loading}>
-                  <BiSave className="mr-1" /> 保存生成策略
-                </Button>
-                {strategyMessage ? (
-                  <span className={'flex items-center gap-1 text-sm ' + (strategyMessage.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400')}>
-                    {strategyMessage.ok ? <BiCheckCircle className="shrink-0" /> : <BiErrorCircle className="shrink-0" />}
-                    <span>{strategyMessage.text}</span>
-                  </span>
-                ) : null}
-              </div>
-            </div>
-          </CardContent>
-        </Card>
-
-        {/* 可选合规企业工商查询 API */}
-        <CompanyRegistryConfigCard />
-
         {/* 使用说明 */}
         <Card className="border-primary/20 bg-primary/5 animate-in fade-in slide-in-from-bottom-6 duration-700">
           <CardContent className="pt-6">
@@ -1626,16 +1475,11 @@ export default function AiConfigPage() {
                     <span className="text-primary mt-0.5">•</span>
                     <span><strong>飞书应用机器人：</strong>在飞书开放平台创建自建应用并开启机器人与发送消息权限，填入 App ID、App Secret 与你的 open_id（或群 chat_id）即可接收私信或群通知</span>
                   </li>
-                  <li className="flex items-start gap-2">
-                    <span className="text-primary mt-0.5">•</span>
-                    <span><strong>AI 服务商与生成策略：</strong>先在上方配好 API Key 并「测试连通」，再完善技能介绍与提示词</span>
-                  </li>
                 </ul>
               </div>
             </div>
           </CardContent>
         </Card>
-      </div>
     </div>
   )
 }

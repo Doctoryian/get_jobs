@@ -7,10 +7,12 @@ import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import javax.sql.DataSource;
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Windows 桌面独立版的本机 AI 与多渠道通知持久化仓库（仅读写 %LOCALAPPDATA%\GetJob\workspace.db）。
@@ -20,11 +22,24 @@ import java.util.List;
 final class DesktopConfigRepository implements AppConfigStore, AiContentStore {
 
     private final JdbcTemplate jdbc;
+    private final TransactionTemplate transactions;
 
-    DesktopConfigRepository(DataSource dataSource, JdbcTemplate jdbc) {
+    DesktopConfigRepository(DataSource dataSource, JdbcTemplate jdbc, TransactionTemplate transactions) {
         this.jdbc = jdbc;
+        this.transactions = transactions;
         var populator = new ResourceDatabasePopulator(new ClassPathResource("schema/desktop-settings.sql"));
         populator.execute(dataSource);
+    }
+
+    @Override
+    public Map<String, String> getAiConfigs() {
+        return transactions.execute(status -> AppConfigStore.super.getAiConfigs());
+    }
+
+    @Override
+    public String getConfigUpdatedAt(String key) {
+        return jdbc.query("SELECT updated_at FROM gj_desktop_config WHERE config_key = ?",
+                rs -> rs.next() ? rs.getString(1) : "", key);
     }
 
     @Override

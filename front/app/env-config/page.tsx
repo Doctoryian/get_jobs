@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useState, useEffect } from 'react'
+import Link from 'next/link'
 import { BiSave, BiKey, BiLinkExternal, BiCodeAlt, BiInfoCircle } from 'react-icons/bi'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
@@ -89,9 +90,11 @@ export default function EnvConfig() {
         body: JSON.stringify(configMap),
       })
 
-      if (!response.ok) {
-        throw new Error('保存配置失败')
+      if (response.status === 400) {
+        setSaveResult({ success: false, message: '请核对旧版 AI 地址和密钥格式。更换或清除地址时，需同时重填或清除原密钥。' })
+        return
       }
+      if (!response.ok) throw new Error('保存配置失败')
 
       const result = await response.json()
 
@@ -132,7 +135,7 @@ export default function EnvConfig() {
       <PageHeader
         icon={<BiCodeAlt className="text-2xl" />}
         title="环境配置"
-        subtitle="管理现有的 AI 基础参数与企业微信通知。"
+        subtitle="管理旧版 AI 参数与企业微信通知。"
         actions={
           <Button
             onClick={handleSave}
@@ -214,7 +217,10 @@ export default function EnvConfig() {
               <BiCodeAlt className="text-primary" />
               API 配置
             </CardTitle>
-            <CardDescription>配置 API 服务器地址和使用的 AI 模型</CardDescription>
+            <CardDescription>
+              仅在未启用独立服务商时使用。此处不会更新已启用的 DeepSeek 等服务商。
+              <Link href="/ai-config?section=ai" prefetch={false} className="ml-1 text-primary underline">前往 AI 服务商设置</Link>
+            </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -255,7 +261,7 @@ export default function EnvConfig() {
               <BiKey className="text-primary" />
               API 密钥
             </CardTitle>
-            <CardDescription>配置 API 访问密钥，请妥善保管</CardDescription>
+            <CardDescription>旧版 AI 密钥。更换接口地址时需重新输入密钥或勾选清除。</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="space-y-2">

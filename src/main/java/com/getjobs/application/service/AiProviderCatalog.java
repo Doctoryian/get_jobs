@@ -1,6 +1,7 @@
 package com.getjobs.application.service;
 
 import java.util.List;
+import java.util.Locale;
 
 /**
  * AI 供应商预设目录。
@@ -16,8 +17,8 @@ public final class AiProviderCatalog {
 
     public static final List<Preset> PRESETS = List.of(
             new Preset("deepseek", "DeepSeek",
-                    "https://api.deepseek.com/v1", "deepseek-chat",
-                    "默认推荐，OpenAI 兼容；不支持 Responses API"),
+                    "https://api.deepseek.com/v1", "deepseek-flash",
+                    "DeepSeek 官方接口兼容 OpenAI。旧配置不会自动更换模型。"),
             new Preset("openai", "OpenAI",
                     "https://api.openai.com/v1", "gpt-4o-mini",
                     "原生 OpenAI；如果需要用 reasoning 模型可改 gpt-5 系列"),
@@ -38,13 +39,13 @@ public final class AiProviderCatalog {
         if (key == null || key.isBlank()) {
             return null;
         }
-        String normalized = key.trim().toLowerCase();
+        String normalized = key.trim().toLowerCase(Locale.ROOT);
         return PRESETS.stream().filter(p -> p.key().equals(normalized)).findFirst().orElse(null);
     }
 
     /** config 表里的键名前缀，例如 deepseek -> AI_DEEPSEEK_ */
     public static String keyPrefix(String providerKey) {
-        return "AI_" + providerKey.trim().toUpperCase() + "_";
+        return "AI_" + providerKey.trim().toUpperCase(Locale.ROOT) + "_";
     }
 
     public static boolean isKnown(String key) {

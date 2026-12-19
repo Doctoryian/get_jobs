@@ -111,7 +111,7 @@ def local_route(context, origin, calls, blocked):
         "/api/local-access/session": {"configured": True, "authorized": True},
         "/api/config": {"success": True, "data": {"apiKeyConfigured": True, "hookUrlConfigured": True, "botEnabled": False}},
         "/api/ai/config": {"success": True, "data": {}},
-        "/api/ai/providers": {"providers": [{"key": "fixture", "label": "示例模型",
+        "/api/ai/providers": {"success": True, "providers": [{"key": "fixture", "label": "示例模型",
                                              "baseUrlConfigured": True, "modelConfigured": True, "apiKeyConfigured": True}]},
         "/api/notify/config": {"success": True, "data": {"feishuConfigured": True, "wechatConfigured": True}},
     }
@@ -881,7 +881,7 @@ def authorization(browser, origin, pictures):
     print("✓ 本地授权：未设置提示、拒绝错误码、通过后才加载表单和刷新状态", flush=True)
 
 
-def notify_save(browser, origin):
+def notify_save(browser, origin, portable=False):
     context = browser.new_context(service_workers="block")
     blocked, saved = [], []
     local_route(context, origin, [], blocked)
@@ -898,11 +898,14 @@ def notify_save(browser, origin):
     context.route(origin + "/api/notify/config", mock_notify)
     page = context.new_page()
     page.goto(origin + "/ai-config")
+    tab(page, "消息通知")
+    expect(page.get_by_role("switch", name="微信双向遥控开关")).to_have_count(0 if portable else 1)
     expect(page.get_by_label("飞书 Webhook", exact=True)).to_have_value("")
     expect(page.get_by_label("企业微信 Webhook", exact=True)).to_have_value("")
     button(page, "保存通知配置").click()
     expect(page.get_by_text("通知配置已保存", exact=True)).to_be_visible()
     assert "feishuWebhook" not in saved[0] and "wechatWebhook" not in saved[0]
+    assert ("clawbotRemoteEnabled" in saved[0]) == (not portable)
     page.get_by_label("保存时清除飞书 Webhook", exact=True).check()
     button(page, "保存通知配置").click()
     expect(page.get_by_label("保存时清除飞书 Webhook", exact=True)).to_have_count(0)
@@ -910,6 +913,311 @@ def notify_save(browser, origin):
     assert not blocked, blocked
     context.close()
     print("✓ 通知配置：分别保留与清除两个渠道，不触发发送", flush=True)
+
+
+def service_settings(browser, origin, portable=False):
+    context = browser.new_context(service_workers="block", viewport={"width": 390, "height": 844})
+    calls, blocked, actions, errors = [], [], [], []
+    local_route(context, origin, calls, blocked)
+    service = {"key": "deepseek", "label": "DeepSeek", "apiKeyConfigured": True, "configured": True,
+               "baseUrlUpdatedAt": "2026-12-18T08:00:00",
+               "baseUrlConfigured": True, "modelConfigured": True, "defaultModel": "deepseek-flash",
+               "defaultBaseUrl": "https://api.deepseek.com/v1", "apiKeyUpdatedAt": "2026-12-18T08:01:30"}
+    demo = "synthetic-browser-only"
+    state = {"enabled": True, "credentialConfigured": True, "available": True}
+    jev_checks, registry_writes = [], []
+    registry = {"apiUrl": "", "apiHeader": "Authorization", "apiKeyConfigured": False, "configured": False}
+
+    def providers(route):
+        request = route.request
+        if request.method == "PUT":
+            actions.append(("save", request.post_data_json))
+            if len(actions) == 2:
+                route.fulfill(status=502, json={"success": False, "message": "供应商拒绝了密钥（401）"})
+                return
+            service["apiKeyUpdatedAt"] = "2026-12-18T08:10:00"
+        other = {"key": "custom", "label": "自定义", "configured": False}
+        route.fulfill(json={"success": True, "providers": [service, other], "activeProvider": "deepseek",
+                            "verified": request.method == "PUT" and request.post_data_json.get("verify") is True})
+
+    def verify(route):
+        assert route.request.method == "POST" and not urlsplit(route.request.url).query
+        actions.append(("test", route.request.post_data_json))
+        route.fulfill(json={"success": True, "message": "模型列表已核对"})
+
+    def jev(route):
+        if route.request.method == "PUT":
+            enabled = not state["enabled"]
+            assert route.request.post_data_json == {"enabled": enabled}
+            state.update(enabled=enabled, available=enabled)
+        route.fulfill(json=state)
+
+    def check_jev(route):
+        assert route.request.method == "POST" and not route.request.post_data
+        jev_checks.append(True)
+        route.fulfill(json={"success": True, "message": "仅核对 Jev 模型列表"})
+
+    def company(route):
+        if route.request.method == "PUT":
+            body = route.request.post_data_json
+            assert body["apiKey"] != demo
+            registry_writes.append(body)
+            if len(registry_writes) == 1:
+                route.fulfill(status=400, json={"success": False, "message": "工商配置校验未通过"})
+                return
+            registry.update(apiUrl=body["apiUrl"], apiKeyConfigured=not body["clearKey"], configured=not body["clearKey"])
+        route.fulfill(json={"success": True, "data": registry})
+
+    context.route(origin + "/api/ai/providers", providers)
+    context.route(origin + "/api/ai/providers/test", verify)
+    if not portable:
+        context.route(origin + "/api/match/jev/settings", jev)
+        context.route(origin + "/api/match/jev/test", check_jev)
+        context.route(origin + "/api/company/registry-config", company)
+    page = context.new_page()
+    page.on("pageerror", lambda e: errors.append(type(e).__name__))
+    page.goto(origin + "/ai-config?from=materials")
+    key = page.get_by_label("API Key", exact=True)
+    expect(key).to_have_value("")
+    expect(page.get_by_text("08:01:30", exact=False)).to_be_visible()
+    expect(button(page, "保存生成策略")).to_have_count(1)
+    if portable:
+        expect(page.get_by_role("tab")).to_have_text(["AI 服务商", "消息通知"])
+        assert ("GET", "/api/risk/status") not in calls and not blocked and not errors
+        context.close()
+        print("✓ 便携版设置：仅请求支持的功能", flush=True)
+        return
+    key.fill(demo)
+    button(page, "仅测试").click()
+    expect(page.get_by_text("模型列表已核对", exact=False)).to_be_visible()
+    expect(key).to_have_value(demo)
+    assert len(actions) == 1 and actions[0][0] == "test" and actions[0][1]["apiKey"] == demo
+    page.get_by_label("模型名称").fill("deepseek-flash")
+    expect(page.get_by_text("模型列表已核对", exact=False)).to_have_count(0)
+    button(page, "验证并启用").click()
+    expect(page.get_by_text("供应商拒绝了密钥（401）", exact=False)).to_be_visible()
+    expect(key).to_have_value(demo)
+    expect(page.get_by_text("08:01:30", exact=False)).to_be_visible()
+    button(page, "验证并启用").click()
+    expect(key).to_have_value("")
+    expect(page.get_by_text("08:10:00", exact=False)).to_be_visible()
+    assert all(a == "save" and p["verify"] is True and p["apiKey"] == demo for a, p in actions[1:])
+    assert all(p["provider"] == "deepseek" for _, p in actions)
+    assert all(p["expectedBaseUrlUpdatedAt"] == service["baseUrlUpdatedAt"] for _, p in actions)
+    assert page.evaluate("s => ![location.href, ...Object.values(localStorage), ...Object.values(sessionStorage)].join('').includes(s)", demo)
+    key.fill("offline-fixture")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    button(page, "离线保存并启用").click()
+    expect(key).to_have_value("offline-fixture")
+    assert len(actions) == 3
+    page.once("dialog", lambda dialog: dialog.accept())
+    button(page, "离线保存并启用").click()
+    expect(key).to_have_value("")
+    assert len(actions) == 4 and actions[-1][1]["verify"] is False and actions[-1][1]["apiKey"] == "offline-fixture"
+    assert_width(page)
+    button(page, "自定义").click()
+    key.fill("bound-to-previous-address")
+    page.get_by_label("Base URL", exact=True).fill("http://127.0.0.1:1234/v1")
+    expect(key).to_have_value("")
+    page.get_by_label("模型名称").fill("custom-model")
+    key.fill("other-fixture")
+    button(page, "仅测试").click()
+    expect(page.get_by_text("模型列表已核对", exact=False)).to_be_visible()
+    assert actions[-1][1]["provider"] == "custom" and actions[-1][1]["apiKey"] == "other-fixture"
+    page.get_by_role("tab", name="Jev 复评").press("Enter")
+    expect(page.get_by_text("TYPESAFE_API_KEY", exact=False).first).to_be_visible()
+    assert not jev_checks
+    button(page, "验证 Jev").click()
+    expect(page.get_by_text("仅核对 Jev 模型列表")).to_be_visible()
+    button(page, "停用 Jev").click()
+    expect(button(page, "启用 Jev")).to_be_visible()
+    expect(button(page, "验证 Jev")).to_be_disabled()
+    button(page, "启用 Jev").click()
+    expect(button(page, "验证 Jev")).to_be_enabled()
+    assert jev_checks == [True]
+    assert_width(page)
+    tab(page, "AI 服务商")
+    expect(key).to_have_value("other-fixture")
+    page.goto(origin + "/ai-config?from=materials&section=registry")
+    expect(page.get_by_role("tab", name="工商 API")).to_have_attribute("aria-selected", "true")
+    expect(page.get_by_role("link", name="返回简历材料")).to_be_visible()
+    url = page.locator("#company-api-url")
+    expect(url).to_be_editable()
+    url.fill("https://example.invalid/company?name={company}")
+    page.locator("#company-api-key").fill("bound-to-previous-header")
+    page.locator("#company-api-header").fill("X-Registry-Key")
+    expect(page.locator("#company-api-key")).to_have_value("")
+    page.locator("#company-api-key").fill("registry-fixture")
+    button(page, "保存工商接口配置").click()
+    expect(page.get_by_text("工商配置校验未通过")).to_be_visible()
+    expect(page.locator("#company-api-key")).to_have_value("registry-fixture")
+    button(page, "保存工商接口配置").click()
+    expect(page.locator("#company-api-key")).to_have_value("")
+    url.fill("https://changed.invalid/")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    button(page, "清除已存密钥").click()
+    assert len(registry_writes) == 2
+    page.once("dialog", lambda dialog: dialog.accept())
+    button(page, "清除已存密钥").click()
+    expect(button(page, "清除已存密钥")).to_have_count(0)
+    assert registry_writes[-1]["apiUrl"] == registry_writes[1]["apiUrl"] and registry_writes[-1]["apiKey"] == ""
+    assert_width(page)
+    assert not registry["configured"] and not blocked and not errors
+    context.close()
+    print("✓ 服务设置：测试草稿、拒绝后保留、验证保存、切换隔离、Jev 启停与工商直达清除", flush=True)
+
+
+def settings_recovery(browser, origin):
+    context = browser.new_context(service_workers="block", viewport={"width": 320, "height": 760})
+    calls, blocked, pending = [], [], []
+    local_route(context, origin, calls, blocked)
+    provider = {"key": "deepseek", "label": "DeepSeek", "apiKeyConfigured": True, "baseUrlConfigured": True,
+                "baseUrlUpdatedAt": "saved-address", "configured": False, "defaultModel": "deepseek-flash"}
+    service = {"success": True, "activeProvider": "deepseek", "providers": [provider]}
+    registry = {"apiUrl": "", "apiHeader": "Authorization", "apiKeyConfigured": False, "configured": False}
+
+    def unavailable(route):
+        assert route.request.method == "GET"
+        route.fulfill(status=503, json={"success": False})
+
+    context.route(origin + "/api/ai/providers", lambda route: route.fulfill(json=service))
+    context.route(origin + "/api/company/registry-config",
+                  lambda route: route.fulfill(json={"success": True, "data": registry}))
+    context.route(origin + "/api/match/jev/settings", lambda route: route.fulfill(
+        json={"credentialConfigured": False, "enabled": False, "available": False}))
+    for endpoint in ("ai/providers", "ai/config", "boss/config", "risk/status", "company/registry-config",
+                     "match/jev/settings"):
+        context.route(origin + "/api/" + endpoint, unavailable, times=1)
+    context.route(origin + "/api/ai/providers/test", lambda route: pending.append(route))
+    page = context.new_page()
+    page.goto(origin + "/ai-config?from=materials&section=unsupported")
+    expect(page.get_by_role("tab", name="AI 服务商")).to_have_attribute("aria-selected", "true")
+    expect(page.get_by_text("无法读取服务商配置", exact=False)).to_be_visible()
+    expect(button(page, "验证并启用")).to_have_count(0)
+    expect(button(page, "保存生成策略")).to_be_disabled()
+    expect(page.locator("#introduce")).to_be_disabled()
+    expect(page.get_by_text("无法读取开关状态")).to_be_visible()
+    expect(button(page, "保存风控护号策略")).to_have_count(0)
+    expect(button(page, "重试读取策略")).to_be_visible()
+    button(page, "重新读取").click()
+    key = page.get_by_label("API Key", exact=True)
+    expect(key).to_have_value("")
+    expect(page.get_by_text("待补全", exact=True)).to_be_visible()
+    expect(page.get_by_text("启用中", exact=True)).to_have_count(0)
+    expect(page.get_by_label("模型名称")).to_have_value("deepseek-flash")
+    key.fill("pending-synthetic")
+    with page.expect_request(origin + "/api/ai/providers/test"):
+        button(page, "仅测试").click()
+    expect(key).to_be_disabled()
+    expect(button(page, "验证并启用")).to_be_disabled()
+    expect(button(page, "离线保存并启用")).to_be_disabled()
+    expect(button(page, "DeepSeek", exact=False).first).to_be_disabled()
+    assert len(pending) == 1 and pending[0].request.post_data_json["expectedBaseUrlUpdatedAt"] == "saved-address"
+    pending.pop().fulfill(status=401, json={"success": False})
+    expect(page.get_by_text("本机授权已失效", exact=False)).to_be_visible()
+    expect(key).to_have_value("pending-synthetic")
+    expect(key).to_be_editable()
+    assert_width(page)
+    tab(page, "Jev 复评")
+    expect(page.get_by_text("读取 Jev 设置失败", exact=False)).to_be_visible()
+    button(page, "重新读取").click()
+    expect(page.get_by_text("未检测到凭据")).to_be_visible()
+    expect(button(page, "启用 Jev")).to_be_disabled()
+    expect(button(page, "验证 Jev")).to_be_disabled()
+    expect(page.get_by_role("tabpanel").locator("input")).to_have_count(0)
+    tab(page, "工商 API")
+    expect(page.get_by_text("无法读取工商接口配置", exact=False)).to_be_visible()
+    expect(button(page, "保存工商接口配置")).to_have_count(0)
+    button(page, "重新读取").click()
+    expect(page.locator("#company-api-url")).to_be_editable()
+    expect(page.get_by_role("tabpanel")).to_have_count(1)
+    expect(page.get_by_role("link", name="返回简历材料")).to_be_visible()
+    assert "section=registry" in page.url and "from=materials" in page.url
+    page.reload()
+    expect(page.get_by_role("tab", name="工商 API")).to_have_attribute("aria-selected", "true")
+    expect(page.locator("#company-api-key")).to_have_value("")
+    assert_width(page)
+    assert not blocked, blocked
+    context.close()
+    print("✓ 设置恢复：读取失败禁止覆盖、旧配置缺项、请求中锁定、授权失效、无 Jev 凭据、工商重试与刷新", flush=True)
+
+
+def settings_shortcuts(browser, origin):
+    """Coming back from the settings tab must not reload edits or send a review."""
+    context = browser.new_context(service_workers="block")
+    blocked, errors, refreshes = [], [], []
+    local_route(context, origin, [], blocked)
+    job = {"id": 71, "companyName": "合成企业", "jobName": "数据工程师", "platform": "boss",
+           "jobUrl": "https://www.zhipin.com/job_detail/fixture.html", "jdSummary": "SQL 报表",
+           "jdSource": "DETAIL", "decision": "MATCH", "score": 85, "delivered": 0}
+    dossier = {"companyName": job["companyName"], "profile": {}, "registry": {}, "postings": [],
+               "behavior": {"platforms": ["boss"], "postingCount": 1, "repostCount": 0, "salaryChangeCount": 0},
+               "risk": {"riskScore": 0, "riskLevel": "LOW", "dimensions": [], "interviewChecklist": []},
+               "registryApiConfigured": False}
+    page = context.new_page()
+    page.on("pageerror", lambda e: errors.append(type(e).__name__))
+
+    def read(route):
+        assert route.request.method == "GET"
+        path = urlsplit(route.request.url).path
+        if path == "/api/match/jev/status":
+            refreshes.append("jev")
+            return route.fulfill(json={"available": True})
+        if path == "/api/company/registry-config":
+            refreshes.append("registry")
+            return route.fulfill(json={"success": True, "data": {"configured": True}})
+        if path == "/api/company/dossier":
+            refreshes.append("dossier")
+            return route.fulfill(json={"success": True, "data": dossier})
+        if path == "/api/match/candidates":
+            return route.fulfill(json={"success": True, "items": [job], "total": 1, "page": 1, "minScore": 70})
+        if path in {"/api/match/profile", "/api/match/schedule", "/api/match/analytics",
+                    "/api/risk/status", "/api/boss/status"}:
+            return route.fulfill(json={"success": True, "data": None})
+        route.fallback()
+
+    def visit(section, link, label):
+        expect(link).to_have_attribute("href", "/ai-config?section=" + section)
+        with context.expect_page() as popup:
+            link.press("Enter")
+        settings = popup.value
+        expect(settings.get_by_role("tab", name=label)).to_have_attribute("aria-selected", "true")
+        settings.close()
+        page.bring_to_front()
+        # Headless Chromium may not change OS focus. Repeating focus must not duplicate reads.
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+
+    context.route(origin + "/api/company/registry-config", lambda route: route.fulfill(json={
+        "success": True, "data": {"apiUrl": "", "apiHeader": "Authorization",
+                                 "apiKeyConfigured": False, "configured": False}}))
+    context.route(origin + "/api/match/jev/settings", lambda route: route.fulfill(json={
+        "credentialConfigured": True, "enabled": True, "available": True}))
+    page.route(origin + "/api/**", read)
+    page.goto(origin + "/candidates")
+    button(page, "企业档案与风险").click()
+    drawer = page.get_by_role("dialog", name="企业档案与风险测评", exact=False)
+    note = drawer.get_by_placeholder("记录面试体验", exact=False)
+    note.fill("尚未保存的企业备注")
+    expect(button(drawer, "拉取工商 API")).to_have_count(0)
+    visit("registry", drawer.get_by_role("link", name="配置工商 API", exact=False), "工商 API")
+    expect(button(drawer, "拉取工商 API")).to_be_enabled()
+    expect(note).to_have_value("尚未保存的企业备注")
+    button(drawer, "关闭企业档案").click()
+    button(page, "Jev 独立复评").click()
+    criteria = page.get_by_label("目标职责与已有技能")
+    criteria.fill("合成技能")
+    page.route(origin + "/api/match/jev/preview", lambda route: route.fulfill(json={
+        "preview": {"title": job["jobName"], "criteria": "合成技能", "jd": job["jdSummary"]}}))
+    button(page, "本机预览外发内容").click()
+    page.get_by_role("checkbox", name="已核对以上内容", exact=False).check()
+    expect(button(page, "发送并复评一次")).to_be_enabled()
+    visit("jev", page.get_by_role("link", name="Jev 设置", exact=False), "Jev 复评")
+    expect(button(page, "本机预览外发内容")).to_be_enabled()
+    expect(criteria).to_have_value("合成技能")
+    expect(button(page, "发送并复评一次")).to_have_count(0)
+    assert refreshes == ["dossier", "registry", "jev", "jev"] and not blocked and not errors, (refreshes, blocked, errors)
+    context.close()
+    print("✓ 候选入口：工商和 Jev 新标签直达，返回只刷新状态，保留备注、条件并撤销旧发送确认", flush=True)
 
 
 def resume_import(browser, origin, pictures):
@@ -2700,6 +3008,8 @@ def main():
             origin = "http://127.0.0.1:" + str(server.server_port)
             if args.desktop_export is not None:
                 packaged_navigation(browser, origin)
+                service_settings(browser, origin, portable=True)
+                notify_save(browser, origin, portable=True)
                 browser.close()
                 return
             workspace_journey(browser, origin, args.screenshots)
@@ -2708,6 +3018,9 @@ def main():
             legacy_routes(browser, origin)
             environment_save(browser, origin)
             authorization(browser, origin, args.screenshots)
+            service_settings(browser, origin)
+            settings_recovery(browser, origin)
+            settings_shortcuts(browser, origin)
             notify_save(browser, origin)
             resume_import(browser, origin, args.screenshots)
             manual_actions(browser, origin, args.screenshots)

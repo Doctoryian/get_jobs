@@ -27,6 +27,7 @@ class JevReviewTest {
     private static final String GOAL = "擅长 SQL、报表和数据建模，寻找直招数据分析岗";
     private final ObjectMapper json = new ObjectMapper();
     private final ResumeMatchService pool = mock(ResumeMatchService.class);
+    private final AppConfigStore settings = mock(AppConfigStore.class);
     private final JobMatchCandidateEntity job = new JobMatchCandidateEntity();
     private final AtomicInteger calls = new AtomicInteger();
     private final AtomicReference<JsonNode> received = new AtomicReference<>();
@@ -49,6 +50,21 @@ class JevReviewTest {
         when(pool.findCandidateById(9L)).thenReturn(job);
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         endpoint = URI.create("http://127.0.0.1:" + server.getAddress().getPort() + "/v1/systemone");
+        server.createContext("/v1/models", exchange -> {
+            try (exchange) {
+                calls.incrementAndGet();
+                if (!"GET".equals(exchange.getRequestMethod()) || exchange.getRequestURI().getQuery() != null
+                        || exchange.getRequestBody().read() != -1
+                        || !"Bearer synthetic-fixture".equals(exchange.getRequestHeaders().getFirst("Authorization"))) {
+                    exchange.sendResponseHeaders(400, -1);
+                    return;
+                }
+                if (code == 307) exchange.getResponseHeaders().add("Location", "/never");
+                byte[] bytes = reply.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(code, bytes.length);
+                exchange.getResponseBody().write(bytes);
+            }
+        });
         server.createContext("/", exchange -> {
             try (exchange) {
                 calls.incrementAndGet();
@@ -71,10 +87,67 @@ class JevReviewTest {
 
     private MockMvc client(String credential) {
         return MockMvcBuilders.standaloneSetup(new JevReviewController(
-                new JevReviewService(pool, json, endpoint, credential))).build();
+                new JevReviewService(pool, json, endpoint, credential, settings))).build();
     }
 
     @AfterEach void close() { server.stop(0); }
+
+    @Test void missingOrInvalidEnvironmentCannotEnableAndFailureCannotLookSuccessful() throws Exception {
+        var missing = client(null);
+        missing.perform(get(ROOT + "/settings")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.credentialConfigured").value(false))
+                .andExpect(jsonPath("$.enabled").value(false))
+                .andExpect(jsonPath("$.available").value(false));
+        for (var app : new MockMvc[]{missing, client("Bearer synthetic-fixture")}) {
+            app.perform(put(ROOT + "/settings").contentType("application/json").content("{\"enabled\":true}"))
+                    .andExpect(status().isBadRequest());
+        }
+        api.perform(put(ROOT + "/settings").contentType("application/json")
+                .content("{\"enabled\":true,\"apiKey\":\"should-not-be-stored\"}")).andExpect(status().isBadRequest());
+        verify(settings, never()).updateConfig(anyString(), anyString());
+        api.perform(put(ROOT + "/settings").contentType("application/json").content("{\"enabled\":false}"))
+                .andExpect(status().isInternalServerError());
+        when(settings.updateConfig("JEV_REVIEW_ENABLED", "true")).thenReturn(true);
+        when(settings.getConfigValue("JEV_REVIEW_ENABLED")).thenReturn("true");
+        api.perform(put(ROOT + "/settings").contentType("application/json").content("{\"enabled\":true}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.available").value(true));
+        assertEquals(0, calls.get());
+        verifyNoInteractions(pool);
+    }
+
+    @Test void disablingJevBlocksAnAlreadyPreviewedReviewAndOnlyWritesAPreference() throws Exception {
+        var state = preview();
+        when(settings.updateConfig("JEV_REVIEW_ENABLED", "false")).thenReturn(true);
+        api.perform(put(ROOT + "/settings").contentType("application/json").content("{\"enabled\":false}"))
+                .andExpect(status().isOk());
+        verify(settings).updateConfig("JEV_REVIEW_ENABLED", "false");
+        when(settings.getConfigValue("JEV_REVIEW_ENABLED")).thenReturn("false");
+        api.perform(get(ROOT + "/status")).andExpect(jsonPath("$.available").value(false));
+        api.perform(post(ROOT + "/test")).andExpect(status().isBadRequest());
+        review(api, state, true).andExpect(status().isBadRequest());
+        assertEquals(0, calls.get());
+    }
+
+    @Test void manualVerificationOnlyChecksTypeSafeCatalogAndNeverExposesTheEnvironment() throws Exception {
+        var state = api.perform(get(ROOT + "/settings")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.credentialConfigured").value(true)).andReturn();
+        assertFalse(state.getResponse().getContentAsString().contains("synthetic-fixture"));
+        assertEquals(0, calls.get());
+        reply = "{\"models\":[{\"name\":\"jev-latest\"}]}";
+        api.perform(post(ROOT + "/test")).andExpect(status().isOk()).andExpect(jsonPath("$.success").value(true));
+        assertEquals(1, calls.get());
+        reply = "{\"models\":[{\"name\":\"unrelated\"}]}";
+        api.perform(post(ROOT + "/test")).andExpect(status().isBadGateway());
+        for (int statusCode : new int[]{307, 401, 429}) {
+            code = statusCode;
+            reply = "synthetic-fixture";
+            var error = api.perform(post(ROOT + "/test")).andExpect(status().isBadGateway()).andReturn();
+            assertFalse(error.getResponse().getContentAsString().contains(reply));
+        }
+        client(" ").perform(post(ROOT + "/test")).andExpect(status().isBadRequest());
+        assertEquals(5, calls.get());
+        verifyNoInteractions(pool);
+    }
 
     private String response(String choice, double confidence) throws Exception {
         return json.writeValueAsString(Map.of("answers", Map.of(

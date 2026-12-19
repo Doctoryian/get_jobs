@@ -50,6 +50,7 @@ public class AiService {
     private final AiContentStore aiContentStore;
     private final HttpClient httpClient = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(30))
+            .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
     private final AtomicLong totalRequests = new AtomicLong(0);
@@ -57,6 +58,7 @@ public class AiService {
     private final AtomicLong totalFailures = new AtomicLong(0);
     private final AtomicLong scoreCacheHits = new AtomicLong(0);
     private final AtomicLong scoreCacheMisses = new AtomicLong(0);
+    private final AtomicLong scoreRevision = new AtomicLong();
     private final Map<String, CachedScoreEntry> scoreCache = Collections.synchronizedMap(
             new LinkedHashMap<>(128, 0.75f, true) {
                 @Override
@@ -77,8 +79,17 @@ public class AiService {
         httpClient.close();
     }
 
-    /** 校验 AI Base URL：仅允许 http/https，禁止凭证段与链路本地/云元数据地址，兼容本机 Ollama 与 HTTPS 代理。 */
+    /** 远端须用 HTTPS；本机 Ollama 等可用回环 HTTP。凭据只允许在请求头中。 */
     public static boolean isSafeBaseUrl(String raw) {
+        return checkBaseUrl(raw, true);
+    }
+
+    /** 离线保存只做本机格式与 IP 字面量检查，不查询 DNS；真正使用前再检查全部解析结果。 */
+    static boolean canStoreBaseUrl(String raw) {
+        return checkBaseUrl(raw, false);
+    }
+
+    private static boolean checkBaseUrl(String raw, boolean resolve) {
         if (raw == null || raw.isBlank()) {
             return false;
         }
@@ -88,7 +99,8 @@ public class AiService {
             if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
                 return false;
             }
-            if (uri.getUserInfo() != null) {
+            if (uri.getUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null
+                    || uri.getPort() == 0 || uri.getPort() > 65535) {
                 return false;
             }
             String host = uri.getHost();
@@ -96,21 +108,25 @@ public class AiService {
                 return false;
             }
             String lower = host.toLowerCase(Locale.ROOT);
-            if ("0.0.0.0".equals(lower) || lower.startsWith("169.254.") || lower.startsWith("fe80:") || lower.startsWith("[fe80:")) {
+            if ("http".equalsIgnoreCase(scheme) && !lower.equals("localhost")
+                    && !lower.equals("127.0.0.1") && !lower.equals("[::1]")) {
                 return false;
             }
-            try {
-                InetAddress addr = InetAddress.getByName(host);
-                if (addr.isLinkLocalAddress() || addr.isAnyLocalAddress() || addr.isMulticastAddress()) {
+            if (!resolve && !host.contains(":") && !host.matches("[0-9.]+")) return true;
+            for (InetAddress addr : InetAddress.getAllByName(host)) {
+                if (addr.isLinkLocalAddress() || addr.isAnyLocalAddress() || addr.isMulticastAddress()
+                        || ("http".equalsIgnoreCase(scheme) && !addr.isLoopbackAddress())) {
                     return false;
                 }
-            } catch (Exception ignored) {
-                // 离线或域名未解析时放行常规域名，仅阻止明确非法的地址字面量。
             }
             return true;
-        } catch (Exception e) {
+        } catch (java.net.UnknownHostException | IllegalArgumentException e) {
             return false;
         }
+    }
+
+    static boolean isValidCredential(String value) {
+        return value != null && !value.startsWith("****") && value.matches("[!-~]{1,4096}");
     }
 
     /** 判断是否启用 AI 异常保守跳过（默认 true，AI 波动/超时宁可跳过绝不盲投）。 */
@@ -154,8 +170,11 @@ public class AiService {
     }
 
     public void clearScoreCache() {
+        scoreRevision.incrementAndGet();
         scoreCache.clear();
     }
+
+    public long scoreCacheRevision() { return scoreRevision.get(); }
 
     /** 运行期 AI 调用、自动重试与 24h 评分缓存命中统计（供 /ai-config 展示）。 */
     public Map<String, Object> getRuntimeStats() {
@@ -187,6 +206,9 @@ public class AiService {
         String model = cfg.get("MODEL");
         if (!isSafeBaseUrl(baseUrl)) {
             throw new IllegalArgumentException("AI Base URL 无效或不受支持，请检查 AI 供应商配置");
+        }
+        if (!isValidCredential(apiKey)) {
+            throw new IllegalArgumentException("AI 密钥格式无效，请重新配置。");
         }
         String endpoint = isResponsesModel(model)
                 ? buildResponsesEndpoint(baseUrl)
@@ -232,15 +254,15 @@ public class AiService {
                     sleepQuietly(waitMs);
                     continue;
                 }
-                log.error("AI请求失败: status={}, endpoint={}", status, endpoint);
+                log.error("AI请求失败: status={}", status);
                 if (!endpoint.endsWith("/responses") && containsReasoningParamError(response.body())) {
                     String fallbackEndpoint = buildResponsesEndpoint(baseUrl);
-                    log.warn("检测到 reasoning 相关参数错误，自动切换到 Responses API 重试: {}", fallbackEndpoint);
+                    log.warn("检测到 reasoning 相关参数错误，自动切换到 Responses API 重试");
                     return sendRequestViaResponses(content, apiKey, model, fallbackEndpoint);
                 }
                 if (endpoint.endsWith("/responses") && (status == 404 || status == 405)) {
                     String fallbackEndpoint = buildChatCompletionsEndpoint(baseUrl);
-                    log.warn("Responses API 返回 {}，自动回退到 Chat Completions 重试: {}", status, fallbackEndpoint);
+                    log.warn("Responses API 返回 {}，自动回退到 Chat Completions 重试", status);
                     return sendRequestViaChatCompletions(content, apiKey, model, fallbackEndpoint);
                 }
                 totalFailures.incrementAndGet();
@@ -407,7 +429,7 @@ public class AiService {
                 return extractContent(response.body(), false);
             }
             totalFailures.incrementAndGet();
-            log.error("Chat Completions 回退调用失败: status={}, endpoint={}", response.statusCode(), endpoint);
+            log.error("Chat Completions 回退调用失败: status={}", response.statusCode());
             throw new RuntimeException("AI请求失败，状态码: " + response.statusCode());
         } catch (RuntimeException re) {
             throw re;
@@ -440,7 +462,7 @@ public class AiService {
                 return extractContent(response.body(), true);
             }
             totalFailures.incrementAndGet();
-            log.error("Responses API 调用失败: status={}, endpoint={}", response.statusCode(), endpoint);
+            log.error("Responses API 调用失败: status={}", response.statusCode());
             throw new RuntimeException("AI请求失败，状态码: " + response.statusCode());
         } catch (RuntimeException re) {
             throw re;

@@ -314,7 +314,7 @@ public final class JobRelevanceFilter {
             String cleanJd = sanitizeJdText(jobDesc, MAX_JD_LENGTH);
             if (cleanJd.isBlank()) return ScoreResult.unresolved("MISSING_INFO", "缺少岗位描述，请核实招聘原文");
             String cacheKey = AiService.sha256Hex(
-                    effectiveResume + "|" + (company != null ? company.trim() : "")
+                    aiService.scoreCacheRevision() + "|" + effectiveResume + "|" + (company != null ? company.trim() : "")
                             + "|" + (jobTitle != null ? jobTitle.trim() : "")
                             + "|" + cleanJd + "|" + salary + "|" + keyword + "|" + threshold + "|" + needGreeting
                             + "|" + (needGreeting ? sampleGreeting : "")

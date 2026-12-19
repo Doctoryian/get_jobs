@@ -105,7 +105,7 @@ public class CompanyDossierController {
         } catch (IllegalArgumentException | IllegalStateException e) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
         } catch (Exception e) {
-            log.warn("工商 API 查询失败: {}", e.getMessage());
+            log.warn("工商 API 查询失败 ({})", e.getClass().getSimpleName());
             return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "工商接口查询失败，请检查网络或配置"));
         }
     }
@@ -118,6 +118,12 @@ public class CompanyDossierController {
     @PutMapping("/registry-config")
     public ResponseEntity<Map<String, Object>> saveRegistryConfig(@RequestBody Map<String, Object> body) {
         try {
+            if (!(body.get("apiUrl") instanceof String)
+                    || (body.get("apiKey") != null && !(body.get("apiKey") instanceof String))
+                    || (body.get("apiHeader") != null && !(body.get("apiHeader") instanceof String))
+                    || (body.containsKey("clearKey") && !(body.get("clearKey") instanceof Boolean))) {
+                throw new IllegalArgumentException("工商接口配置格式无效");
+            }
             String apiUrl = body.get("apiUrl") != null ? String.valueOf(body.get("apiUrl")) : "";
             String apiKey = body.get("apiKey") != null ? String.valueOf(body.get("apiKey")) : null;
             String apiHeader = body.get("apiHeader") != null ? String.valueOf(body.get("apiHeader")) : "Authorization";
@@ -129,6 +135,9 @@ public class CompanyDossierController {
             return ResponseEntity.ok(res);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+        } catch (RuntimeException e) {
+            log.error("工商 API 配置保存失败 ({})", e.getClass().getSimpleName());
+            return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "工商配置未保存，请检查本机数据库。"));
         }
     }
 }

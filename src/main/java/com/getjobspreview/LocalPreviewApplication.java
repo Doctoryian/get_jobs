@@ -10,6 +10,7 @@ import com.getjobs.application.history.LocalJobHistoryRepository;
 import com.getjobs.application.resume.ResumeImportController;
 import com.getjobs.application.resume.ResumeRevisionAdvice;
 import com.getjobs.application.service.AiService;
+import com.getjobs.application.service.AiProviderSettings;
 import com.getjobs.application.service.NotificationService;
 import org.springframework.boot.Banner;
 import org.springframework.boot.SpringApplication;
@@ -90,6 +91,7 @@ public class LocalPreviewApplication {
                     DesktopHealthController.class,
                     DesktopConfigRepository.class,
                     AiService.class,
+                    AiProviderSettings.class,
                     NotificationService.class,
                     AiConfigController.class,
                     NotificationController.class

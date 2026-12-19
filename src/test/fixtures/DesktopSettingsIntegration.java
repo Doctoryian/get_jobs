@@ -244,6 +244,18 @@ public final class DesktopSettingsIntegration {
                     && "deepseek".equals(savedProvider.path("activeProvider").asText())
                     && !savedProvider.toString().contains("fixture-desktop-key-987654"),
                     "desktop saves AI provider durably without echoing secrets");
+            require(!savedProvider.path("providers").get(0).path("apiKeyUpdatedAt").asText().isBlank(),
+                    "portable repository records the time, never the key");
+            request(browser, base, "/api/ai/providers/test", "POST", base,
+                    "{\"provider\":\"deepseek\",\"baseUrl\":\"http://127.0.0.1:1/v1\"}", 400);
+            var database = app.getBean(org.springframework.jdbc.core.JdbcTemplate.class);
+            database.execute("CREATE TRIGGER reject_key BEFORE UPDATE ON gj_desktop_config "
+                    + "WHEN NEW.config_value='fixture-reject' BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END");
+            request(browser, base, "/api/ai/providers", "PUT", base,
+                    "{\"provider\":\"deepseek\",\"model\":\"changed\",\"apiKey\":\"fixture-reject\"}", 500);
+            require("deepseek-chat".equals(database.queryForObject(
+                    "SELECT config_value FROM gj_desktop_config WHERE config_key='AI_DEEPSEEK_MODEL'", String.class)),
+                    "portable transaction rolls back failed key change");
             var savedContent = request(browser, base, "/api/ai/config", "POST", base,
                     "{\"introduce\":\"后端开发\",\"prompt\":\"按岗位生成要点\"}", 200);
             require(savedContent.path("success").asBoolean() && "后端开发".equals(savedContent.path("data").path("introduce").asText()),

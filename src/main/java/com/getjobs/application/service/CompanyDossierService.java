@@ -11,6 +11,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.net.InetAddress;
 import java.net.URI;
@@ -569,27 +570,31 @@ public class CompanyDossierService {
     public Map<String, Object> fetchOfficialRegistry(String companyName, Long candidateId) {
         String cleanName = companyName == null ? "" : companyName.trim();
         if (cleanName.isEmpty()) throw new IllegalArgumentException("公司名称不能为空");
-        String urlTemplate = str(configService.getConfigValue(KEY_COMPANY_API_URL));
-        String apiKey = str(configService.getConfigValue(KEY_COMPANY_API_KEY));
-        String headerName = str(configService.getConfigValue(KEY_COMPANY_API_HEADER));
+        var saved = registryValues();
+        String urlTemplate = str(saved.get(KEY_COMPANY_API_URL));
+        String apiKey = str(saved.get(KEY_COMPANY_API_KEY));
+        String authHeader = registryHeader(str(saved.get(KEY_COMPANY_API_HEADER)));
         if (urlTemplate.isEmpty() || apiKey.isEmpty()) {
             throw new IllegalStateException("尚未配置工商查询 API。请在「AI 与通知」中配置合规的企查查/天眼查/阿里云工商接口后重试。");
         }
+        URI destination = registryTemplate(urlTemplate);
+        validateRegistryKey(apiKey, urlTemplate, authHeader);
         String encoded = URLEncoder.encode(cleanName, StandardCharsets.UTF_8);
         String finalUrl = urlTemplate.contains("{company}")
                 ? urlTemplate.replace("{company}", encoded)
-                : (urlTemplate.contains("?") ? urlTemplate + "&keyword=" + encoded : urlTemplate + "?keyword=" + encoded);
-
-        URI uri = validateExternalHttpsUri(finalUrl);
-        String authHeader = headerName.isEmpty() ? "Authorization" : headerName;
+                : urlTemplate + (urlTemplate.contains("?") ? "&" : "?") + "keyword=" + encoded;
+        URI uri = parseRegistryUri(finalUrl);
+        checkExternalHost(uri, true);
+        if (!destination.getRawAuthority().equalsIgnoreCase(uri.getRawAuthority())) {
+            throw new IllegalArgumentException("工商 API 的查询参数不能改变目标地址");
+        }
         String authValue = "Authorization".equalsIgnoreCase(authHeader) && !apiKey.contains(" ")
                 ? "APPCODE " + apiKey : apiKey;
 
-        try {
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(10))
-                    .followRedirects(HttpClient.Redirect.NEVER)
-                    .build();
+        try (HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build()) {
             HttpRequest request = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(15))
                     .header("Accept", "application/json")
@@ -608,46 +613,107 @@ public class CompanyDossierService {
             extracted.put("registrySource", "OFFICIAL_API");
             extracted.put("candidateId", candidateId);
             return saveDossier(extracted);
-        } catch (IllegalArgumentException | IllegalStateException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new IllegalStateException("调用工商 API 失败：" + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("工商查询已中断。");
+        } catch (java.io.IOException | IllegalArgumentException e) {
+            throw new IllegalStateException("工商查询失败，请核对接口地址、鉴权方式和网络。");
         }
+    }
+
+    private Map<String, String> registryValues() {
+        return configService.readConfigs(KEY_COMPANY_API_URL, KEY_COMPANY_API_HEADER, KEY_COMPANY_API_KEY);
     }
 
     public Map<String, Object> getRegistryApiConfig() {
-        String url = str(configService.getConfigValue(KEY_COMPANY_API_URL));
-        String key = str(configService.getConfigValue(KEY_COMPANY_API_KEY));
-        String header = str(configService.getConfigValue(KEY_COMPANY_API_HEADER));
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("apiUrl", url);
-        res.put("apiHeader", header.isEmpty() ? "Authorization" : header);
-        res.put("apiKeyConfigured", !key.isEmpty());
-        return res;
+        var saved = registryValues();
+        String url = str(saved.get(KEY_COMPANY_API_URL));
+        String key = str(saved.get(KEY_COMPANY_API_KEY));
+        String header = str(saved.get(KEY_COMPANY_API_HEADER));
+        try {
+            header = registryHeader(header);
+            if (!url.isEmpty()) registryTemplate(url);
+            if (!key.isEmpty()) validateRegistryKey(key, url, header);
+        } catch (IllegalArgumentException e) {
+            // 旧配置可能在地址里嵌入凭据。不要回显或在企业档案中标为可用。
+            return Map.of("apiUrl", "", "apiHeader", "Authorization", "apiKeyConfigured", !key.isEmpty(),
+                    "configured", false, "needsRepair", true);
+        }
+        return Map.of("apiUrl", url, "apiHeader", header, "apiKeyConfigured", !key.isEmpty(),
+                "configured", !url.isEmpty() && !key.isEmpty());
     }
 
+    @Transactional
     public Map<String, Object> saveRegistryApiConfig(String apiUrl, String apiKey, String apiHeader, boolean clearKey) {
-        String cleanUrl = str(apiUrl);
-        if (!cleanUrl.isEmpty()) {
-            validateExternalHttpsUri(cleanUrl.replace("{company}", "sample"));
+        String url = str(apiUrl);
+        String header = registryHeader(str(apiHeader));
+        if (apiKey != null && !apiKey.isEmpty() && (apiKey.isBlank() || clearKey)) {
+            throw new IllegalArgumentException("请填写有效工商密钥，留空保留或单独清除。");
         }
-        configService.updateConfig(KEY_COMPANY_API_URL, cleanUrl);
-        String cleanHeader = str(apiHeader);
-        if (!cleanHeader.isEmpty() && !cleanHeader.matches("^[A-Za-z0-9-]{2,40}$")) {
-            throw new IllegalArgumentException("请求头名称格式无效");
+        String key = clearKey ? "" : str(apiKey);
+        if (!url.isEmpty()) {
+            registryTemplate(url);
+            validateExternalHttpsUri(url.replace("{company}", "sample"));
+        } else if (!key.isEmpty()) {
+            throw new IllegalArgumentException("请先填写工商 API 地址。");
         }
-        configService.updateConfig(KEY_COMPANY_API_HEADER, cleanHeader.isEmpty() ? "Authorization" : cleanHeader);
-        if (clearKey) {
-            configService.updateConfig(KEY_COMPANY_API_KEY, "");
-        } else if (apiKey != null && !apiKey.trim().isEmpty()) {
-            configService.updateConfig(KEY_COMPANY_API_KEY, apiKey.trim());
+        var old = registryValues();
+        String previousKey = str(old.get(KEY_COMPANY_API_KEY));
+        if (!previousKey.isEmpty() && containsCredential(previousKey, url, header)) {
+            throw new IllegalArgumentException("原工商密钥不能写入地址或请求头名称。");
         }
+        if (!clearKey && key.isEmpty() && !previousKey.isEmpty()) {
+            String previousHeader = str(old.get(KEY_COMPANY_API_HEADER));
+            if (!url.equals(str(old.get(KEY_COMPANY_API_URL)))
+                    || !header.equalsIgnoreCase(previousHeader.isEmpty() ? "Authorization" : previousHeader)) {
+                throw new IllegalArgumentException("修改工商地址或请求头时请重新输入专用密钥，或先清除原密钥。");
+            }
+            validateRegistryKey(previousKey, url, header);
+        }
+        if (!key.isEmpty()) validateRegistryKey(key, url, header);
+        configService.writeConfig(KEY_COMPANY_API_URL, url);
+        configService.writeConfig(KEY_COMPANY_API_HEADER, header);
+        if (clearKey || !key.isEmpty()) configService.writeConfig(KEY_COMPANY_API_KEY, key);
         return getRegistryApiConfig();
     }
 
     public boolean isRegistryApiConfigured() {
-        return !str(configService.getConfigValue(KEY_COMPANY_API_URL)).isEmpty()
-                && !str(configService.getConfigValue(KEY_COMPANY_API_KEY)).isEmpty();
+        return Boolean.TRUE.equals(getRegistryApiConfig().get("configured"));
+    }
+
+    private static String registryHeader(String header) {
+        if (header.isEmpty()) return "Authorization";
+        if (!header.matches("^[A-Za-z0-9-]{2,40}$") || Set.of("host", "connection", "content-length",
+                "expect", "upgrade", "cookie", "proxy-authorization", "transfer-encoding", "referer", "origin",
+                "accept", "content-type").contains(header.toLowerCase(Locale.ROOT))) {
+            throw new IllegalArgumentException("请使用 Authorization 或服务商指定的鉴权头名称。");
+        }
+        return header;
+    }
+
+    private static void validateRegistryKey(String key, String url, String header) {
+        if (key.startsWith("****") || !key.matches("[ -~]{1,4096}") || containsCredential(key, url, header)) {
+            throw new IllegalArgumentException("请只在专用密钥框中填写有效凭据，不要写入地址或请求头名称。");
+        }
+    }
+
+    private static boolean containsCredential(String key, String url, String header) {
+        String secret = key.replaceFirst("(?i)^(?:Bearer|APPCODE) +", "");
+        if (header.equals(secret) || url.contains(secret)) return true;
+        if (!url.contains("%")) return false;
+        URI uri = parseRegistryUri(url.replace("{company}", "sample"));
+        return uri.getPath().contains(secret) || (uri.getQuery() != null && uri.getQuery().contains(secret));
+    }
+
+    private static URI registryTemplate(String template) {
+        URI uri = parseRegistryUri(template.replace("{company}", "sample"));
+        int position = template.indexOf("{company}");
+        if (position >= 0 && position < "https://".length() + uri.getRawAuthority().length()) {
+            throw new IllegalArgumentException("企业名称占位符只能放在路径或查询参数中。");
+        }
+        // 读回旧配置时也拒绝受限 IP 字面量，普通域名只在保存和拉取时解析。
+        if (uri.getHost().contains(":") || uri.getHost().matches("[0-9.]+")) checkExternalHost(uri, true);
+        return uri;
     }
 
     // ==================== 0-Token 五维风控测评核心算法（纯确定性，可单测） ====================
@@ -942,7 +1008,8 @@ public class CompanyDossierService {
             putFirstText(out, "operatingStatus", data, "Status", "regStatus", "operatingStatus", "status");
             putFirstText(out, "legalRep", data, "OperName", "legalPersonName", "legalRep", "oper_name");
             putFirstText(out, "litigationSummary", data, "LitigationSummary", "riskSummary", "litigationSummary");
-        } catch (Exception ignored) {
+        } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+            throw new IllegalStateException("工商 API 返回格式无效，请核对服务商的 JSON 接口。");
         }
         return out;
     }
@@ -960,33 +1027,48 @@ public class CompanyDossierService {
         }
     }
 
-    static URI validateExternalHttpsUri(String raw) {
+    private static URI parseRegistryUri(String raw) {
         URI uri;
         try {
             uri = URI.create(raw.trim());
-        } catch (Exception e) {
+        } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("工商 API 地址格式无效");
         }
-        if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getHost().isBlank()) {
-            throw new IllegalArgumentException("工商 API 仅允许使用 HTTPS 协议的外部域名");
+        if (!"https".equalsIgnoreCase(uri.getScheme()) || uri.getHost() == null || uri.getHost().isBlank()
+                || uri.getPort() == 0 || uri.getPort() > 65535 || uri.getUserInfo() != null || uri.getFragment() != null) {
+            throw new IllegalArgumentException("工商 API 仅允许不含凭据的外部 HTTPS 地址。");
+        }
+        if (uri.getQuery() != null && uri.getQuery().matches(
+                "(?is).*(?:^|[&;])[^=&;]*(?:key|token|secret|password|appcode|authorization|signature|sign)\\s*=.*")) {
+            throw new IllegalArgumentException("工商 API 凭据只能放在鉴权头中，不要写入地址。");
         }
         String host = uri.getHost().toLowerCase(Locale.ROOT);
         if ("localhost".equals(host) || host.endsWith(".local") || host.endsWith(".internal")) {
             throw new IllegalArgumentException("工商 API 不允许指向本机或内网地址");
         }
+        return uri;
+    }
+
+    static URI validateExternalHttpsUri(String raw) {
+        URI uri = parseRegistryUri(raw);
+        checkExternalHost(uri, false);
+        return uri;
+    }
+
+    private static void checkExternalHost(URI uri, boolean requireResolution) {
         try {
-            for (InetAddress addr : InetAddress.getAllByName(host)) {
+            for (InetAddress addr : InetAddress.getAllByName(uri.getHost())) {
+                byte[] ip = addr.getAddress();
                 if (addr.isAnyLocalAddress() || addr.isLoopbackAddress() || addr.isLinkLocalAddress()
-                        || addr.isSiteLocalAddress() || addr.isMulticastAddress()) {
+                        || addr.isSiteLocalAddress() || addr.isMulticastAddress()
+                        || (ip.length == 16 && (ip[0] & 0xfe) == 0xfc)
+                        || (ip.length == 4 && ip[0] == 100 && (ip[1] & 0xc0) == 64)) {
                     throw new IllegalArgumentException("工商 API 目标 IP 属于受限内网地址，已拒绝连接");
                 }
             }
-        } catch (IllegalArgumentException e) {
-            throw e;
-        } catch (Exception ignored) {
-            // Allow saving URLs while offline; runtime fetch will fail cleanly if unresolvable.
+        } catch (java.net.UnknownHostException e) {
+            if (requireResolution) throw new IllegalArgumentException("无法解析工商 API 地址，请检查地址和网络。");
         }
-        return uri;
     }
 
     private boolean tableExists(String tableName) {

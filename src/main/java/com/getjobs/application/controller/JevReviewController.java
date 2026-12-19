@@ -21,6 +21,25 @@ public class JevReviewController {
         return Map.of("available", jev.available());
     }
 
+    @GetMapping("/settings")
+    public JevReviewService.Settings settings() {
+        return jev.settings();
+    }
+
+    @PutMapping("/settings")
+    public ResponseEntity<?> updateSettings(@RequestBody Map<String, Object> body) {
+        if (body.size() != 1 || !(body.get("enabled") instanceof Boolean enabled)) {
+            return ResponseEntity.badRequest().body(Map.of("message", "仅允许设置 Jev 启停状态。"));
+        }
+        return ResponseEntity.ok(jev.setEnabled(enabled));
+    }
+
+    @PostMapping("/test")
+    public Map<String, Object> verifyCredential() {
+        jev.verifyCredential();
+        return Map.of("success", true, "message", "已在 TypeSafe 模型列表中找到 jev-latest，未发送岗位或执行复评。");
+    }
+
     @PostMapping("/preview")
     public Map<String, JevReviewService.Preview> preview(@RequestBody Request request) {
         return Map.of("preview", jev.preview(request.candidateId(), request.criteria()));

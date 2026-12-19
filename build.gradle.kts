@@ -12,7 +12,7 @@ plugins {
 }
 
 group = "com.getjobs"
-version = "2.7.0"
+version = "2.7.1"
 
 java {
     toolchain { languageVersion.set(JavaLanguageVersion.of(21)) }
@@ -391,6 +391,8 @@ val desktopBootJar = tasks.register<BootJar>("desktopBootJar") {
                 "com/getjobs/application/controller/NotificationController*.class",
                 "com/getjobs/application/service/AiService*.class",
                 "com/getjobs/application/service/AiProviderCatalog*.class",
+                "com/getjobs/application/service/AiProviderSettings*.class",
+                "com/getjobs/application/service/ModelCatalogCheck*.class",
                 "com/getjobs/application/service/NotificationService*.class",
                 "com/getjobs/application/service/AppConfigStore*.class",
                 "com/getjobs/application/service/AiContentStore*.class",

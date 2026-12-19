@@ -134,6 +134,30 @@ class JobRelevanceFilterTest {
     }
 
     @Test
+    void aReplyFromBeforeProviderSwitchCannotRepopulateTheCurrentScoreCache() {
+        AtomicInteger calls = new AtomicInteger();
+        var ai = new AiService(null, null) {
+            @Override public String sendRequest(String content) {
+                if (calls.incrementAndGet() == 1) {
+                    clearScoreCache(); // 模拟用户在前一服务商回复到达之前切换配置。
+                    return "{\"score\":80,\"matchedEvidence\":\"SQL\",\"riskReason\":\"无\"}";
+                }
+                return "{\"score\":90,\"matchedEvidence\":\"SQL\",\"riskReason\":\"无\"}";
+            }
+        };
+        try {
+            for (int expected : new int[]{80, 90, 90}) {
+                var result = JobRelevanceFilter.scoreJobWithAi(ai, "SQL 报表", "合成公司", "数据分析",
+                        "20K", "熟悉 SQL", "数据", null, 70, false);
+                assertEquals(expected, result.score());
+            }
+            assertEquals(2, calls.get());
+        } finally {
+            ai.closeHttpClient();
+        }
+    }
+
+    @Test
     void aiScoringUses24hCacheAndRespectsFailClosedSetting() {
         Map<String, String> cfg = new HashMap<>();
         AppConfigStore store = new AppConfigStore() {

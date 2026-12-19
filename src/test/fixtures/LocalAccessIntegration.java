@@ -6,18 +6,23 @@ import com.sun.net.httpserver.HttpServer;
 import com.getjobs.application.controller.AiConfigController;
 import com.getjobs.application.controller.BossConfigController;
 import com.getjobs.application.controller.BossController;
+import com.getjobs.application.controller.CompanyDossierController;
 import com.getjobs.application.controller.ConfigController;
 import com.getjobs.application.controller.CookieController;
 import com.getjobs.application.controller.HealthController;
+import com.getjobs.application.controller.JevReviewController;
 import com.getjobs.application.controller.NotificationController;
 import com.getjobs.application.controller.ResumeMatchController;
 import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.mapper.ConfigMapper;
 import com.getjobs.application.mapper.JobMatchCandidateMapper;
 import com.getjobs.application.service.AiService;
+import com.getjobs.application.service.AiProviderSettings;
 import com.getjobs.application.service.BossResumeImageService;
+import com.getjobs.application.service.CompanyDossierService;
 import com.getjobs.application.service.ConfigService;
 import com.getjobs.application.service.CookieService;
+import com.getjobs.application.service.JevReviewService;
 import com.getjobs.application.service.NotificationService;
 import com.getjobs.application.service.ResumeMatchService;
 import org.apache.catalina.connector.Connector;
@@ -52,6 +57,7 @@ import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class LocalAccessIntegration {
@@ -59,6 +65,8 @@ public class LocalAccessIntegration {
     private static final String SESSION = "/api/local-access/session";
     private static final String CONFIG = "/api/config";
     private static final String PROVIDERS = "/api/ai/providers";
+    private static final String REGISTRY = "/api/company/registry-config";
+    private static final String JEV = "/api/match/jev";
     private static final String NOTIFY = "/api/notify/config";
     private static final String COOKIE = "/api/cookie?platform=boss";
     private static final String RESUME = "/api/boss/config/resume-image/content";
@@ -119,7 +127,7 @@ public class LocalAccessIntegration {
             var health = send(anonymous, base, "/api/health", "GET", null, null);
             check(health.statusCode() == 200 && health.headers().firstValue("Content-Security-Policy").orElse("").contains("script-src 'self'"),
                     "public local health with packaged browser policy");
-            for (String endpoint : new String[]{CONFIG, PROVIDERS, NOTIFY, COOKIE, RESUME, STREAM, "/actuator/health",
+            for (String endpoint : new String[]{CONFIG, PROVIDERS, REGISTRY, JEV + "/settings", NOTIFY, COOKIE, RESUME, STREAM, "/actuator/health",
                     "/api/notify/clawbot/qrcode-status?qrcode=demo", "/api/match/candidates?size=25"}) {
                 check(send(anonymous, base, endpoint, "GET", null, null).statusCode() == 401,
                         "anonymous request denied at " + endpoint);
@@ -164,9 +172,15 @@ public class LocalAccessIntegration {
                     && SYNTHETIC_VALUE.equals(config.getConfigValue("MODEL")), "mixed write with unlisted key changes nothing");
             check(send(browser, base, CONFIG, "POST", base, "{\"BOT_IS_SEND\":\"1\"}").statusCode() == 200
                     && SYNTHETIC_VALUE.equals(config.getConfigValue("API_KEY")), "omitted legacy key stays untouched");
+            check(send(browser, base, CONFIG, "POST", base, "{\"BASE_URL\":\"https://192.0.2.2/v1\",\"MODEL\":\"other\"}").statusCode() == 400
+                    && send(browser, base, CONFIG + "/BASE_URL", "PUT", base, "{\"value\":\"https://192.0.2.2/v1\"}").statusCode() == 400
+                    && SYNTHETIC_VALUE.equals(config.getConfigValue("BASE_URL")) && SYNTHETIC_VALUE.equals(config.getConfigValue("MODEL")),
+                    "legacy paths cannot transfer an existing credential to another address");
             check(send(browser, base, CONFIG + "/API_KEY", "PUT", base, "{\"value\":\"\"}").statusCode() == 200
                     && "".equals(config.getConfigValue("API_KEY")), "explicit blank clears legacy key");
 
+            String privateEndpoint = "https://192.0.2.1/" + SYNTHETIC_VALUE + "/v1";
+            check(config.updateConfig("AI_DEEPSEEK_BASE_URL", privateEndpoint), "synthetic private address seeded");
             JsonNode providers = redacted(send(browser, base, PROVIDERS, "GET", null, null), "provider list");
             JsonNode provider = providers.path("providers").get(0);
             check(provider.path("configured").asBoolean() && !provider.has("baseUrl") && !provider.has("model")
@@ -174,7 +188,8 @@ public class LocalAccessIntegration {
             JsonNode providerSave = redacted(send(browser, base, PROVIDERS, "PUT", base, "{\"provider\":\"deepseek\",\"activate\":\"true\"}"),
                     "provider write response");
             check(providerSave.path("activeProvider").asText().equals("deepseek")
-                    && SYNTHETIC_VALUE.equals(config.getConfigValue("AI_DEEPSEEK_BASE_URL")), "provider switch preserves omitted values");
+                    && privateEndpoint.equals(config.getConfigValue("AI_DEEPSEEK_BASE_URL")), "provider switch preserves omitted values");
+            verifySettings(anonymous, browser, base, config, context);
 
             JsonNode notifications = redacted(send(browser, base, NOTIFY, "GET", null, null), "notification list");
             check(notifications.path("data").path("feishuConfigured").asBoolean()
@@ -208,6 +223,167 @@ public class LocalAccessIntegration {
             check(sse.statusCode() == 200 && sse.headers().firstValue("Content-Type").orElse("").startsWith("text/event-stream")
                     && sse.body().contains("event:connected"), "authorized stream delivers its initial event and closes on timeout");
         }
+    }
+
+    private static void verifySettings(HttpClient anonymous, HttpClient browser, String base,
+                                       ConfigService config, ServletWebServerApplicationContext context) throws Exception {
+        String probe = PROVIDERS + "/test";
+        for (String path : new String[]{probe, JEV + "/test", JEV + "/settings", REGISTRY}) {
+            String method = path.endsWith("/test") ? "POST" : "PUT";
+            check(send(anonymous, base, path, method, base, "{}").statusCode() == 401
+                    && send(browser, base, path, method, "https://outside.invalid", "{}").statusCode() == 403,
+                    "unauthorized or cross-origin changes and tests blocked: " + path);
+        }
+        check(send(browser, base, PROVIDERS, "PUT", base, "{\"provider\":\"openai\",\"activate\":true}").statusCode() == 400
+                && "deepseek".equals(config.getActiveAiProvider()), "cannot activate an incomplete provider");
+        for (String key : new String[]{"", "****masked"}) {
+            String switched = JSON.writeValueAsString(Map.of("provider", "deepseek", "baseUrl", "http://127.0.0.1:1/v1", "apiKey", key));
+            check(send(browser, base, probe, "POST", base, switched).statusCode() == 400
+                    && send(browser, base, PROVIDERS, "PUT", base, switched).statusCode() == 400,
+                    "changing endpoint never reuses old or masked key");
+        }
+        var calls = new AtomicInteger();
+        var upstream = new AtomicInteger(200);
+        var correct = new AtomicReference<>(false);
+        var expected = new AtomicReference<>(SYNTHETIC_VALUE);
+        var catalog = new AtomicReference<>("{\"data\":[{\"id\":\"model-b\"}]}");
+        var duringLookup = new AtomicReference<Runnable>();
+        var mock = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        mock.createContext("/", exchange -> {
+            try (exchange) {
+                calls.incrementAndGet();
+                correct.set("GET".equals(exchange.getRequestMethod()) && "/v1/models".equals(exchange.getRequestURI().toString())
+                        && exchange.getRequestBody().read() == -1
+                        && ("Bearer " + expected.get()).equals(exchange.getRequestHeaders().getFirst("Authorization")));
+                Runnable change = duringLookup.getAndSet(null);
+                if (change != null) change.run();
+                int status = upstream.get();
+                if (status == 200) {
+                    replyJson(exchange, catalog.get());
+                } else {
+                    if (status == 307) exchange.getResponseHeaders().add("Location", "/never");
+                    byte[] details = SYNTHETIC_VALUE.getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(status, details.length);
+                    exchange.getResponseBody().write(details);
+                }
+            }
+        });
+        mock.start();
+        try {
+            String address = "http://127.0.0.1:" + mock.getAddress().getPort() + "/v1";
+            String draft = JSON.writeValueAsString(Map.of("provider", "custom", "baseUrl", address,
+                    "apiKey", SYNTHETIC_VALUE, "model", "model-b", "activate", true, "verify", true));
+            var result = redacted(send(browser, base, probe, "POST", base, draft), "current input test");
+            check(result.path("success").asBoolean() && calls.get() == 1 && correct.get()
+                    && config.getConfigValue("AI_CUSTOM_API_KEY") == null && "deepseek".equals(config.getActiveAiProvider()),
+                    "test checks draft credentials with one body-free model list request and no writes");
+            for (int code : new int[]{401, 402, 429, 503, 307}) {
+                upstream.set(code);
+                int before = calls.get();
+                var rejected = send(browser, base, PROVIDERS, "PUT", base, draft);
+                check(rejected.statusCode() == 502 && !rejected.body().contains(SYNTHETIC_VALUE)
+                        && JSON.readTree(rejected.body()).path("message").asText().contains(Integer.toString(code))
+                        && config.getConfigValue("AI_CUSTOM_API_KEY") == null && "deepseek".equals(config.getActiveAiProvider())
+                        && calls.get() == before + 1, "upstream " + code + " distinguished, no retry, redirect, echo or save");
+            }
+            upstream.set(200);
+            var missing = send(browser, base, PROVIDERS, "PUT", base, draft.replace("model-b", "other"));
+            check(missing.statusCode() == 502 && missing.body().contains("MODEL_NOT_LISTED")
+                    && config.getConfigValue("AI_CUSTOM_MODEL") == null, "model mismatch does not replace working configuration");
+            String validCatalog = catalog.get();
+            for (String invalid : new String[]{"", "not-json", "{\"error\":\"denied\",\"data\":[{\"id\":\"model-b\"}]}",
+                    "{\"data\":[{\"id\":\"model-b\"},{}]}", validCatalog + "{}", " ".repeat(1_048_577)}) {
+                catalog.set(invalid);
+                var response = send(browser, base, PROVIDERS, "PUT", base, draft);
+                check(response.statusCode() == 502 && response.body().contains("BAD_RESPONSE")
+                        && config.getConfigValue("AI_CUSTOM_API_KEY") == null, "invalid catalog never activates the draft");
+            }
+            catalog.set(validCatalog);
+            var ai = context.getBean(AiService.class);
+            ai.putCachedScoreReply("fixture", "from previous service");
+            var saved = redacted(send(browser, base, PROVIDERS, "PUT", base, draft), "verified activation");
+            check(saved.path("verified").asBoolean() && "custom".equals(config.getActiveAiProvider())
+                    && SYNTHETIC_VALUE.equals(config.getAiConfigs().get("API_KEY")) && ai.getCachedScoreReply("fixture") == null,
+                    "only verified selection is committed, score cache invalidated");
+            String time = saved.path("providers").get(saved.path("providers").size() - 1).path("apiKeyUpdatedAt").asText();
+            check(!time.isBlank() && !saved.toString().contains(address), "timestamp available without exposing stored endpoint");
+            String addressTime = saved.path("providers").get(saved.path("providers").size() - 1).path("baseUrlUpdatedAt").asText();
+            expected.set("other-synthetic-draft");
+            String replacement = JSON.writeValueAsString(Map.of("provider", "custom", "apiKey", expected.get(),
+                    "expectedBaseUrlUpdatedAt", addressTime, "verify", true, "activate", true));
+            check(!addressTime.isBlank() && send(browser, base, probe, "POST", base, replacement).statusCode() == 200
+                    && correct.get() && SYNTHETIC_VALUE.equals(config.getAiConfigs().get("API_KEY")),
+                    "same provider test uses the newly typed key B, still stores A");
+            upstream.set(401);
+            var denied = send(browser, base, PROVIDERS, "PUT", base, replacement);
+            check(denied.statusCode() == 502 && correct.get() && !denied.body().contains(expected.get())
+                    && SYNTHETIC_VALUE.equals(config.getAiConfigs().get("API_KEY")),
+                    "failed rotation preserves the previous working credential");
+            upstream.set(200);
+            duringLookup.set(() -> config.writeConfig("AI_CUSTOM_MODEL", "another-window"));
+            var conflict = send(browser, base, PROVIDERS, "PUT", base, replacement);
+            check(conflict.statusCode() == 409 && "another-window".equals(config.getAiConfigs().get("MODEL"))
+                    && SYNTHETIC_VALUE.equals(config.getAiConfigs().get("API_KEY")),
+                    "a concurrent change while the catalog is loading wins; no SQLite lock held over the network");
+            int before = calls.get();
+            String stale = replacement.replace(addressTime, "previous-address-revision");
+            check(send(browser, base, probe, "POST", base, stale).statusCode() == 409
+                    && send(browser, base, PROVIDERS, "PUT", base, stale).statusCode() == 409
+                    && calls.get() == before, "stale forms cannot send the new credential to a different saved gateway");
+            for (String invalid : new String[]{"****masked", " ", "Bearer fixture"}) {
+                var payload = JSON.writeValueAsString(Map.of("provider", "custom", "apiKey", invalid, "verify", false));
+                check(send(browser, base, PROVIDERS, "PUT", base, payload).statusCode() == 400
+                        && SYNTHETIC_VALUE.equals(config.getAiConfigs().get("API_KEY")), "invalid offline credential cannot appear saved");
+            }
+            var offline = redacted(send(browser, base, PROVIDERS, "PUT", base,
+                    "{\"provider\":\"custom\",\"model\":\"offline\",\"activate\":true,\"verify\":false}"), "offline save");
+            check(offline.path("verified").isBoolean() && !offline.path("verified").asBoolean() && calls.get() == before
+                    && time.equals(offline.path("providers").get(offline.path("providers").size() - 1).path("apiKeyUpdatedAt").asText()),
+                    "offline save does not contact service or change untouched key timestamp");
+        } finally {
+            mock.stop(0);
+        }
+        JdbcTemplate jdbc = new JdbcTemplate(context.getBean(DataSource.class));
+        jdbc.execute("CREATE TRIGGER fixture_reject BEFORE UPDATE ON config WHEN NEW.config_value = 'fixture-reject' "
+                + "BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END");
+        var failed = send(browser, base, PROVIDERS, "PUT", base,
+                "{\"provider\":\"custom\",\"model\":\"changed\",\"apiKey\":\"fixture-reject\"}");
+        check(failed.statusCode() == 500 && !failed.body().contains("fixture-reject")
+                && "offline".equals(config.getAiConfigs().get("MODEL")), "mid-save database failure rolls back the provider");
+
+        String url = "https://192.0.2.1/lookup?name={company}";
+        String initial = JSON.writeValueAsString(Map.of("apiUrl", url, "apiKey", SYNTHETIC_VALUE));
+        var registry = redacted(send(browser, base, REGISTRY, "PUT", base, initial), "registry save");
+        check(registry.at("/data/configured").asBoolean(), "registry readiness requires both URL and key");
+        for (String bad : new String[]{"{\"apiUrl\":\"https://192.0.2.2/look\",\"apiHeader\":\"bad header\"}",
+                JSON.writeValueAsString(Map.of("apiUrl", url, "apiHeader", "X-Registry-Key")),
+                JSON.writeValueAsString(Map.of("apiUrl", url, "apiKey", "  ")),
+                JSON.writeValueAsString(Map.of("apiUrl", url + "&x=" + SYNTHETIC_VALUE, "clearKey", true)),
+                JSON.writeValueAsString(Map.of("apiUrl", url + "&x=%66" + SYNTHETIC_VALUE.substring(1), "apiKey", "new-fixture")),
+                "{\"apiUrl\":\"https://192.0.2.2/look\"}", "{\"apiUrl\":\"https://{company}.example.invalid\",\"apiKey\":\"demo\"}"}) {
+            check(send(browser, base, REGISTRY, "PUT", base, bad).statusCode() == 400
+                    && url.equals(config.getConfigValue(CompanyDossierService.KEY_COMPANY_API_URL)), "failed registry input leaves address untouched");
+        }
+        check(send(browser, base, REGISTRY, "PUT", base,
+                "{\"apiUrl\":\"https://192.0.2.2/look\",\"apiKey\":\"fixture-reject\"}").statusCode() == 500
+                && url.equals(config.getConfigValue(CompanyDossierService.KEY_COMPANY_API_URL)), "registry transaction rollback");
+        var cleared = redacted(send(browser, base, REGISTRY, "PUT", base,
+                JSON.writeValueAsString(Map.of("apiUrl", url, "clearKey", true))), "registry clear");
+        check(!cleared.at("/data/configured").asBoolean(true) && !cleared.at("/data/apiKeyConfigured").asBoolean(true),
+                "explicit registry clear keeps service unconfigured");
+        for (String unsafe : new String[]{"https://127.0.0.1/company", "https://{company}.example.invalid/",
+                "https://192.0.2.1/?token=" + SYNTHETIC_VALUE, "https://" + SYNTHETIC_VALUE + "@192.0.2.1/"}) {
+            config.writeConfig(CompanyDossierService.KEY_COMPANY_API_URL, unsafe);
+            var repair = redacted(send(browser, base, REGISTRY, "GET", null, null), "unsafe old registry settings");
+            check(repair.at("/data/needsRepair").asBoolean() && !repair.at("/data/configured").asBoolean(true)
+                    && repair.at("/data/apiUrl").asText().isEmpty(), "unsafe legacy registry destinations are hidden");
+        }
+        check(send(browser, base, JEV + "/settings", "PUT", base, "{\"enabled\":true,\"apiKey\":\"demo\"}").statusCode() == 400,
+                "Jev rejects submitted credentials");
+        JsonNode disabled = redacted(send(browser, base, JEV + "/settings", "PUT", base, "{\"enabled\":false}"), "Jev switch");
+        check(!disabled.path("enabled").asBoolean(true) && !disabled.path("available").asBoolean(true)
+                && send(browser, base, JEV + "/test", "POST", base, "{}").statusCode() == 400
+                && SYNTHETIC_VALUE.equals(config.getConfigValue("AI_CUSTOM_API_KEY")), "disabled Jev cannot send; AI credentials untouched");
     }
 
     private static void verifyCandidatePool(ResumeMatchService service, HttpClient browser, String base) throws Exception {
@@ -420,7 +596,8 @@ public class LocalAccessIntegration {
     @MapperScan(basePackageClasses = ConfigMapper.class)
     @Import({LocalAccessConfiguration.class, LocalAccessController.class, StaticServerConfiguration.class,
             StaticResourceConfiguration.class, ConfigController.class, AiConfigController.class, HealthController.class,
-            NotificationController.class, CookieService.class, NotificationService.class})
+            NotificationController.class, CookieService.class, NotificationService.class, AiProviderSettings.class,
+            JevReviewController.class, JevReviewService.class, CompanyDossierController.class, CompanyDossierService.class})
     static class Fixture {
         @Bean
         DataSource dataSource(@Value("${fixture.directory}") String fixture) {

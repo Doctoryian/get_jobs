@@ -1,5 +1,6 @@
 package com.getjobs.application.controller;
 
+import com.getjobs.application.service.AiService;
 import com.getjobs.application.service.ConfigService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -16,6 +17,7 @@ import java.util.Set;
 public class ConfigController {
     private static final Set<String> EDITABLE = Set.of("BASE_URL", "API_KEY", "MODEL", "HOOK_URL", "BOT_IS_SEND");
     private final ConfigService configService;
+    private final AiService aiService;
 
     @GetMapping
     public ResponseEntity<Map<String, Object>> getAllConfigs() {
@@ -51,8 +53,10 @@ public class ConfigController {
             return badRequest();
         }
         try {
-            int count = configService.batchUpdateConfigs(configs);
+            int count = save(configs);
             return ResponseEntity.ok(Map.of("success", true, "message", "配置更新成功", "updateCount", count));
+        } catch (IllegalArgumentException e) {
+            return invalidAiSettings();
         } catch (Exception e) {
             return failed(e);
         }
@@ -66,12 +70,26 @@ public class ConfigController {
             return badRequest();
         }
         try {
-            return configService.updateConfig(key, value)
-                    ? ResponseEntity.ok(Map.of("success", true, "message", "配置更新成功"))
-                    : ResponseEntity.internalServerError().body(Map.of("success", false, "message", "未保存配置"));
+            save(Map.of(key, value));
+            return ResponseEntity.ok(Map.of("success", true, "message", "配置更新成功"));
+        } catch (IllegalArgumentException e) {
+            return invalidAiSettings();
         } catch (Exception e) {
             return failed(e);
         }
+    }
+
+    private int save(Map<String, String> values) {
+        boolean legacyAi = values.keySet().stream().anyMatch(Set.of("BASE_URL", "MODEL", "API_KEY")::contains)
+                && configService.getActiveAiProvider().isEmpty();
+        int count = configService.batchUpdateConfigs(values);
+        if (legacyAi) aiService.clearScoreCache();
+        return count;
+    }
+
+    private static ResponseEntity<Map<String, Object>> invalidAiSettings() {
+        return ResponseEntity.badRequest().body(Map.of("success", false, "message",
+                "请检查 AI 地址和密钥格式。更换地址时需同时重新输入或清除原密钥。"));
     }
 
     @GetMapping("/health")

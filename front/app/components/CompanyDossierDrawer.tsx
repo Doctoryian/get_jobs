@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import Link from 'next/link'
+import ServiceSettingsLink from '@/app/ai-config/ServiceSettingsLink'
 import {
   AlertTriangle,
   Ban,
@@ -300,6 +300,21 @@ export default function CompanyDossierDrawer({
     }
   }
 
+  async function refreshRegistryStatus() {
+    setApiBusy(true)
+    try {
+      const res = await fetch(API_BASE + '/api/company/registry-config', { cache: 'no-store' })
+      const json = await res.json()
+      if (!res.ok || !json.success || typeof json.data?.configured !== 'boolean') throw new Error()
+      setData(prev => prev && { ...prev, registryApiConfigured: json.data.configured })
+    } catch {
+      setData(prev => prev && { ...prev, registryApiConfigured: false })
+      setError('未能重新读取工商配置，请检查本机授权后再打开设置。企业档案输入已保留。')
+    } finally {
+      setApiBusy(false)
+    }
+  }
+
   async function handleFetchOfficialRegistry() {
     setApiBusy(true)
     setError('')
@@ -557,20 +572,19 @@ export default function CompanyDossierDrawer({
                     工商背调档案（站内持久化缓存）
                   </h3>
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {data.registryApiConfigured ? (
+                    {data.registryApiConfigured && (
                       <Button type="button" size="sm" variant="outline" disabled={apiBusy} onClick={() => void handleFetchOfficialRegistry()}>
                         {apiBusy ? <Loader2 className="mr-1 size-3 animate-spin" /> : <RefreshCw className="mr-1 size-3" />}
                         拉取工商 API
                       </Button>
-                    ) : (
-                      <Link
-                        href="/ai-config"
-                        prefetch={false}
-                        className="inline-flex h-7 items-center rounded-md border border-border px-2 text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
-                      >
-                        配置工商 API ↗
-                      </Link>
                     )}
+                    <ServiceSettingsLink
+                      section="registry"
+                      onReturn={refreshRegistryStatus}
+                      className="inline-flex h-7 items-center rounded-md border border-border px-2 text-[11px] text-muted-foreground hover:border-primary/40 hover:text-primary"
+                    >
+                      配置工商 API ↗
+                    </ServiceSettingsLink>
                     <Button type="button" size="sm" variant="outline" onClick={() => setPasteOpen(prev => !prev)}>
                       <ClipboardPaste className="mr-1 size-3" />
                       {pasteOpen ? '收起粘贴解析' : '粘贴企查查文本解析'}

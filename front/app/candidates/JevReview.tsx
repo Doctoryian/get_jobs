@@ -1,6 +1,7 @@
 'use client'
 
 import { useId, useState } from 'react'
+import ServiceSettingsLink from '@/app/ai-config/ServiceSettingsLink'
 import { Scale } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { isClosedCandidate, type CandidateItem } from '@/lib/candidate-pool'
@@ -99,6 +100,10 @@ export default function JevReview({ item, threshold, onResult, onBusy }: {
     try {
       if (step === 'status') {
         setOpen(true)
+        // 未发送的预览必须重新确认；已完成的判断和依据保留在本岗。
+        if (!result) setPreview(null)
+        setConfirmed(false)
+        setAvailable(false)
         setAvailable((await request('status')).available === true)
       } else if (step === 'preview') {
         const state = (await request('preview', input)).preview
@@ -121,7 +126,7 @@ export default function JevReview({ item, threshold, onResult, onBusy }: {
     } catch (failure) {
       setError(failure instanceof Error && !(failure instanceof TypeError || failure instanceof SyntaxError)
         ? failure.message : '本机服务未正常响应，请检查连接。未自动重试。')
-      setPreview(null)
+      if (!result) setPreview(null)
     } finally {
       setConfirmed(false)
       setBusy(false)
@@ -139,7 +144,9 @@ export default function JevReview({ item, threshold, onResult, onBusy }: {
     </div>
     {open && <section id={id} aria-label="Jev 辅助判断" className="mt-3 space-y-3 rounded-lg bg-muted/50 p-3 sm:p-4">
       {error && <p role="alert" className="text-destructive">{error}</p>}
-      {!available && !busy && !error && <p>未检测到本机环境变量 TYPESAFE_API_KEY。配置后请完全退出并重启桌面应用。无需在此粘贴密钥。</p>}
+      {!available && !busy && !error && <p>Jev 已停用或未检测到有效的 TYPESAFE_API_KEY。请检查本机环境变量和启停状态。</p>}
+      {!busy && <ServiceSettingsLink section="jev" onReturn={() => void act('status')}
+        className="inline-flex font-medium text-primary hover:underline">Jev 设置 ↗</ServiceSettingsLink>}
       {available && !result && <>
         <p>仅在你确认后向 TypeSafe 云端发送下方三项，可能产生 API 费用。不附带简历、账号、原分或历史对话。请勿粘贴简历，预览时也请检查 JD 是否含个人信息。</p>
         <label className="block space-y-1">

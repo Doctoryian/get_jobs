@@ -90,83 +90,46 @@ public class ConfigService implements AppConfigStore {
         return entity != null ? entity.getConfigValue() : null;
     }
 
-    /**
-     * 根据配置键获取必填配置值（缺失或空则抛异常）
-     * @param configKey 配置键
-     * @return 配置值（非空）
-     * @throws IllegalStateException 当配置缺失或空白时抛出
-     */
-    public String requireConfigValue(String configKey) {
-        String value = getConfigValue(configKey);
-        if (value == null || value.isBlank()) {
-            throw new IllegalStateException("缺少必要配置: " + configKey);
-        }
-        return value;
+    @Override
+    public String getConfigUpdatedAt(String key) {
+        ConfigEntity entity = getConfigByKey(key);
+        return entity == null || entity.getUpdatedAt() == null ? "" : entity.getUpdatedAt().toString();
     }
 
-    /**
-     * 获取AI调用所需的基础配置（BASE_URL, API_KEY, MODEL）
-     * @return 配置Map，包含 BASE_URL, API_KEY, MODEL 键
-     */
+    @Override
+    @Transactional(readOnly = true)
     public Map<String, String> getAiConfigs() {
-        // 优先按「当前启用的供应商」读取 AI_{PROVIDER}_* 三个键；缺项再回落到旧的三键，
-        // 这样老库（只配了 BASE_URL/API_KEY/MODEL）不需要迁移也能继续用。
-        String provider = getActiveAiProvider();
-        if (!provider.isEmpty()) {
-            Map<String, String> scoped = readScopedAiConfig(provider);
-            if (!scoped.get("BASE_URL").isEmpty()
-                    && !scoped.get("API_KEY").isEmpty()
-                    && !scoped.get("MODEL").isEmpty()) {
-                scoped.put("PROVIDER", provider);
-                return scoped;
-            }
-            log.debug("供应商 {} 的配置不完整，回落到 BASE_URL/API_KEY/MODEL", provider);
-        }
-
-        Map<String, String> result = new HashMap<>();
-        result.put("BASE_URL", requireConfigValue("BASE_URL"));
-        result.put("API_KEY", requireConfigValue("API_KEY"));
-        result.put("MODEL", requireConfigValue("MODEL"));
-        result.put("PROVIDER", provider.isEmpty() ? "legacy" : provider);
-        return result;
+        return AppConfigStore.super.getAiConfigs();
     }
 
-    /** 当前启用的 AI 供应商 key，未配置时返回空串（表示走旧的三键）。 */
-    public String getActiveAiProvider() {
-        String value = getConfigValue("AI_PROVIDER");
-        return value == null ? "" : value.trim().toLowerCase();
+    /** 一次读完有关联的键，防止并发修改时混用两套地址与密钥。 */
+    @Transactional(readOnly = true)
+    public Map<String, String> readConfigs(String... keys) {
+        Map<String, String> values = new HashMap<>();
+        for (String key : keys) values.put(key, getConfigValue(key));
+        return values;
     }
 
-    /**
-     * 读取某个供应商专属的三个键，缺项以空串返回，不做任何回落。
-     * 供 {@link #getAiConfigs()} 判定「是否配全」以及计算配置状态，不能直接作为对外响应。
-     */
-    public Map<String, String> readScopedAiConfig(String provider) {
-        Map<String, String> result = new HashMap<>();
-        String prefix = AiProviderCatalog.keyPrefix(provider);
-        for (String suffix : new String[]{"BASE_URL", "API_KEY", "MODEL"}) {
-            String value = getConfigValue(prefix + suffix);
-            result.put(suffix, value == null ? "" : value.trim());
-        }
-        return result;
-    }
-
-    /**
-     * 批量更新配置，键不存在时自动新增
-     * @param configMap 配置Map，key为config_key，value为config_value
-     * @return 成功写入的配置数量
-     */
+    /** 旧环境配置也必须整组校验和提交；显式空密钥表示清除。 */
     @Transactional
     public int batchUpdateConfigs(Map<String, String> configMap) {
-        int updateCount = 0;
-
-        for (Map.Entry<String, String> entry : configMap.entrySet()) {
-            if (upsertConfig(entry.getKey(), entry.getValue())) {
-                updateCount++;
+        String address = configMap.get("BASE_URL");
+        String key = configMap.get("API_KEY");
+        if (address != null) {
+            if (!address.isBlank() && !AiService.canStoreBaseUrl(address)) {
+                throw new IllegalArgumentException("无效的 AI 服务地址");
+            }
+            String current = getConfigValue("BASE_URL");
+            String savedKey = getConfigValue("API_KEY");
+            if (!address.trim().equals(current) && savedKey != null && !savedKey.isBlank() && key == null) {
+                throw new IllegalArgumentException("变更服务地址时请重新输入或清除密钥");
             }
         }
-
-        return updateCount;
+        if (key != null && !key.isEmpty() && !AiService.isValidCredential(key)) {
+            throw new IllegalArgumentException("请仅填写 API Key 原文");
+        }
+        configMap.forEach(this::writeConfig);
+        return configMap.size();
     }
 
     /**

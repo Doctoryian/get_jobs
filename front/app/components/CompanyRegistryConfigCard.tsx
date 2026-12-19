@@ -1,146 +1,129 @@
 'use client'
 
-import { useState } from 'react'
-import { Building2, CheckCircle2, Loader2, Save } from 'lucide-react'
+import { useCallback, useEffect, useState } from 'react'
+import { Building2, Loader2, Save } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { API_BASE } from '@/lib/api'
 
-/**
- * 可选合规企业工商 API 配置卡片（默认折叠且按需加载，不在 /ai-config 首屏产生多余请求）。
- */
+type Registry = { apiUrl: string; apiHeader: string; apiKeyConfigured: boolean; configured: boolean; needsRepair?: boolean }
+const endpoint = API_BASE + '/api/company/registry-config'
+
 export default function CompanyRegistryConfigCard() {
-  const [open, setOpen] = useState(false)
-  const [loaded, setLoaded] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [apiUrl, setApiUrl] = useState('')
-  const [apiHeader, setApiHeader] = useState('Authorization')
-  const [apiKey, setApiKey] = useState('')
-  const [keyConfigured, setKeyConfigured] = useState(false)
+  const [saved, setSaved] = useState<Registry>()
+  const [busy, setBusy] = useState<'load' | 'save' | 'clear' | null>('load')
+  const [form, setForm] = useState({ apiUrl: '', apiHeader: 'Authorization', apiKey: '' })
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null)
 
-  async function loadConfig() {
-    setBusy(true)
+  const accept = useCallback((data: Registry) => {
+    if (typeof data?.apiUrl !== 'string' || typeof data.apiHeader !== 'string'
+      || typeof data.apiKeyConfigured !== 'boolean' || typeof data.configured !== 'boolean') throw new Error()
+    setSaved(data)
+    setForm({ apiUrl: data.apiUrl, apiHeader: data.apiHeader, apiKey: '' })
+  }, [])
+
+  const load = useCallback(async (signal?: AbortSignal) => {
+    setBusy('load')
     setMessage(null)
     try {
-      const res = await fetch(`${API_BASE}/api/company/registry-config`, { cache: 'no-store' })
+      const res = await fetch(endpoint, { cache: 'no-store', signal })
       const json = await res.json()
-      if (!res.ok || !json?.success) throw new Error(json?.message || '读取工商接口配置失败')
-      setApiUrl(json.data?.apiUrl || '')
-      setApiHeader(json.data?.apiHeader || 'Authorization')
-      setKeyConfigured(Boolean(json.data?.apiKeyConfigured))
-      setLoaded(true)
-    } catch (e) {
-      setMessage({ ok: false, text: e instanceof Error ? e.message : '读取失败' })
+      if (!res.ok || !json.success) throw new Error()
+      if (!signal?.aborted) accept(json.data)
+    } catch {
+      if (!signal?.aborted) setMessage({ ok: false, text: '无法读取工商接口配置，请检查本机授权后重试。' })
     } finally {
-      setBusy(false)
+      if (!signal?.aborted) setBusy(null)
     }
+  }, [accept])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void load(controller.signal)
+    return () => controller.abort()
+  }, [load])
+
+  function edit(patch: Partial<typeof form>) {
+    const resetKey = !!form.apiKey && (patch.apiUrl != null || patch.apiHeader != null)
+    setForm({ ...form, ...patch, ...(resetKey && { apiKey: '' }) })
+    setMessage(resetKey ? { ok: false, text: '地址或请求头已变更，请重新输入专用密钥。' } : null)
   }
 
-  async function saveConfig(clearKey = false) {
-    setBusy(true)
+  async function save(clearKey = false) {
+    if (!saved || busy) return
+    if (clearKey && !window.confirm('清除本机已存的工商密钥并放弃此处未保存的输入？已有企业档案不会删除。')) return
+    setBusy(clearKey ? 'clear' : 'save')
     setMessage(null)
     try {
-      const res = await fetch(`${API_BASE}/api/company/registry-config`, {
+      const fields = clearKey ? { apiUrl: saved.apiUrl, apiHeader: saved.apiHeader, apiKey: '' } : form
+      const res = await fetch(endpoint, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ apiUrl, apiHeader, apiKey, clearKey }),
+        body: JSON.stringify({ ...fields, clearKey }),
       })
       const json = await res.json()
-      if (!res.ok || !json?.success) throw new Error(json?.message || '保存失败')
-      setApiUrl(json.data?.apiUrl || '')
-      setApiHeader(json.data?.apiHeader || 'Authorization')
-      setKeyConfigured(Boolean(json.data?.apiKeyConfigured))
-      setApiKey('')
-      setMessage({ ok: true, text: clearKey ? '已清除工商 API 密钥。' : '工商查询 API 配置已保存（仅允许 HTTPS 外部接口）。' })
-    } catch (e) {
-      setMessage({ ok: false, text: e instanceof Error ? e.message : '保存失败' })
+      if (!res.ok || !json.success) {
+        setMessage({ ok: false, text: res.status === 401 ? '本机授权已失效，请刷新后重新授权。' : json.message || '保存失败，请检查接口配置。' })
+        return
+      }
+      if (clearKey && json.data?.apiKeyConfigured !== false) throw new Error()
+      accept(json.data)
+      setMessage({ ok: true, text: clearKey ? '已清除工商密钥。' : '配置已保存，未发起工商查询。' })
+    } catch {
+      setMessage({ ok: false, text: '未能确认保存结果，请刷新后核对工商配置。' })
     } finally {
-      setBusy(false)
+      setBusy(null)
     }
   }
 
   return (
-    <Card>
-      <CardHeader className="pb-3">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Building2 className="size-4 text-primary" aria-hidden />
-              企业工商查询接口（可选 · 站内企业档案增强）
-            </CardTitle>
-            <CardDescription className="mt-1">
-              默认使用本机四平台企业画像 + 粘贴企查查文本解析 + AI 企业深评，无需额外配置。若你购买了企查查/天眼查开放平台或阿里云市场合规工商 API，可在此填入以一键拉取成立年限与参保人数并缓存。
-            </CardDescription>
-          </div>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => {
-              const next = !open
-              setOpen(next)
-              if (next && !loaded) void loadConfig()
-            }}
-          >
-            {open ? '收起配置' : '展开配置'}
-          </Button>
-        </div>
+    <Card aria-busy={!!busy}>
+      <CardHeader className="pb-4">
+        <CardTitle className="flex items-center gap-2"><Building2 className="size-5 text-primary" aria-hidden />工商查询 API</CardTitle>
+        <CardDescription>可选服务，Get Job 不提供工商密钥。没有接口也能在企业档案里手动填写或粘贴企查查文本。</CardDescription>
       </CardHeader>
-      {open && (
-        <CardContent className="space-y-4">
-          <div className="grid gap-4 md:grid-cols-2">
-            <div className="space-y-1.5 md:col-span-2">
-              <Label htmlFor="company-api-url">HTTPS 接口 URL（支持 {'{company}'} 占位符）</Label>
-              <Input
-                id="company-api-url"
-                value={apiUrl}
-                onChange={e => setApiUrl(e.target.value)}
-                placeholder="例如 https://api.example.com/company/info?keyword={company}"
-              />
+      <CardContent className="space-y-4 text-sm">
+        {!saved && (busy ? <p role="status">正在读取本机配置…</p> :
+          <Button type="button" variant="outline" onClick={() => void load()}>重新读取</Button>)}
+        {saved && <>
+          <div className="rounded-xl border bg-muted/40 px-3 py-2.5">
+            <strong>{saved.needsRepair ? '旧配置不可用，请重新填写' : saved.configured ? '已配置 · 按需查询' : '未完成配置'}</strong>
+            <span className="ml-2 text-muted-foreground">{saved.apiKeyConfigured ? '密钥已保存，不回显' : '未保存密钥'}</span>
+          </div>
+          <fieldset disabled={!!busy} className="grid min-w-0 gap-4 md:grid-cols-2">
+            <div className="space-y-2 md:col-span-2">
+              <Label htmlFor="company-api-url">HTTPS 接口地址</Label>
+              <Input id="company-api-url" value={form.apiUrl} autoComplete="off" spellCheck={false}
+                onChange={e => edit({ apiUrl: e.target.value })} placeholder="https://api.test/?q={company}" />
+              <p className="text-xs leading-5 text-muted-foreground">只在路径或查询参数中使用 <code>{'{company}'}</code>，省略时会追加 keyword 参数。不要把密钥写入地址。</p>
             </div>
-            <div className="space-y-1.5">
+            <div className="space-y-2">
               <Label htmlFor="company-api-header">鉴权请求头</Label>
-              <Input
-                id="company-api-header"
-                value={apiHeader}
-                onChange={e => setApiHeader(e.target.value)}
-                placeholder="默认 Authorization（自动补 APPCODE 前缀）"
-              />
+              <Input id="company-api-header" value={form.apiHeader} autoComplete="off" spellCheck={false}
+                onChange={e => edit({ apiHeader: e.target.value })} placeholder="Authorization" />
+              <p className="text-xs leading-5 text-muted-foreground">使用 Authorization 且只填密钥时，自动添加 APPCODE 前缀。</p>
             </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="company-api-key">API Key / AppCode</Label>
-              <Input
-                id="company-api-key"
-                type="password"
-                value={apiKey}
-                onChange={e => setApiKey(e.target.value)}
-                placeholder={keyConfigured ? '已保存，留空保留原密钥' : '粘贴你的工商接口密钥'}
-                autoComplete="new-password"
-              />
+            <div className="space-y-2">
+              <Label htmlFor="company-api-key">工商 API Key / AppCode</Label>
+              <Input id="company-api-key" type="password" value={form.apiKey} autoComplete="new-password" spellCheck={false}
+                onChange={e => edit({ apiKey: e.target.value })} placeholder={saved.apiKeyConfigured ? '留空保留原密钥' : '填写工商接口专用密钥'} />
+              <p className="text-xs leading-5 text-muted-foreground">修改地址或请求头时，请重新填写专用密钥或先清除原密钥。</p>
             </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" size="sm" disabled={busy} onClick={() => void saveConfig(false)}>
-              {busy ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <Save className="mr-1 size-3.5" />}
-              保存工商接口配置
+          </fieldset>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" disabled={!!busy} onClick={() => void save()}>
+              {busy === 'save' ? <Loader2 className="animate-spin" /> : <Save />}保存工商接口配置
             </Button>
-            {keyConfigured && (
-              <Button type="button" size="sm" variant="ghost" disabled={busy} onClick={() => void saveConfig(true)}>
-                清除已存密钥
-              </Button>
-            )}
-            {message && (
-              <span className={`inline-flex items-center gap-1 text-xs ${message.ok ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                {message.ok && <CheckCircle2 className="size-3.5" />}
-                {message.text}
-              </span>
-            )}
+            {saved.apiKeyConfigured && <Button type="button" variant="outline" disabled={!!busy} onClick={() => void save(true)}>
+              清除已存密钥
+            </Button>}
           </div>
-        </CardContent>
-      )}
+        </>}
+        {message && <p role={message.ok ? 'status' : 'alert'} className={message.ok ? 'text-emerald-800 dark:text-emerald-300' : 'text-destructive'}>{message.text}</p>}
+        <p className="border-t pt-4 leading-6 text-muted-foreground">在企业档案点击「拉取工商 API」才会向你配置的服务商发送公司名和工商凭据，可能产生费用。不会使用 AI 或 Jev 密钥。</p>
+      </CardContent>
     </Card>
   )
 }
