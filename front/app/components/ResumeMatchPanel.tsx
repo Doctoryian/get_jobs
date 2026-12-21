@@ -21,11 +21,11 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { API_BASE } from '@/lib/api'
-import { deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
-import { BossCapacity, BossLastRun, BossSignals, bossBlock, type BossQuota, type BossReport } from './BossStatus'
+import { bossDetailBlock, deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
+import { BossCapacity, BossLastRun, BossSignals, OperationUsage, bossBlock, type BossQuota, type BossReport } from './BossStatus'
 import DeliveryReviewDialog from './DeliveryReviewDialog'
 import {
-  actionLabel, candidateLink, canReviewCandidate, currentMinimum, deliveryRequest, isClosedCandidate, jdLabel,
+  actionLabel, candidateLink, canReviewCandidate, clearPoolPrompt, clearPoolReceipt, currentMinimum, deliveryRequest, isClosedCandidate, jdLabel,
   matchIssue, sameSelection, scoreLabel, unscoredLabels, type CandidateItem,
 } from '@/lib/candidate-pool'
 
@@ -201,8 +201,8 @@ export default function ResumeMatchPanel({
   const submit = async (action: 'start' | 'scan' | 'deliver-selected' | 'stop') => {
     if (submitting || (action !== 'stop' && busy)) return
     if (action === 'scan' && previewBlock) return
-    if (action === 'start' && (autoBlock || !window.confirm(
-      `确认在${PLATFORM_LABELS[platform]}自动投递？\n将按已保存的条件重新找岗并联系招聘方，本轮当前最多可操作 ${schedule?.deliverySlots} 个岗位。\n不会按预览列表、勾选项或未保存的编辑执行。`
+    if (action === 'start' && (selected.size || autoBlock || !window.confirm(
+      `确认按已保存条件在${PLATFORM_LABELS[platform]}重新找岗？\n本轮最多操作 ${schedule?.deliverySlots} 个岗位。${platform === 'boss' || platform === 'liepin' ? '发起沟通，不代表已提交简历。' : '将在原站申请职位，请先核对平台简历。'}\n不会使用预览列表、勾选项或未保存的编辑。`
     ))) return
     if (action === 'deliver-selected' && (!canConfirm || !reviewing)) return
     const payload = action === 'start' ? { confirmed: true } : action === 'scan' ? { maxPerKeyword: 20 }
@@ -254,18 +254,17 @@ export default function ResumeMatchPanel({
   }
 
   const handleClearCandidates = async () => {
-    if (cannotClear || !window.confirm(`清空 ${PLATFORM_LABELS[platform]} 的全部候选及操作快照？此操作不限于预览列表，不能撤销。`)) return
+    const scope = PLATFORM_LABELS[platform]
+    if (cannotClear || !window.confirm(clearPoolPrompt(scope))) return
     setSubmitting('clear')
     try {
       const res = await fetch(`${API_BASE}/api/match/candidates?platform=${platform}`, { method: 'DELETE', signal: AbortSignal.timeout(30_000) })
       const data = await res.json()
       if (res.ok && data?.success === true) {
-        request.current?.abort()
-        setLoadingCandidates(false)
-        setCandidates([])
-        setTotal(0)
+        const text = clearPoolReceipt(scope, data)
         setSelected(new Map())
-        setNotice({ text: `已清空 ${PLATFORM_LABELS[platform]} 候选预览记录。` })
+        setNotice({ text })
+        await loadCandidates()
       } else if (res.status === 409 && data?.success === false) {
         setNotice({ text: '未清空，请等待任务退出并核实操作记录。', error: true })
       } else {
@@ -305,7 +304,8 @@ export default function ResumeMatchPanel({
   const previewBlock = deliveryBlock(schedule, 0) || bossBlock(boss?.quota, true, profile.previewReserve)
   const sharedBlock = deliveryBlock(schedule)
   const autoBlock = sharedBlock || !!boss?.debugging || bossBlock(boss?.quota)
-  const selectionBlock = selected.size ? deliveryBlock(schedule, selected.size) : ''
+  const selectionBlock = selected.size ? deliveryBlock(schedule, selected.size) ||
+    (boss ? bossDetailBlock(selected.size, boss.quota) : '') : ''
   const cannotClear = !!submitting || !!unknown || isDelivering || !schedule || schedule.busy || schedule.running || !!schedule.pendingDelivery
   const canDeliver = !busy && !autoBlock && !selectionBlock && !loadingCandidates && !stale && selected.size > 0
   const canConfirm = canDeliver && reviewing?.length === selection.length &&
@@ -330,7 +330,7 @@ export default function ResumeMatchPanel({
           <div className="grid gap-2 text-xs leading-5 sm:grid-cols-3">
             {[
               ['抓岗预览', `每个关键词最多查看 ${Math.min(20, boss.quota?.maxCardsPerKeyword ?? 20)} 条详情，打分但不发消息。`],
-              ['自动投递', '按已保存的条件筛选并发起沟通，不会重投预览列表。'],
+              ['按规则重新找岗并投递', '按已保存条件重新筛选并发起平台操作，不会重投预览列表，也不读取下方勾选。'],
               ['勾选投递', '只处理下方勾选的岗位，逐一核实后联系。'],
             ].map(([name, text]) => <div key={name} className="rounded-lg bg-muted/60 px-3 py-2">
               <strong className="text-foreground">{name}</strong><p className="text-muted-foreground">{text}</p>
@@ -368,7 +368,7 @@ export default function ResumeMatchPanel({
               <Clock className="h-3 w-3" />
               定时：{!schedule || schedule.scheduleError ? '待核实' : schedule.enabled ? schedule.timesText : '未开启'}
             </span>
-            {schedule && <span>今日额度已用 {schedule.todayDeliveredCount ?? '—'}/{schedule.dailyLimit} · 本轮可操作 {schedule.deliverySlots} 个岗位</span>}
+            <OperationUsage status={schedule} />
           </div>
           <Link
             href="/#channels"
@@ -408,8 +408,11 @@ export default function ResumeMatchPanel({
             </Button>
             {isDelivering
               ? <Button type="button" size="sm" variant="destructive" disabled={!!submitting} onClick={() => void submit('stop')}>停止投递</Button>
-              : <Button type="button" size="sm" onClick={() => void submit('start')} disabled={busy || !!autoBlock}>
-                  <Send className="mr-1.5 size-3.5" aria-hidden />{boss ? '开始自动投递' : '开始投递'}
+              : selected.size ? <Button type="button" size="sm" variant="secondary"
+                  onClick={() => { setShowPreview(true); requestAnimationFrame(() => document.getElementById('platform-selected')?.focus()) }}>
+                  查看已选与核对条件 ({selected.size})
+                </Button> : <Button type="button" size="sm" onClick={() => void submit('start')} disabled={busy || !!autoBlock}>
+                  <Send aria-hidden />按规则重新找岗并投递
                 </Button>}
             <Button size="sm" variant="ghost" type="button" disabled={!!submitting} onClick={() => {
               void onDeliveryStateChange()
@@ -458,13 +461,14 @@ export default function ResumeMatchPanel({
 
         {/* 可折叠本平台候选列表（默认收起，保持平台配置页干净） */}
         {showPreview && (
-          <div className="space-y-3 border-t pt-3">
+          <div id="platform-selected" tabIndex={-1} className="scroll-mt-6 space-y-3 border-t pt-3 focus-visible:outline-primary">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
                 {(['matched', 'undelivered', 'all'] as const).map((f) => (
                   <button
                     key={f}
                     type="button"
+                    disabled={submitting === 'clear'}
                     onClick={() => { if (f !== candidateFilter) { setSelected(new Map()); setCandidates([]); setCandidateFilter(f) } }}
                     className={`rounded-md border px-2.5 py-1 transition ${
                       candidateFilter === f
@@ -499,7 +503,7 @@ export default function ResumeMatchPanel({
                   onClick={() => setReviewing(selection)}
                 >
                   <Send className="mr-1 h-3.5 w-3.5" />
-                  精准投递已选 ({selected.size})
+                  仅投递已选岗位 ({selected.size})
                 </Button>
               </div>
             </div>

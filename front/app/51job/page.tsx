@@ -397,7 +397,7 @@ export default function Job51Page() {
             <CardContent>
               <div className="space-y-4">
                 <p className="text-sm text-muted-foreground">请在浏览器标签页中登录 51job 平台，登录成功后系统会自动检测登录状态。</p>
-                <p className="text-sm text-muted-foreground">登录成功后，点击“开始投递”按钮启动自动投递任务。</p>
+                <p className="text-sm text-muted-foreground">登录后，可按已保存的规则重新找岗并投递，也可在候选预览中仅投递已选岗位。</p>
                 <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
               </div>
             </CardContent>
@@ -498,41 +498,45 @@ export default function Job51Page() {
                               const isSelected = selectedSalaries.includes(o.code)
                               const canSelect = selectedSalaries.length < MAX_SALARY_SELECTIONS || isSelected
                               return (
-                                <li
-                                  key={o.code}
-                                  className={`group flex items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${
-                                    !canSelect ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:bg-muted'
-                                  } ${
-                                    isSelected ? 'bg-accent font-medium text-accent-foreground' : 'text-popover-foreground'
-                                  }`}
-                                  onClick={() => {
-                                    if (!canSelect) return
-                                    let newSalaries: string[]
-                                    if (isSelected) {
-                                      newSalaries = selectedSalaries.filter((code) => code !== o.code)
-                                    } else {
-                                      if (selectedSalaries.length < MAX_SALARY_SELECTIONS) {
-                                        newSalaries = [...selectedSalaries, o.code]
-                                      } else {
-                                        return
-                                      }
-                                    }
-                                    setSelectedSalaries(newSalaries)
-                                    setConfig((c) => ({ ...c, salary: JSON.stringify(newSalaries) }))
-                                  }}
-                                >
-                                  <span
-                                    className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
-                                      isSelected ? 'border-primary bg-primary text-primary-foreground' : 'border-input bg-card'
+                                <li key={o.code}>
+                                  <button
+                                    type="button"
+                                    aria-pressed={isSelected}
+                                    disabled={!canSelect}
+                                    className={`group flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-sm transition-colors ${
+                                      !canSelect ? 'cursor-not-allowed opacity-50' : 'cursor-pointer hover:bg-muted'
+                                    } ${
+                                      isSelected ? 'bg-accent font-medium text-accent-foreground' : 'text-popover-foreground'
                                     }`}
+                                    onClick={() => {
+                                      if (!canSelect) return
+                                      let newSalaries: string[]
+                                      if (isSelected) {
+                                        newSalaries = selectedSalaries.filter((code) => code !== o.code)
+                                      } else {
+                                        if (selectedSalaries.length < MAX_SALARY_SELECTIONS) {
+                                          newSalaries = [...selectedSalaries, o.code]
+                                        } else {
+                                          return
+                                        }
+                                      }
+                                      setSelectedSalaries(newSalaries)
+                                      setConfig((c) => ({ ...c, salary: JSON.stringify(newSalaries) }))
+                                    }}
                                   >
-                                    {isSelected && (
-                                      <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
-                                      </svg>
-                                    )}
-                                  </span>
-                                  <span className="truncate">{o.name}</span>
+                                    <span
+                                      className={`inline-flex h-4 w-4 shrink-0 items-center justify-center rounded border transition-colors ${
+                                        isSelected ? 'border-primary bg-primary text-primary-foreground' : 'border-input bg-card'
+                                      }`}
+                                    >
+                                      {isSelected && (
+                                        <svg aria-hidden="true" className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
+                                        </svg>
+                                      )}
+                                    </span>
+                                    <span className="truncate">{o.name}</span>
+                                  </button>
                                 </li>
                               )
                             })}

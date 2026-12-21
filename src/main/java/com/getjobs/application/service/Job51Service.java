@@ -413,7 +413,6 @@ public class Job51Service {
     // ==================== 投递分析与列表 ====================
 
     public static class NameValue { public String name; public long value; public NameValue() {} public NameValue(String name, long value) { this.name = name; this.value = value; } }
-    public static class BucketValue { public String bucket; public long value; public BucketValue() {} public BucketValue(String bucket, long value) { this.bucket = bucket; this.value = value; } }
     public static class Charts {
         public java.util.List<NameValue> byStatus;
         public java.util.List<NameValue> byCity;
@@ -421,7 +420,7 @@ public class Job51Service {
         public java.util.List<NameValue> byCompany;
         public java.util.List<NameValue> byExperience;
         public java.util.List<NameValue> byDegree;
-        public java.util.List<BucketValue> salaryBuckets;
+        public java.util.List<AnalyticsSalary.Bucket> salaryBuckets;
         public java.util.List<NameValue> dailyTrend; // date as name
     }
     public static class Kpi { public long total; public long delivered; public long pending; public long filtered; public long failed; public Double avgMonthlyK; }
@@ -469,7 +468,6 @@ public class Job51Service {
         charts.byCompany = new java.util.ArrayList<>();
         charts.byExperience = new java.util.ArrayList<>();
         charts.byDegree = new java.util.ArrayList<>();
-        charts.salaryBuckets = new java.util.ArrayList<>();
         charts.dailyTrend = new java.util.ArrayList<>();
 
         try {
@@ -487,32 +485,12 @@ public class Job51Service {
                 String kw = keyword.trim();
                 wrapper.and(w -> w.like("comp_name", kw).or().like("job_title", kw).or().like("hr_name", kw));
             }
-            wrapper.orderByDesc("update_time");
+            wrapper.orderByDesc("update_time", "job_id");
 
             java.util.List<Job51Entity> all = job51Mapper.selectList(wrapper);
 
-            // 薪资区间过滤与中位数计算
-            java.util.List<Job51Entity> filtered = new java.util.ArrayList<>();
-            double sumMedian = 0.0; long countMedian = 0;
-            java.util.List<Double> medians = new java.util.ArrayList<>();
-            for (Job51Entity e : all) {
-                SalaryInfo info = parse51Salary(e.getJobSalaryText());
-                boolean passSalary;
-                if (minK == null && maxK == null) passSalary = true;
-                else {
-                    if (info == null || info.medianK == null) passSalary = false;
-                    else {
-                        boolean ok = true;
-                        if (minK != null) ok &= (info.medianK >= minK);
-                        if (maxK != null) ok &= (info.medianK <= maxK);
-                        passSalary = ok;
-                    }
-                }
-                if (passSalary) {
-                    filtered.add(e);
-                    if (info != null && info.medianK != null) { sumMedian += info.medianK; countMedian++; medians.add(info.medianK); }
-                }
-            }
+            var filtered = AnalyticsSalary.matching(all, Job51Entity::getJobSalaryText, minK, maxK);
+            var salary = AnalyticsSalary.summarize(filtered, Job51Entity::getJobSalaryText);
 
             // KPI
             resp.kpi.total = filtered.size();
@@ -520,7 +498,7 @@ public class Job51Service {
             resp.kpi.pending = filtered.stream().filter(e -> e.getDelivered() == null || e.getDelivered() == 0).count();
             resp.kpi.filtered = 0; // 51 无明确“已过滤”
             resp.kpi.failed = 0;   // 51 无明确“投递失败”
-            resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
+            resp.kpi.avgMonthlyK = salary.average();
 
             // Charts
             java.util.Map<String, Long> byStatus = filtered.stream()
@@ -555,33 +533,15 @@ public class Job51Service {
                     }, java.util.stream.Collectors.counting()));
             byDay.entrySet().stream().sorted(java.util.Map.Entry.comparingByKey()).forEach(en -> charts.dailyTrend.add(new NameValue(en.getKey(), en.getValue())));
 
-            // salaryBuckets 动态上限
-            long b0_10=0,b10_15=0,b15_20=0,b20_top=0,b_ge_top=0;
-            double maxMedian = 0.0;
-            for (double m : medians) { if (m > maxMedian) maxMedian = m; }
-            int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5; if (topEdge <= 20) topEdge = 25;
-            for (double m : medians) {
-                if (m < 10) b0_10++;
-                else if (m < 15) b10_15++;
-                else if (m < 20) b15_20++;
-                else if (m < topEdge) b20_top++;
-                else b_ge_top++;
-            }
-            charts.salaryBuckets.add(new BucketValue("0-10K", b0_10));
-            charts.salaryBuckets.add(new BucketValue("10-15K", b10_15));
-            charts.salaryBuckets.add(new BucketValue("15-20K", b15_20));
-            charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
-            charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
-
+            charts.salaryBuckets = salary.buckets();
             resp.charts = charts;
             return resp;
         } catch (Exception e) {
-            resp.charts = charts;
-            return resp;
+            throw new IllegalStateException("无法读取前程无忧投递统计", e);
         }
     }
 
-    /** 列表查询（分页 + 筛选 + 关键词 + 薪资区间基于中位数K） */
+    /** 列表查询（分页 + 筛选 + 关键词 + 薪资区间按月薪中点 K） */
     public PagedResult51 listJob51(
             java.util.List<String> statuses,
             String location,
@@ -610,23 +570,11 @@ public class Job51Service {
             String kw = keyword.trim();
             wrapper.and(w -> w.like("comp_name", kw).or().like("job_title", kw).or().like("hr_name", kw));
         }
-        wrapper.orderByDesc("update_time");
+        wrapper.orderByDesc("update_time", "job_id");
 
         java.util.List<Job51Entity> all = job51Mapper.selectList(wrapper);
 
-        java.util.List<Job51Entity> filtered = new java.util.ArrayList<>();
-        for (Job51Entity e : all) {
-            if (minK == null && maxK == null) { filtered.add(e); }
-            else {
-                SalaryInfo info = parse51Salary(e.getJobSalaryText());
-                if (info == null || info.medianK == null) continue;
-                boolean ok = true;
-                if (minK != null) ok &= (info.medianK >= minK);
-                if (maxK != null) ok &= (info.medianK <= maxK);
-                if (ok) filtered.add(e);
-            }
-        }
-
+        var filtered = AnalyticsSalary.matching(all, Job51Entity::getJobSalaryText, minK, maxK);
         int safePage = Math.max(1, page);
         int safeSize = Math.max(1, Math.min(size, 1000));
         int total = filtered.size();
@@ -661,40 +609,6 @@ public class Job51Service {
         result.page = page;
         result.size = size;
         return result;
-    }
-
-    // ==================== 薪资解析 ====================
-    private static class SalaryInfo { Double medianK; }
-    private SalaryInfo parse51Salary(String salaryText) {
-        if (salaryText == null) return null;
-        String s = salaryText.trim().toLowerCase();
-        if (s.isEmpty() || s.contains("面议")) return null;
-        // 提取数字范围（支持小数）
-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("(\\d+(?:\\.\\d+)?)\s*[-~]\s*(\\d+(?:\\.\\d+)?)").matcher(s);
-        Double a = null, b = null;
-        if (m.find()) {
-            a = Double.valueOf(m.group(1));
-            b = Double.valueOf(m.group(2));
-        } else {
-            java.util.regex.Matcher m2 = java.util.regex.Pattern.compile("(\\d+(?:\\.\\d+)?)").matcher(s);
-            if (m2.find()) {
-                a = Double.valueOf(m2.group(1)); b = a;
-            }
-        }
-        if (a == null || b == null) return null;
-        double min = Math.min(a, b), max = Math.max(a, b);
-        double factorK = 1.0; // 数值单位到K
-        // 单位判断
-        if (s.contains("k")) factorK = 1.0;
-        else if (s.contains("千") && s.contains("/月")) factorK = 1.0;
-        else if (s.contains("万") && s.contains("/月")) factorK = 10.0;
-        else if (s.contains("万") && (s.contains("/年") || s.contains("年"))) factorK = 10.0 / 12.0;
-        else if (s.contains("元/天")) {
-            // 粗略换算：按22个工作日，每天X元 -> 月K
-            factorK = (1.0 / 1000.0) * 22.0;
-        }
-        double medianK = ((min + max) / 2.0) * factorK;
-        SalaryInfo info = new SalaryInfo(); info.medianK = medianK; return info;
     }
 
     private String nullSafe(String s) { return (s == null || s.isEmpty()) ? "未知" : s; }

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { deliveryBlock, isDeliveryStatus, scheduleIssue, sameSchedule, taskReply } from '../lib/delivery-status.ts'
+import { actionPreview, bossDetailBlock, deliveryBlock, isDeliveryStatus, scheduleIssue, sameSchedule, taskReply } from '../lib/delivery-status.ts'
 import { applicationWorklist, nextApplicationWorklistGroup } from '../lib/application-worklist.ts'
 import {
-  candidateLink, canReviewCandidate, canSelectCandidate, deliveryRequest, jdLabel, matchIssue, sameSelection, scoreLabel, transferCandidate,
+  applyPreferences, readPreferences, parseMinutes, verifiedBenefits, clearPoolPrompt, clearPoolReceipt, candidateLink, canReviewCandidate, canSelectCandidate, deliveryRequest, jdLabel, matchIssue, sameSelection, scoreLabel, transferCandidate,
 } from '../lib/candidate-pool.ts'
 import { archiveSameCompanyRoleSiblings, indexCrossSourceApplications, indexRejectedCompanyRoles, roleFamily } from '../lib/cross-source.ts'
 import {
@@ -25,6 +25,52 @@ import { exampleWorkspace } from '../lib/workspace-demo.ts'
 import { parseInterviewInvite } from '../lib/interview-parser.ts'
 import { evaluateOffer, parseOfferSalaryHint } from '../lib/offer-calc.ts'
 import { captureWorkspaceCheckpoint, clearWorkspace, replaceWorkspace, WorkspaceChangedError } from '../lib/workspace-store.ts'
+import {
+  analysisFilters, analysisQuery, analysisRow, analysisStatuses, csvText, filterIssue, percentage, statusSlices,
+} from '../lib/delivery-analytics.ts'
+
+test('投递分析按同一组已应用条件取统计、明细和导出，限制平台专属选项及无效薪资', () => {
+  const filters = { ...analysisFilters, keyword: '  研发 & 产品 ', location: ' 北京 ', statuses: ['未投递', '已过滤'],
+    filterHeadhunter: true, minK: '12.5', maxK: '30' }
+  assert.deepEqual(Object.fromEntries(analysisQuery('boss', filters)), {
+    keyword: '研发 & 产品', location: '北京', statuses: '未投递,已过滤', minK: '12.5', maxK: '30', filterHeadhunter: 'true',
+  })
+  for (const platform of ['51job', 'liepin']) {
+    assert.deepEqual(analysisStatuses(platform), ['未投递', '已投递'])
+    assert.equal(analysisQuery(platform, filters).get('statuses'), '未投递')
+    assert.equal(analysisQuery(platform, filters).has('filterHeadhunter'), false)
+  }
+  assert.equal(analysisQuery('zhilian', filters).get('statuses'), '未投递,已过滤')
+  assert.equal(filterIssue(filters), '')
+  for (const minK of ['-1', '31', 'x', '1e2', 'Infinity']) assert.ok(filterIssue({ ...filters, minK }))
+})
+
+test('投递状态按互斥计数绘制，保留未归类，不补造空样本、矛盾计数和旧状态', () => {
+  const kpi = { total: 500, delivered: 29, pending: 370, filtered: 100, failed: 0, avgMonthlyK: null }
+  assert.deepEqual(statusSlices('boss', kpi).map(row => row.value), [29, 370, 100, 0, 1])
+  assert.equal(percentage(29, 500), '5.8%')
+  assert.equal(percentage(0, 0), '—')
+  assert.equal(percentage(5, 3), '—')
+  assert.equal(percentage(1, 3000), '<0.1%')
+  assert.equal(statusSlices('boss', {}).length, 0)
+  assert.equal(statusSlices('boss', { ...kpi, pending: 475 }).length, 0)
+  assert.equal(statusSlices('boss', { ...kpi, failed: -1 }).length, 0)
+  assert.equal(statusSlices('51job', { ...kpi, pending: 471, filtered: 0 }).length, 2)
+})
+
+test('各渠道列表字段与导出使用同一映射，猎头兜底和表格公式隔离', () => {
+  const boss = { id: 4, jobName: '开发', companyName: '甲', hrPosition: '高级獵頭', hrActiveStatus: '刚刚活跃' }
+  assert.equal(analysisRow('boss', boss, true), null)
+  assert.equal(analysisRow('boss', boss, false).hrActivity, '刚刚活跃')
+  const row = analysisRow('liepin', { jobId: 5, compName: '乙', jobTitle: '采购', jobSalaryText: '15-22K',
+    jobArea: '杭州', jobExpReq: '3年', jobEduReq: '本科', delivered: 1, jobLink: 'https://example.test/a' }, false)
+  assert.deepEqual([row.company, row.title, row.salary, row.location, row.status, row.url],
+    ['乙', '采购', '15-22K', '杭州', '已投递', 'https://example.test/a'])
+  assert.equal(analysisRow('51job', { jobName: '仓储', publishTime: '昨天' }, false).published, '昨天')
+  assert.equal(analysisRow('zhilian', { jobTitle: '咨询', deliveryStatus: '已过滤' }, false).status, '已过滤')
+  for (const value of [' =2+2', '\t@cmd', '+1', '-4', '\n=1']) assert.equal(csvText(value), "'" + value)
+  assert.equal(csvText('12-16K'), '12-16K')
+})
 
 test('四平台共享可操作余量，预览不占投递额度，缺少状态、人工接管和待核实不误放行', () => {
   const status = { busy: false, running: false, deliverySlots: 2, previewBlockedReason: null, deliveryBlockedReason: null }
@@ -54,6 +100,26 @@ test('缺失或矛盾的额度、待核实岗位及状态字段不能冒充可�
     { pendingDelivery: pending }, { lastRunAt: {} }, { ...held, pendingDelivery: { ...pending, candidateIds: [1, 1] } }]) {
     assert.equal(isDeliveryStatus({ ...status, ...patch }), false, JSON.stringify(patch))
   }
+})
+
+test('沟通和申请分项与共享余量、BOSS 详情独立核对，不把未知的首聊当成投简历', () => {
+  const status = { busy: false, running: false, todayDeliveredCount: 6, dailyLimit: 10,
+    deliverySlots: 2, hourlyRemaining: 2, perRunLimit: 12, previewBlockedReason: null, deliveryBlockedReason: null,
+    actionUsage: { bossFirst: 1, bossRepeat: 2, liepinChat: 0, application: 1, unclassified: 2 } }
+  assert.equal(isDeliveryStatus(status), true)
+  for (const patch of [{ actionUsage: { ...status.actionUsage, unclassified: 1 } },
+    { actionUsage: { ...status.actionUsage, bossFirst: -1, bossRepeat: 4 } }, { hourlyRemaining: 1 }, { perRunLimit: 1 }]) {
+    assert.equal(isDeliveryStatus({ ...status, ...patch }), false)
+  }
+  assert.equal(bossDetailBlock(0, null), '')
+  assert.match(bossDetailBlock(2, { remainingCardClicks: 1 }), /详情.*1.*减少勾选/)
+  assert.match(bossDetailBlock(3, { remainingCardClicks: 9, maxCardClicksPerRun: 2 }), /详情.*2/)
+  assert.equal(bossDetailBlock(2, { remainingCardClicks: 2 }), '')
+  const summary = actionPreview(['boss', 'boss', 'liepin', '51job', 'zhilian'])
+  assert.match(summary, /BOSS 沟通 2/)
+  assert.match(summary, /猎聘沟通 1/)
+  assert.match(summary, /申请职位 2/)
+  assert.doesNotMatch(summary, /简历已送达/)
 })
 
 test('请求只有明确回执才算受理，断线和未知响应不报告未启动或发出成功', () => {
@@ -210,6 +276,32 @@ test('桌面待核实与本人标记待核实指向同一次操作，不叠加�
   assert.equal(pendingTrace(candidate, resolved.manualActions), null)
   assert.throws(() => verifyTrace(resolved, pending, 'failed', today), /已更新/)
   assert.equal(pendingTrace({ ...candidate, stage: 'closed' }, []), null)
+})
+
+test('完整观察后仅列仍需核实的岗位；按最近一次本人投递计时，不把无登记推断为拒绝', async () => {
+  const { observedOutcomes } = await import('../lib/follow-up.ts')
+  const today = '2026-12-05'
+  const jobs = [
+    job('a'), job('recent'), job('replied'), job('message'), job('review'), job('interview'),
+    job('closed'), job('later'), job('done'), job('only-click'), job('trace'),
+  ]
+  jobs[3].messages = [{ day: '2026-12-01', category: 'question', handled: true }]
+  jobs[5].interviews = [round('r1')]
+  jobs[6].sourceClosed = true
+  jobs[7].followUp = '2026-12-06'
+  jobs[8].stage = 'rejected'
+  jobs[10].source = 'boss'
+  jobs[10].deliveryTrace = { kind: 'CONTACT_CLICK', day: '2026-12-02' }
+  const manualActions = jobs.filter(j => j.id !== 'only-click').map(j => manual({ jobId: j.id }))
+  manualActions[2].replyOn = today
+  manualActions.push(manual({ channel: 'email' }), manual({ day: '2026-11-11' }),
+    manual({ jobId: 'recent', day: '2026-11-29' }), manual({ jobId: 'review', channel: 'email', result: 'review' }),
+    manual({ jobId: 'only-click', kind: 'greeting' }), manual({ jobId: 'missing' }))
+  const result = observedOutcomes({ jobs, manualActions }, today)
+  assert.deepEqual(result.checks.map(entry => [entry.job.id, entry.day]), [['a', '2026-11-28']])
+  assert.equal(result.missingJob, 1)
+  assert.equal(result.replies, 0, '第八日的回复不算入前七日，但不能继续提示待核实')
+  assert.deepEqual(observedOutcomes({ jobs, manualActions }, '2026-12-04').checks, [])
 })
 
 test('消息只保存本人确认的分类和岗位，同岗多原因合并，不凭公司串联投递', async () => {
@@ -787,6 +879,54 @@ const candidate = {
   benefitTags: '双休,五险一金', delivered: 1, resumeVersionId: reviewedSource(versionB).versionId,
   deliveryTrace: { ...trace, resumeVersionId: reviewedSource(versionA).versionId },
 }
+
+test('过久未观察和手动归档保留记录，但旧页面核对版本不能再勾选', () => {
+  const row = { ...candidate, id: 401, score: 81, delivered: 0, deliveryReview: { revision: 'a'.repeat(64) } }
+  for (const care of [{ archived: true }, { stale: true }]) {
+    assert.equal(canSelectCandidate({ ...row, care }, 75), false)
+    assert.equal(canReviewCandidate({ ...row, care }, 75), false)
+    assert.match(matchIssue({ ...row, care }, 75), /归档|未观察/)
+    assert.equal(matchIssue({ ...row, care, decision: 'SKIP_CLOSED' }, 75), '岗位已关闭')
+  }
+  assert.equal(canReviewCandidate({ ...row, care: { archived: false, stale: false } }, 75), true)
+})
+
+test('候选导出使用核实后的福利，不回填被本人否认的原标签或通勤', () => {
+  const row = { benefitTags: '双休,年终奖', care: { commuteMinutes: 28, conditions: {
+    rest: { state: 'NO', source: 'USER' }, bonus: { state: 'VERIFY', source: 'AI' },
+    month13: { state: 'YES', source: 'SALARY' }, month14: { state: 'YES', source: 'SALARY' },
+    fund: { state: 'YES', source: 'USER' }, fullFund: { state: 'YES', source: 'USER' },
+  } } }
+  assert.equal(verifiedBenefits(row), '至少 14 薪、足额公积金')
+  assert.equal(verifiedBenefits({ ...row, care: { conditions: {} } }), '')
+  assert.equal(verifiedBenefits({ benefitTags: '双休' }), '双休')
+})
+
+test('平台和总池清空明确归档和保留范围，缺少移除数量不能当成功', () => {
+  assert.match(clearPoolPrompt('猎聘'), /猎聘.*未操作.*归档.*核实.*不能撤销.*已有操作.*保留/)
+  assert.match(clearPoolReceipt('猎聘', { success: true, removed: 0 }), /0 条.*已有操作保留/)
+  for (const value of [null, {}, { success: true }, { success: false, removed: 1 }, { success: true, removed: -1 }]) {
+    assert.throws(() => clearPoolReceipt('猎聘', value))
+  }
+})
+
+test('偏好本机读取只接受枚举和整数，不把住宅地址或未知字段放进请求', () => {
+  const example = { keys: ['rest', 'bonus'], strict: true, commuteMax: 40 }
+  assert.deepEqual(readPreferences(JSON.stringify(example)), example)
+  for (const patch of [{ keys: ['rest', 'bad'] }, { keys: ['rest', 'rest'] }, { strict: 'true' }, { commuteMax: 2.5 },
+    { commuteMax: -1 }, { commuteMax: 361 }, { address: '不应存储此信息' }]) {
+    assert.equal(readPreferences(JSON.stringify({ ...example, ...patch })), null)
+  }
+  assert.equal(readPreferences('not json'), null)
+  assert.equal(readPreferences(null), null)
+  const params = new URLSearchParams()
+  applyPreferences(params, example)
+  assert.equal(params.toString(), 'prefer=rest%2Cbonus&commuteMax=40&strict=true')
+  assert.equal(parseMinutes('0'), 0)
+  assert.equal(parseMinutes(''), null)
+  assert.equal(parseMinutes('04'), 4)
+  for (const bad of ['-1', '1.5', '361', '距离5公里', '1e2']) assert.equal(parseMinutes(bad), undefined)
+})
 
 test('手选和全选都按当前门槛判断，不拿历史 MATCH 代替资格', () => {
   const row = { ...candidate, delivered: 0, score: 75 }

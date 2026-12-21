@@ -45,7 +45,8 @@ public final class DeliveryAttempt {
         }
         ResumeMatchService.DeliveryReservation reservation;
         try {
-            reservation = java.util.Objects.requireNonNull(pool.reserveDelivery(platform, rows));
+            reservation = java.util.Objects.requireNonNull(repeatChat && "boss".equals(platform)
+                    ? pool.reserveRepeatChat(rows) : pool.reserveDelivery(platform, rows));
         } catch (RuntimeException failure) {
             log.warn("{} 预留额度失败：{}", platform, failure.getClass().getSimpleName());
             guard.tripForHumanTakeover(platform, "额度不足或本机记录不可用，未点击，请核实额度", null);

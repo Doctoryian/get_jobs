@@ -10,6 +10,7 @@ import com.getjobs.application.mapper.BossJobDataMapper;
 import com.getjobs.application.mapper.JobMatchCandidateMapper;
 import com.getjobs.application.resume.ResumeImportData;
 import com.getjobs.application.resume.ResumeImportStore;
+import com.getjobs.worker.common.JobConditions;
 import com.getjobs.worker.common.JobRelevanceFilter;
 import com.getjobs.worker.service.JobStartGate;
 import org.apache.ibatis.mapping.Environment;
@@ -56,9 +57,10 @@ class CandidatePoolTest {
         ReflectionTestUtils.setField(pool, "accountRiskService", mock(AccountRiskService.class));
         var row = job("boss", "苏州", "https://www.zhipin.com/job_detail/fixture.html");
         row.setId(1L);
-        when(settings.batchUpdateConfigs(anyMap())).thenReturn(3);
+        when(settings.batchUpdateConfigs(anyMap())).thenReturn(4);
         assertThrows(IllegalStateException.class, () -> pool.reserveDelivery("boss", List.of(row)));
-        verify(settings).batchUpdateConfigs(argThat(values -> values.size() == 4
+        verify(settings).batchUpdateConfigs(argThat(values -> values.size() == 5
+                && values.get("DELIVERY_DAILY_ACTIONS").contains("\"bossFirst\":1")
                 && "1".equals(values.get(ResumeMatchService.KEY_TODAY_COUNT))));
     }
 
@@ -90,6 +92,391 @@ class CandidatePoolTest {
         job.setRedFlagTags("");
         job.setJdSummary("数据建模与 SQL 分析");
         return job;
+    }
+
+    @Test
+    void bossAnalysisUsesIdenticalFiltersForListAndTotalsAndNeverReportsFailedReadsAsEmpty() {
+        var boss = new BossService(null, null, null, null, observations, null);
+        for (String position : new String[]{null, "猎头顾问", "資深獵頭", "招聘专员"}) {
+            var card = new BossJobDataEntity();
+            card.setHrPosition(position);
+            card.setHrName(position == null ? "招聘甲" : "招聘乙");
+            card.setHrActiveStatus(position == null ? " 今日活跃 " : "今日活跃");
+            card.setJobName("合成数据");
+            card.setSalary("16-24K");
+            card.setDeliveryStatus("未投递");
+            observations.insert(card);
+        }
+        var stats = boss.getBossStats(List.of("未投递"), null, null, null, null, null, "合成", true);
+        var list = boss.listBossJobs(List.of("未投递"), null, null, null, null, null, "合成", 1, 20, true);
+        assertEquals(2, stats.kpi.total);
+        assertEquals(stats.kpi.total, list.total);
+        assertEquals(2, list.items.size());
+        assertEquals(20.0, stats.kpi.avgMonthlyK);
+        assertEquals(1, stats.charts.hrActivity.size());
+        assertEquals("今日活跃", stats.charts.hrActivity.getFirst().name);
+        assertEquals(2, stats.charts.hrActivity.getFirst().value);
+        var allActivity = boss.getBossStats().charts.hrActivity;
+        assertEquals(1, allActivity.size());
+        assertEquals("今日活跃", allActivity.getFirst().name);
+        assertEquals(4, allActivity.getFirst().value);
+        assertEquals(4, boss.getBossStats(null, null, null, null, null, null, null, false).kpi.total);
+        var unavailable = mock(BossJobDataMapper.class);
+        when(unavailable.selectList(any())).thenThrow(new IllegalStateException("合成故障"));
+        var missing = new BossService(null, null, null, null, unavailable, null);
+        assertThrows(IllegalStateException.class, () -> missing.getBossStats(null, null, null, null, null, null, null, false));
+        var job51 = mock(com.getjobs.application.mapper.Job51Mapper.class);
+        when(job51.selectList(any())).thenThrow(new IllegalStateException("合成故障"));
+        var liepin = mock(com.getjobs.application.mapper.LiepinMapper.class);
+        when(liepin.selectList(any())).thenThrow(new IllegalStateException("合成故障"));
+        assertThrows(IllegalStateException.class, () -> new Job51Service(null, null, job51)
+                .getJob51Stats(null, null, null, null, null, null, null));
+        assertThrows(IllegalStateException.class, () -> new LiepinService(null, null, liepin)
+                .getLiepinStats(null, null, null, null, null, null, null));
+    }
+
+    @Test
+    void preferenceEvidenceRejectsFalsePositivesAndFollowsPersonalCorrections() throws Exception {
+        var item = job("liepin", "成都", "https://www.liepin.com/job/9811.shtml");
+        item.setCompanyName("双休五险一金科技");
+        item.setSalary("18-23K·13-15薪");
+        item.setBenefitTags("双休,补充医疗");
+        item.setJdSummary("不提供周末双休，不支持远程办公，年度体检，公积金按最低基数缴纳，年终奖不保证。");
+        var id = service.recordCandidate(item).getId();
+        http.perform(get("/api/match/candidates?prefer=rest,month14,insurance,bonus,remote,medical,fullFund"))
+                .andExpect(jsonPath("$.items[0].care.matched").value(0))
+                .andExpect(jsonPath("$.items[0].care.conditions.month14.state").value("VERIFY"))
+                .andExpect(jsonPath("$.items[0].care.conditions.rest.state").value("NO"));
+        http.perform(get("/api/match/candidates?onlyDoubleRest=true")).andExpect(jsonPath("$.total").value(0));
+        service.saveCare(id, Map.of("revision", 0, "archived", false, "commuteMinutes", 30,
+                "answers", Map.of("rest", true, "month14", true, "fund", false)));
+        http.perform(get("/api/match/candidates?prefer=rest,month13,month14,fund,fullFund&onlyDoubleRest=true"))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].care.matched").value(3))
+                .andExpect(jsonPath("$.items[0].care.conditions.fullFund.state").value("NO"));
+        assertTrue(service.markCandidateAction(item));
+        assertEquals(0, service.clearCandidates("all"), "清理只影响未操作岗位");
+        assertNotNull(mapper.selectById(id).getDeliveryTrace());
+    }
+
+    @Test
+    void monthlyPayFiltersBucketsAndListShareUnitsOnAllPlatforms() {
+        var boss = new BossService(null, null, null, null, observations, null);
+        var card = new BossJobDataEntity();
+        card.setJobName("合成分析岗");
+        card.setSalary("8.5-12.5K·13薪");
+        observations.insert(card);
+        var bossStats = boss.getBossStats(null, null, null, null, 10.5, 10.5, null, false);
+        assertEquals(10.5, bossStats.kpi.avgMonthlyK);
+        assertEquals(10.5, boss.getBossStats().kpi.avgMonthlyK);
+        assertEquals(1, boss.listBossJobs(null, null, null, null, 10.5, 10.5, null, 1, 20, false).total);
+
+        var jobs = mock(com.getjobs.application.mapper.Job51Mapper.class);
+        var job51 = new Job51Service(null, null, jobs);
+        var monthly = new com.getjobs.application.entity.Job51Entity();
+        monthly.setJobSalaryText("8000-12000元/月");
+        var annual = new com.getjobs.application.entity.Job51Entity();
+        annual.setJobSalaryText("18-24万/年");
+        when(jobs.selectList(any())).thenReturn(List.of(monthly, annual));
+        assertEquals(10.0, job51.getJob51Stats(null, null, null, null, null, 12.0, null).kpi.avgMonthlyK);
+        assertEquals(17.5, job51.getJob51Stats(null, null, null, null, 15.0, null, null).kpi.avgMonthlyK);
+        var page = job51.listJob51(null, null, null, null, 10.0, 10.0, null, 1, 20);
+        assertEquals(1, page.total);
+        assertEquals(monthly.getJobSalaryText(), page.items.getFirst().salary);
+
+        var liepinMapper = mock(com.getjobs.application.mapper.LiepinMapper.class);
+        var liepin = new LiepinService(null, null, liepinMapper);
+        var cards = List.of("1.5-2万/月", "12K", "面议", "300元/天", "12-9K", "0K", "1-2").stream().map(raw -> {
+            var row = new com.getjobs.application.entity.LiepinEntity();
+            row.setJobSalaryText(raw);
+            row.setHrName("不能作为活跃度的姓名");
+            return row;
+        }).toList();
+        when(liepinMapper.selectList(any())).thenReturn(cards);
+        var all = liepin.getLiepinStats(null, null, null, null, null, null, null);
+        assertEquals(cards.size(), all.kpi.total);
+        assertEquals(14.75, all.kpi.avgMonthlyK);
+        assertTrue(all.charts.hrActivity == null || all.charts.hrActivity.isEmpty());
+        assertEquals(2, all.charts.salaryBuckets.stream().mapToLong(AnalyticsSalary.Bucket::value).sum());
+        assertEquals(1, all.charts.salaryBuckets.stream().filter(b -> "15-20K".equals(b.bucket())).findFirst().orElseThrow().value());
+        assertEquals(1, liepin.getLiepinStats(null, null, null, null, 15.0, null, null).kpi.total);
+        assertEquals(List.of(cards.getFirst()), liepin.listLiepinJobs(null, null, null, null, 15.0, null, null, 1, 20).items);
+
+        var zMapper = mock(com.getjobs.application.mapper.ZhilianJobDataMapper.class);
+        var zhilian = new ZhilianService(null, null, zMapper);
+        var zRow = new com.getjobs.application.entity.ZhilianJobDataEntity();
+        zRow.setSalary("8.5千-1.25万/月");
+        when(zMapper.selectList(any())).thenReturn(List.of(zRow));
+        assertEquals(10.5, zhilian.getZhilianStats(null, null, null, null, 10.5, 10.5, null).kpi.avgMonthlyK);
+        assertEquals(1, zhilian.listZhilianJobs(null, null, null, null, 10.5, 10.5, null, 1, 20).total);
+    }
+
+    @Test
+    void namedPerkValuesDriveStrictFiltersAndOnlyExplicitConfirmationMayOverrideThem() throws Exception {
+        var declined = job("51job", "上海", "https://we.51job.com/pc/jobdetail?jobId=9710");
+        declined.setJdSummary("年终奖：无；公积金：不缴纳；双休：否；午休: 0分钟；带薪年假:0天");
+        declined.setBenefitTags("双休,年终奖,五险一金");
+        var id = service.recordCandidate(declined).getId();
+        var positive = job("liepin", "上海", "https://www.liepin.com/job/9711.shtml");
+        positive.setJdSummary("福利：年终奖: 有；住房公积金：按实际工资缴纳；周末双休：是；午休时间：90分钟；年假：10天");
+        var offered = service.recordCandidate(positive).getId();
+        var pending = job("zhilian", "上海", "https://www.zhaopin.com/jobdetail/9712.htm");
+        pending.setJdSummary("标签：年终奖：待定；公积金: 需确认；双休=看情况；午休：另议；年假：");
+        service.recordCandidate(pending);
+        var conflict = job("liepin", "上海", "https://www.liepin.com/job/9713.shtml");
+        conflict.setJdSummary("双休：是；双休：否；年终奖：有；年终奖：无");
+        service.recordCandidate(conflict);
+
+        for (String key : List.of("rest", "bonus", "fund", "annual", "lunch")) {
+            String field = "$.items[0].care.conditions." + key;
+            http.perform(get("/api/match/candidates?candidateId=" + id))
+                    .andExpect(jsonPath(field + ".state").value("NO"))
+                    .andExpect(jsonPath(field + ".source").value("CARD"));
+            http.perform(get("/api/match/candidates?candidateId=" + pending.getId()))
+                    .andExpect(jsonPath(field + ".state").value("VERIFY"));
+            http.perform(get("/api/match/candidates?prefer=" + key + "&strict=true"))
+                    .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].id").value(offered));
+        }
+        http.perform(get("/api/match/candidates?prefer=fund,fullFund&strict=true"))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].id").value(offered));
+        http.perform(get("/api/match/candidates?candidateId=" + conflict.getId()))
+                .andExpect(jsonPath("$.items[0].care.conditions.rest.state").value("CONFLICT"))
+                .andExpect(jsonPath("$.items[0].care.conditions.bonus.state").value("CONFLICT"));
+        http.perform(get("/api/match/candidates?onlyDoubleRest=true"))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].id").value(offered));
+
+        service.saveCare(id, Map.of("revision", 0, "archived", false, "commuteMinutes", 20, "answers", Map.of("rest", true)));
+        http.perform(get("/api/match/candidates?prefer=rest,bonus&candidateId=" + id))
+                .andExpect(jsonPath("$.items[0].care.matched").value(1))
+                .andExpect(jsonPath("$.items[0].care.conditions.rest.source").value("USER"))
+                .andExpect(jsonPath("$.items[0].care.conditions.bonus.evidence").value("年终奖：无"));
+        http.perform(get("/api/match/candidates?prefer=rest&strict=true")).andExpect(jsonPath("$.total").value(2));
+        service.saveCare(id, Map.of("revision", 1, "archived", false, "commuteMinutes", 20, "answers", Map.of()));
+        http.perform(get("/api/match/candidates?prefer=rest&strict=true")).andExpect(jsonPath("$.total").value(1));
+    }
+
+    @Test
+    void fullContributionDoesNotSwallowNegationsOrAssumeSocialInsuranceImpliesHousingFund() throws Exception {
+        record Example(String text, boolean fund, boolean full) {}
+        int serial = 9610;
+        for (var sample : List.of(
+                 new Example("公积金不足额缴纳", true, false),
+                 new Example("公积金非足额缴纳", true, false),
+                 new Example("公积金不按实际工资缴纳", true, false),
+                 new Example("公积金按最低基数缴存", true, false),
+                new Example("只缴纳社保，不缴公积金", false, false),
+                 new Example("足额缴纳社保以及最低基数的公积金", true, false),
+                 new Example("公积金不保证足额缴纳", false, false),
+                new Example("公积金足额缴纳", true, true),
+                new Example("按实际工资缴纳住房公积金", true, true))) {
+            var row = job("liepin", "广州", "https://www.liepin.com/job/" + serial++ + ".shtml");
+            row.setJdSummary(sample.text());
+            var id = service.recordCandidate(row).getId();
+            String query = "/api/match/candidates?candidateId=" + id;
+            http.perform(get(query + "&strict=true&prefer=fullFund"))
+                    .andExpect(jsonPath("$.total").value(sample.full() ? 1 : 0));
+            http.perform(get(query + "&strict=true&prefer=fund"))
+                    .andExpect(jsonPath("$.total").value(sample.fund() ? 1 : 0));
+        }
+        http.perform(get("/api/match/candidates?prefer=fullFund&strict=true"))
+                .andExpect(jsonPath("$.total").value(2));
+    }
+
+    @Test
+    void fieldValuesKeepBaseAndStrongConditionsSeparateAndContinueParsing() throws Exception {
+        var row = job("liepin", "广州", "https://www.liepin.com/job/9620.shtml");
+        row.setJdSummary("住房公积金：有；足额缴纳公积金：否；公积金：按最低基数缴存；13薪：是；14薪：否；年假：0 天、周末双休、五险一金；福利：年终奖看情况，双休看情况");
+        var id = service.recordCandidate(row).getId();
+        String query = "/api/match/candidates?candidateId=" + id;
+        http.perform(get(query))
+                .andExpect(jsonPath("$.items[0].care.conditions.fund.state").value("YES"))
+                .andExpect(jsonPath("$.items[0].care.conditions.fullFund.state").value("NO"))
+                .andExpect(jsonPath("$.items[0].care.conditions.month13.state").value("YES"))
+                .andExpect(jsonPath("$.items[0].care.conditions.month14.state").value("NO"))
+                .andExpect(jsonPath("$.items[0].care.conditions.annual.state").value("NO"))
+                .andExpect(jsonPath("$.items[0].care.conditions.rest.state").value("VERIFY"))
+                .andExpect(jsonPath("$.items[0].care.conditions.insurance.state").value("YES"))
+                .andExpect(jsonPath("$.items[0].care.conditions.bonus.state").value("VERIFY"));
+        http.perform(get(query + "&strict=true&prefer=fund")).andExpect(jsonPath("$.total").value(1));
+        http.perform(get(query + "&strict=true&prefer=fullFund")).andExpect(jsonPath("$.total").value(0));
+        http.perform(get(query + "&strict=true&prefer=annual")).andExpect(jsonPath("$.total").value(0));
+
+        var plain = JobConditions.extract("", "", "",
+                "公积金不足额缴纳、无加班、周末双休、五险一金、年假 0 天、13薪、无14薪", "SUMMARY", "");
+        assertEquals("YES", plain.get("fund").state());
+        assertEquals("NO", plain.get("fullFund").state());
+        assertEquals("YES", plain.get("overtime").state());
+        assertEquals("YES", plain.get("rest").state());
+        assertEquals("YES", plain.get("insurance").state());
+        assertEquals("NO", plain.get("annual").state());
+        assertEquals("YES", plain.get("month13").state());
+        assertEquals("NO", plain.get("month14").state());
+
+        var sharedInsuranceFund = JobConditions.extract("", "", "", "无社保和公积金", "SUMMARY", "");
+        assertEquals("NO", sharedInsuranceFund.get("insurance").state());
+        assertEquals("NO", sharedInsuranceFund.get("fund").state());
+        var legacyInsuranceBonus = JobConditions.extract("", "", "", "无五险一金和年终奖", "SUMMARY", "");
+        assertEquals("NO", legacyInsuranceBonus.get("insurance").state());
+        assertEquals("NO", legacyInsuranceBonus.get("bonus").state());
+        var sharedMealsBonus = JobConditions.extract("", "", "", "无餐补和年终奖", "SUMMARY", "");
+        assertEquals("NO", sharedMealsBonus.get("bonus").state());
+        assertEquals("NO", sharedMealsBonus.get("meals").state());
+        var legacyBonusMeals = JobConditions.extract("", "", "", "无年终奖和工作餐", "SUMMARY", "");
+        assertEquals("NO", legacyBonusMeals.get("bonus").state());
+        assertEquals("NO", legacyBonusMeals.get("meals").state());
+        var quantities = JobConditions.extract("", "", "", "年假 0 天、午休 90 分钟、餐补 25 元", "SUMMARY", "");
+        assertEquals("NO", quantities.get("annual").state());
+        assertEquals("YES", quantities.get("lunch").state());
+        assertEquals("YES", quantities.get("meals").state());
+    }
+
+    @Test
+    void analyticsSalaryAcceptsExplicitCompoundUnitsWithoutInventingPayPeriods() {
+        for (String text : List.of("1.5-2万元/月", "18-24万元/年", "年薪18-24万元", "15千元-2万元/月",
+                "15-20千元/月", "15K-20K·13薪", "１５～２０Ｋ", "15000-20000元/月")) {
+            assertEquals(17.5, AnalyticsSalary.midpoint(text), text);
+        }
+        for (String text : List.of("10-20", "1万元/周", "1-2万元/天", "年薪18-24万元/月", "13薪", "20K起",
+                "8-6K", "0-8K", "工资面议", "-1万元/月")) {
+            assertNull(AnalyticsSalary.midpoint(text), text);
+        }
+    }
+
+    @Test
+    void strictPerksNeverTreatMetadataDutiesOrCoordinatedNegationsAsAnOffer() throws Exception {
+        var card = job("51job", "深圳", "https://we.51job.com/pc/jobdetail?jobId=9942");
+        card.setJobName("社保公积金经办专员");
+        card.setCompanyName("双休五险一金集团");
+        card.setJdSummary("社保公积金经办专员 10-12K 双休五险一金集团 负责员工社保公积金申报");
+        card.setBenefitTags("双休");
+        service.recordCandidate(card);
+        var hr = job("liepin", "广州", "https://www.liepin.com/job/9943.shtml");
+        hr.setJdSummary("行业：社会保险；城市：广州；招聘者：年终奖核算专员；经验：3年；");
+        service.recordCandidate(hr);
+        var denied = job("zhilian", "成都", "https://www.zhaopin.com/jobdetail/9944.htm");
+        denied.setJdSummary("标签：不接受远程办公，不安排午休，不提供五险一金和年终奖，年假待定");
+        service.recordCandidate(denied);
+        for (String key : List.of("bonus", "rest", "insurance", "fund", "remote", "lunch", "annual")) {
+            http.perform(get("/api/match/candidates?strict=true&prefer=" + key))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+        }
+        http.perform(get("/api/match/candidates?onlyDoubleRest=true")).andExpect(jsonPath("$.total").value(0));
+        http.perform(get("/api/match/candidates?candidateId=" + denied.getId()))
+                .andExpect(jsonPath("$.items[0].care.conditions.lunch.state").value("NO"))
+                .andExpect(jsonPath("$.items[0].care.conditions.remote.state").value("NO"))
+                .andExpect(jsonPath("$.items[0].care.conditions.bonus.state").value("NO"))
+                .andExpect(jsonPath("$.items[0].care.conditions.annual.source").value("SUMMARY"));
+    }
+
+    @Test
+    void preferenceEvidenceIsConservativeAndCanRankTheWholePoolBeforePaging() throws Exception {
+        var full = job("liepin", "深圳", "https://www.liepin.com/job/9901.shtml");
+        full.setScore(77);
+        full.setSalary("15-25K·14薪");
+        full.setJdSummary("周末双休，五险一金，公积金足额缴纳；午休90分钟，带薪年假10天，年终奖，偶尔出差。");
+        var id = service.recordCandidate(full).getId();
+        var uncertain = job("liepin", "深圳", "https://www.liepin.com/job/9902.shtml");
+        uncertain.setScore(96);
+        uncertain.setJdSummary("不是双休，大小周。无年终奖；未提供午休，不缴纳公积金。");
+        uncertain.setMatchedEvidence("年终奖和双休仅是模型推测");
+        service.recordCandidate(uncertain);
+        var conflict = job("liepin", "深圳", "https://www.liepin.com/job/9903.shtml");
+        conflict.setJdSummary("招聘简章写周末双休，实际单休。年终奖视业绩而定，弹性上下班。");
+        service.recordCandidate(conflict);
+        http.perform(get("/api/match/candidates?prefer=rest,month14,bonus,lunch,annual,insurance,fund,fullFund&size=1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(3))
+                .andExpect(jsonPath("$.items[0].id").value(id))
+                .andExpect(jsonPath("$.items[0].score").value(77))
+                .andExpect(jsonPath("$.items[0].care.matched").value(8))
+                .andExpect(jsonPath("$.items[0].care.conditions.month14.source").value("SALARY"))
+                .andExpect(jsonPath("$.items[0].care.conditions.lunch.evidence").value("午休90分钟"));
+        http.perform(get("/api/match/candidates?prefer=rest,month13&strict=true"))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].id").value(id));
+        http.perform(get("/api/match/candidates?candidateId=" + uncertain.getId() + "&prefer=rest,bonus,fund"))
+                .andExpect(jsonPath("$.items[0].care.matched").value(0))
+                .andExpect(jsonPath("$.items[0].care.conditions.rest.state").value("NO"))
+                .andExpect(jsonPath("$.items[0].care.conditions.fund.state").value("NO"));
+        http.perform(get("/api/match/candidates?candidateId=" + conflict.getId()))
+                .andExpect(jsonPath("$.items[0].care.conditions.rest.state").value("CONFLICT"))
+                .andExpect(jsonPath("$.items[0].care.conditions.bonus.state").value("VERIFY"));
+        http.perform(get("/api/match/candidates?prefer=missing")).andExpect(status().isBadRequest());
+        http.perform(get("/api/match/candidates?commuteMax=-1")).andExpect(status().isBadRequest());
+        http.perform(get("/api/match/candidates?lane=anything")).andExpect(status().isBadRequest());
+    }
+
+    @Test
+    void manualReviewIsLocalVersionedReversibleAndCannotOverrideClosureOrAnAction() throws Exception {
+        var cfg = mock(ConfigService.class);
+        when(cfg.getConfigValue(ResumeMatchService.KEY_CROSS_PLATFORM_DEDUP)).thenReturn("false");
+        var pool = new ResumeMatchService(mapper, cfg, null, null, null, null, null, new ObjectMapper());
+        var schedule = new ScheduledDeliveryService(null, pool, null, null, null, null, null, null, null, new JobStartGate());
+        var client = MockMvcBuilders.standaloneSetup(new ResumeMatchController(pool, schedule)).build();
+        var item = job("liepin", "广州", "https://www.liepin.com/job/9921.shtml");
+        Long id = pool.recordCandidate(item).getId();
+        String path = "/api/match/candidates/" + id + "/care";
+        String body = """
+                {"revision":0,"archived":true,"commuteMinutes":28,"answers":{"rest":true,"bonus":false}}
+                """;
+        client.perform(put(path).contentType("application/json").content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.care.revision").value(1))
+                .andExpect(jsonPath("$.care.archived").value(true));
+        client.perform(put("/api/match/candidates/" + id + "/greeting").contentType("application/json")
+                        .content("{\"expectedGreetingDraft\":\"\",\"greetingDraft\":\"修改归档话术\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.care.archived").value(true))
+                .andExpect(jsonPath("$.data.care.answers.rest").value(true))
+                .andExpect(jsonPath("$.data.deliveryReview.revision").doesNotExist());
+        client.perform(put(path).contentType("application/json").content(body)).andExpect(status().isConflict());
+        client.perform(get("/api/match/candidates?lane=ARCHIVED&review=true"))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].care.commuteMinutes").value(28))
+                .andExpect(jsonPath("$.items[0].care.conditions.rest.source").value("USER"))
+                .andExpect(jsonPath("$.items[0].deliveryReview.revision").doesNotExist());
+        client.perform(get("/api/match/candidates?lane=READY")).andExpect(jsonPath("$.total").value(0));
+        assertEquals(0, pool.countPendingMatchedCandidates());
+        assertTrue(pool.findCandidatesByIds(List.of(id)).isEmpty());
+        assertTrue(pool.recordCandidate(job("liepin", "广州", item.getJobUrl())).isArchivedForDelivery());
+        assertThrows(IllegalStateException.class, () -> pool.reserveDelivery("liepin", List.of(item)));
+        for (String bad : List.of(body.replace("28", "-5"), body.replace("true,", "\"true\","),
+                body.replace("rest", "address"), body.replace("28", "12.5"), body.replace("false}", "\"yes\"}"),
+                body.replace("false}", "1}"), body.replace("28", "99999"))) {
+            client.perform(put(path).contentType("application/json").content(bad)).andExpect(status().isBadRequest());
+        }
+        String restored = body.replace("\"revision\":0", "\"revision\":1").replace("\"archived\":true", "\"archived\":false");
+        client.perform(put(path).contentType("application/json").content(restored)).andExpect(status().isOk());
+        client.perform(get("/api/match/candidates?lane=READY&prefer=rest&commuteMax=30&strict=true&review=true"))
+                .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].care.matched").value(2))
+                .andExpect(jsonPath("$.items[0].deliveryReview.revision").isNotEmpty());
+        client.perform(get("/api/match/candidates?commuteMax=20&strict=true")).andExpect(jsonPath("$.total").value(0));
+        assertTrue(pool.markCandidateAction(item));
+        client.perform(put(path).contentType("application/json").content(body.replace("\"revision\":0", "\"revision\":2")))
+                .andExpect(status().isConflict());
+        assertNotNull(mapper.selectById(id).getDeliveryTrace());
+        client.perform(get("/api/match/candidates?lane=ACTED")).andExpect(jsonPath("$.total").value(1));
+    }
+
+    @Test
+    void thirtyDaysWithoutObservationIsNotClosureAndEditingDoesNotRefreshIt() throws Exception {
+        var item = service.recordCandidate(job("liepin", "杭州", "https://www.liepin.com/job/9931.shtml"));
+        var fact = mapper.lastObservation(item.getId());
+        var old = java.time.LocalDateTime.now().minusDays(31).toString();
+        mapper.saveObservation(new JobMatchCandidateEntity.RadarFact(item.getId(), fact.roundId(), "REPEAT", old,
+                null, null, null, null, null, null, false));
+        http.perform(put("/api/match/candidates/" + item.getId() + "/greeting").contentType("application/json")
+                        .content("{\"expectedGreetingDraft\":\"\",\"greetingDraft\":\"人工核实\"}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.data.care.stale").value(true))
+                .andExpect(jsonPath("$.data.deliveryReview.revision").doesNotExist())
+                .andExpect(jsonPath("$.data.deliveryReview.blockedReason").value("超过 30 天没有新观察，请重新抓岗核实"));
+        http.perform(get("/api/match/candidates?lane=STALE&review=true")).andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].decision").value("MATCH"))
+                .andExpect(jsonPath("$.items[0].care.stale").value(true))
+                .andExpect(jsonPath("$.items[0].deliveryReview.blockedReason").value("超过 30 天没有新观察，请重新抓岗核实"));
+        assertTrue(service.findCandidatesByIds(List.of(item.getId())).isEmpty());
+        assertEquals(0, service.countPendingMatchedCandidates());
+        var totals = (Map<?, ?>) service.getAnalytics("all").get("totals");
+        assertEquals(0, totals.get("matchPending"));
+        assertEquals(88L, totals.get("avgMatchScore"), "暂停投递不抹去已评分记录");
+        service.recordCandidate(job("liepin", "杭州", item.getJobUrl()));
+        http.perform(get("/api/match/candidates?lane=STALE")).andExpect(jsonPath("$.total").value(0));
+        assertEquals(1, service.countPendingMatchedCandidates());
+        assertEquals("人工核实", mapper.selectById(item.getId()).getGreetingDraft());
     }
 
     @Test

@@ -235,59 +235,6 @@ public class ZhilianService {
 
     // ==================== 投递分析（Dashboard）与列表 ====================
 
-    /** 薪资解析结果 */
-    public static class SalaryInfo {
-        public Integer minK;      // 最小K（单位：K/月）
-        public Integer maxK;      // 最大K（单位：K/月）
-        public Integer months;    // 月数（默认12）
-        public Double medianK;    // 中位数K
-        public Long annualTotal;  // 年包（单位：元）
-    }
-
-    /** 解析薪资字符串，支持示例：20-40K、35-65K·16薪、30K·15薪、面议（返回null） */
-    public static SalaryInfo parseSalary(String salary) {
-        if (salary == null) return null;
-        String s = salary.trim();
-        if (s.isEmpty()) return null;
-        if (s.contains("面议")) return null;
-        s = s.replace(" ", "");
-
-        Integer months = 12;
-        java.util.regex.Matcher mMonths = java.util.regex.Pattern.compile("[·\\.\\-]?([0-9]+)薪").matcher(s);
-        if (mMonths.find()) {
-            try { months = Integer.parseInt(mMonths.group(1)); } catch (Exception ignore) {}
-            s = s.substring(0, mMonths.start());
-        }
-
-        Integer minK = null, maxK = null;
-        java.util.regex.Matcher mRange = java.util.regex.Pattern.compile("^(\\d+)-(\\d+)[Kk]$").matcher(s);
-        java.util.regex.Matcher mSingle = java.util.regex.Pattern.compile("^(\\d+)[Kk]$").matcher(s);
-        if (mRange.find()) {
-            try { minK = Integer.parseInt(mRange.group(1)); maxK = Integer.parseInt(mRange.group(2)); } catch (Exception ignore) {}
-        } else if (mSingle.find()) {
-            try { minK = Integer.parseInt(mSingle.group(1)); maxK = minK; } catch (Exception ignore) {}
-        } else {
-            String cleaned = s.replaceAll("[^0-9Kk\\-]", "");
-            mRange = java.util.regex.Pattern.compile("^(\\d+)-(\\d+)[Kk]$").matcher(cleaned);
-            mSingle = java.util.regex.Pattern.compile("^(\\d+)[Kk]$").matcher(cleaned);
-            if (mRange.find()) {
-                try { minK = Integer.parseInt(mRange.group(1)); maxK = Integer.parseInt(mRange.group(2)); } catch (Exception ignore) {}
-            } else if (mSingle.find()) {
-                try { minK = Integer.parseInt(mSingle.group(1)); maxK = minK; } catch (Exception ignore) {}
-            }
-        }
-
-        if (minK == null || maxK == null) return null;
-
-        SalaryInfo info = new SalaryInfo();
-        info.minK = minK;
-        info.maxK = maxK;
-        info.months = months != null ? months : 12;
-        info.medianK = (minK + maxK) / 2.0;
-        info.annualTotal = Math.round(info.medianK * 1000 * info.months);
-        return info;
-    }
-
     /** KPI 指标 */
     public static class Kpi {
         public long total;
@@ -295,14 +242,11 @@ public class ZhilianService {
         public long pending;
         public long filtered; // 智联暂不区分，置0或来源于 delivery_status
         public long failed;   // 智暂不区分，置0或来源于 delivery_status
-        public Double avgMonthlyK; // 平均中位数K
+        public Double avgMonthlyK; // 月薪中点均值 K
     }
 
     /** 通用 name-value 项 */
     public static class NameValue { public String name; public long value; public NameValue(){} public NameValue(String n,long v){name=n;value=v;} }
-    /** 薪资桶 */
-    public static class BucketValue { public String bucket; public long value; public BucketValue(){} public BucketValue(String b,long v){bucket=b;value=v;} }
-
     /** 图表集合 */
     public static class Charts {
         public List<NameValue> byStatus;
@@ -310,7 +254,7 @@ public class ZhilianService {
         public List<NameValue> byCompany;
         public List<NameValue> byExperience;
         public List<NameValue> byDegree;
-        public List<BucketValue> salaryBuckets;
+        public List<AnalyticsSalary.Bucket> salaryBuckets;
         public List<NameValue> dailyTrend; // date 作为 name
     }
 
@@ -340,22 +284,11 @@ public class ZhilianService {
                     .or().like("job_title", kw));
         }
 
-        wrapper.orderByDesc("create_time");
+        wrapper.orderByDesc("create_time", "id");
         List<ZhilianJobDataEntity> all = zhilianJobDataMapper.selectList(wrapper);
 
-        List<ZhilianJobDataEntity> filtered = new ArrayList<>();
-        for (ZhilianJobDataEntity e : all) {
-            if (minK == null && maxK == null) {
-                filtered.add(e);
-            } else {
-                SalaryInfo info = parseSalary(e.getSalary());
-                if (info == null || info.medianK == null) continue;
-                boolean ok = true;
-                if (minK != null) ok = ok && (info.medianK >= minK);
-                if (maxK != null) ok = ok && (info.medianK <= maxK);
-                if (ok) filtered.add(e);
-            }
-        }
+        var filtered = AnalyticsSalary.matching(all, ZhilianJobDataEntity::getSalary, minK, maxK);
+        var salary = AnalyticsSalary.summarize(filtered, ZhilianJobDataEntity::getSalary);
 
         Kpi kpi = new Kpi();
         kpi.total = filtered.size();
@@ -363,15 +296,7 @@ public class ZhilianService {
         kpi.pending = filtered.stream().filter(e -> "未投递".equals(nullSafe(e.getDeliveryStatus()))).count();
         kpi.filtered = filtered.stream().filter(e -> "已过滤".equals(nullSafe(e.getDeliveryStatus()))).count();
         kpi.failed = filtered.stream().filter(e -> "投递失败".equals(nullSafe(e.getDeliveryStatus()))).count();
-        {
-            List<Double> medians = new ArrayList<>();
-            for (ZhilianJobDataEntity e : filtered) {
-                SalaryInfo info = parseSalary(e.getSalary());
-                if (info == null || info.medianK == null) continue;
-                medians.add(info.medianK);
-            }
-            kpi.avgMonthlyK = medians.isEmpty() ? null : medians.stream().mapToDouble(d -> d).average().orElse(0.0);
-        }
+        kpi.avgMonthlyK = salary.average();
 
         Charts charts = new Charts();
         charts.byStatus = new ArrayList<>();
@@ -379,7 +304,6 @@ public class ZhilianService {
         charts.byCompany = new ArrayList<>();
         charts.byExperience = new ArrayList<>();
         charts.byDegree = new ArrayList<>();
-        charts.salaryBuckets = new ArrayList<>();
         charts.dailyTrend = new ArrayList<>();
 
         Map<String, Long> byStatus = filtered.stream()
@@ -413,31 +337,7 @@ public class ZhilianService {
         byDay.entrySet().stream().sorted(Map.Entry.comparingByKey())
                 .forEach(en -> charts.dailyTrend.add(new NameValue(en.getKey(), en.getValue())));
 
-        // 薪资桶
-        long b0_10=0,b10_15=0,b15_20=0,b20_top=0,b_ge_top=0;
-        double maxMedian = 0.0;
-        List<Double> medians = new ArrayList<>();
-        for (ZhilianJobDataEntity e : filtered) {
-            SalaryInfo info = parseSalary(e.getSalary());
-            if (info == null || info.medianK == null) continue;
-            double m = info.medianK;
-            medians.add(m);
-            if (m > maxMedian) maxMedian = m;
-        }
-        int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5;
-        if (topEdge <= 20) topEdge = 25;
-        for (double m : medians) {
-            if (m < 10) b0_10++;
-            else if (m < 15) b10_15++;
-            else if (m < 20) b15_20++;
-            else if (m < topEdge) b20_top++;
-            else b_ge_top++;
-        }
-        charts.salaryBuckets.add(new BucketValue("0-10K", b0_10));
-        charts.salaryBuckets.add(new BucketValue("10-15K", b10_15));
-        charts.salaryBuckets.add(new BucketValue("15-20K", b15_20));
-        charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
-        charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
+        charts.salaryBuckets = salary.buckets();
 
         StatsResponse resp = new StatsResponse();
         resp.kpi = kpi;
@@ -445,7 +345,7 @@ public class ZhilianService {
         return resp;
     }
 
-    /** 列表查询（分页 + 筛选 + 关键词 + 薪资区间基于中位数K） */
+    /** 列表查询（分页 + 筛选 + 关键词 + 薪资区间按月薪中点 K） */
     public PagedResult listZhilianJobs(
             List<String> statuses,
             String location,
@@ -474,23 +374,10 @@ public class ZhilianService {
                     .or().like("job_title", kw));
         }
 
-        wrapper.orderByDesc("create_time");
+        wrapper.orderByDesc("create_time", "id");
         List<ZhilianJobDataEntity> all = zhilianJobDataMapper.selectList(wrapper);
 
-        List<ZhilianJobDataEntity> filtered = new ArrayList<>();
-        for (ZhilianJobDataEntity e : all) {
-            if (minK == null && maxK == null) {
-                filtered.add(e);
-            } else {
-                SalaryInfo info = parseSalary(e.getSalary());
-                if (info == null || info.medianK == null) continue;
-                boolean ok = true;
-                if (minK != null) ok = ok && (info.medianK >= minK);
-                if (maxK != null) ok = ok && (info.medianK <= maxK);
-                if (ok) filtered.add(e);
-            }
-        }
-
+        var filtered = AnalyticsSalary.matching(all, ZhilianJobDataEntity::getSalary, minK, maxK);
         int safePage = Math.max(1, page);
         int safeSize = Math.max(1, Math.min(size, 1000));
         int total = filtered.size();

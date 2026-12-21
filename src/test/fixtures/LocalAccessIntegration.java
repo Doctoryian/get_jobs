@@ -13,6 +13,8 @@ import com.getjobs.application.controller.HealthController;
 import com.getjobs.application.controller.JevReviewController;
 import com.getjobs.application.controller.NotificationController;
 import com.getjobs.application.controller.ResumeMatchController;
+import com.getjobs.application.service.ScheduledDeliveryService;
+import com.getjobs.worker.service.JobStartGate;
 import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.mapper.ConfigMapper;
 import com.getjobs.application.mapper.JobMatchCandidateMapper;
@@ -154,7 +156,7 @@ public class LocalAccessIntegration {
                     && cookie.contains("SameSite=Strict") && cookie.contains("Path=/api"), "successful grant with private session cookie");
             check(send(anonymous, base, CONFIG, "GET", null, null).statusCode() == 401, "grant is limited to the authorizing client");
             check(send(browser, secondary, CONFIG, "GET", null, null).statusCode() == 200, "same local application on the second port");
-            verifyCandidatePool(context.getBean(ResumeMatchService.class), browser, base);
+            verifyCandidatePool(context.getBean(ResumeMatchService.class), anonymous, browser, base);
 
             var blockedRead = send(browser, base, CONFIG, "GET", "https://outside.invalid", null);
             check(blockedRead.statusCode() == 403 && blockedRead.headers().firstValue("Access-Control-Allow-Origin").isEmpty(),
@@ -386,7 +388,7 @@ public class LocalAccessIntegration {
                 && SYNTHETIC_VALUE.equals(config.getConfigValue("AI_CUSTOM_API_KEY")), "disabled Jev cannot send; AI credentials untouched");
     }
 
-    private static void verifyCandidatePool(ResumeMatchService service, HttpClient browser, String base) throws Exception {
+    private static void verifyCandidatePool(ResumeMatchService service, HttpClient anonymous, HttpClient browser, String base) throws Exception {
         var row = new JobMatchCandidateEntity();
         row.setPlatform("zhilian");
         row.setCompanyName("示例公司");
@@ -411,6 +413,20 @@ public class LocalAccessIntegration {
                 "candidate data denied to unrelated origins");
         check(send(browser, base, "/api/match/candidates?size=301", "GET", null, null).statusCode() == 400,
                 "unbounded candidate page rejected");
+        String care = "/api/match/candidates/" + stored.getId() + "/care";
+        String update = JSON.writeValueAsString(Map.of("revision", 0, "archived", false, "commuteMinutes", 26,
+                "answers", Map.of("bonus", true)));
+        check(send(anonymous, base, care, "PUT", base, update).statusCode() == 401
+                && send(browser, base, care, "PUT", "https://outside.invalid", update).statusCode() == 403
+                && send(browser, base, care, "PUT", null, update).statusCode() == 403,
+                "care updates denied without session and trusted origin");
+        var edit = send(browser, base, care, "PUT", base, update);
+        check(edit.statusCode() == 200 && JSON.readTree(edit.body()).at("/care/revision").asInt() == 1
+                && send(browser, base, care, "PUT", base, update).statusCode() == 409, "local care write and stale editor conflict");
+        var saved = send(browser, base, "/api/match/candidates?lane=ACTED&prefer=rest,bonus&commuteMax=30&strict=true",
+                "GET", null, null);
+        check(saved.statusCode() == 200 && JSON.readTree(saved.body()).at("/items/0/care/matched").asInt() == 3
+                && !saved.body().contains(SYNTHETIC_VALUE), "authorized saved preferences are effective and do not disclose config");
     }
 
     private static void verifyUnifiedChannels(HttpClient browser, String base, ConfigService config) throws Exception {
@@ -633,7 +649,8 @@ public class LocalAccessIntegration {
 
         @Bean
         ResumeMatchController resumeMatchController(ResumeMatchService service) {
-            return new ResumeMatchController(service, null);
+            return new ResumeMatchController(service,
+                    new ScheduledDeliveryService(null, service, null, null, null, null, null, null, null, new JobStartGate()));
         }
 
         @Bean

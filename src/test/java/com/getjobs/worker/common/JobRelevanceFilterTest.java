@@ -112,6 +112,54 @@ class JobRelevanceFilterTest {
     }
 
     @Test
+    void neverInfersPerksFromCompanyNamesTeamActivitiesOrNegatedRequirements() {
+        var tags = JobRelevanceFilter.extractJobTags("双休五险一金集团", "远程运维工程师",
+                "不提供周末双休，不提供住房公积金，年度体检，不支持远程办公，无工作餐");
+        assertTrue(tags.benefitTags().isEmpty());
+        assertFalse(JobRelevanceFilter.extractJobTags("", "开发", "周末双休，但试用期单休")
+                .benefitTags().contains("双休"));
+        assertEquals(List.of("双休"), JobRelevanceFilter.extractJobTags("", "开发", "双休，非大小周").benefitTags());
+    }
+
+    @Test
+    void fieldNamesAreNotPerksAndOnlyExplicitValuesQualify() {
+        for (String text : List.of("双休：否；五险一金：无；工作餐：0元；远程办公：不提供",
+                "双休:看情况，五险一金:需确认，远程办公:另议", "双休=待确认；五险一金＝不缴纳",
+                "双休：是/否；公积金：未知；社保：待核实；餐补：0元/天", "双休：否 五险一金：没有",
+                "双休：是；双休：否；五险一金：否；补充医疗：待定")) {
+            assertTrue(JobRelevanceFilter.extractJobTags("", "分析师", text).benefitTags().isEmpty(), text);
+        }
+        assertEquals(List.of("双休", "五险一金", "工作餐/餐补"), JobRelevanceFilter.extractJobTags("", "分析师",
+                "福利：双休：是 五险一金：入职即缴；餐补：25元/天").benefitTags());
+        var facts = JobConditions.extract("", "", "", "五险一金：无；公积金：不缴纳；年假：0天；工作餐：无",
+                "SUMMARY", "双休、年假、住房公积金");
+        for (String key : List.of("insurance", "fund", "annual", "meals")) {
+            assertEquals("NO", facts.get(key).state(), key);
+        }
+        assertEquals("VERIFY", facts.get("rest").state());
+        assertEquals("AI", facts.get("rest").source());
+        var mixed = JobConditions.extract("", "", "", "公积金：足额缴纳；公积金：无；年终奖：0.0 个月工资",
+                "CARD", "");
+        assertEquals("CONFLICT", mixed.get("fund").state());
+        assertEquals("CONFLICT", mixed.get("fullFund").state());
+        assertEquals("NO", mixed.get("bonus").state());
+    }
+
+    @Test
+    void cardFieldsAndRecruiterDutiesDoNotQualifyAsPerks() {
+        assertTrue(JobRelevanceFilter.extractJobTags("双休五险一金集团", "社保专员",
+                "社保专员 10-12K 双休五险一金集团 负责社保公积金申报").benefitTags().isEmpty());
+        assertTrue(JobRelevanceFilter.extractJobTags("", "专员",
+                "不接受远程办公，不提供五险一金、年终奖和工作餐，不安排午休").benefitTags().isEmpty());
+        for (String metadata : List.of("行业：社会保险；招聘者：公积金专员",
+                "行业=社会保险；招聘者=公积金专员", "行业＝社会保险；招聘者＝公积金专员")) {
+            assertTrue(JobRelevanceFilter.extractJobTags("", "专员", metadata).benefitTags().isEmpty(), metadata);
+        }
+        assertEquals(List.of("双休", "五险一金"), JobRelevanceFilter.extractJobTags("示例", "社保专员",
+                "负责办理社保，福利：周末双休，入职缴纳五险一金").benefitTags());
+    }
+
+    @Test
     void extractsBenefitAndRedFlagTagsWithNegationHandling() {
         var good = JobRelevanceFilter.extractJobTags(
                 "迈瑞医疗",

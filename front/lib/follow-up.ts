@@ -1,5 +1,5 @@
 import {
-  ACTION_CHANNELS, FEEDBACK_KINDS, feedbackKey, isConfirmedManualApplication, isInactiveJobStage, manualActionKey,
+  ACTION_CHANNELS, FEEDBACK_KINDS, feedbackKey, isConfirmedManualApplication, isInactiveJobStage, manualActionKey, manualFollowUpCandidates,
   resolveManualAction, saveManualAction, saveManualReply, todayFollowUps, validFeedback, type Feedback, type Job, type ManualAction, type TodayFollowUpItem,
   type Workspace,
 } from './workspace.ts'
@@ -125,7 +125,11 @@ export function observedOutcomes(data: Pick<Workspace, 'jobs' | 'manualActions'>
     return map.get(id)!
   }
   const seen = new Set<string>()
+  const actions = new Map<string, ManualAction[]>()
   for (const row of data.manualActions ?? []) {
+    const history = actions.get(row.jobId)
+    if (history) history.push(row)
+    else actions.set(row.jobId, [row])
     if (!isConfirmedManualApplication(row)) continue
     const key = manualActionKey(row)
     if (seen.has(key)) continue
@@ -147,6 +151,13 @@ export function observedOutcomes(data: Pick<Workspace, 'jobs' | 'manualActions'>
       if (offer) entry.offers++
     }
   }
-  return { ...all, eligible: all.base, waiting, unknownVersion, missingJob, byChannel: [...channels.values()],
+  // 七日统计按次数；行动建议按岗位去重，只看最近投递。窗外收到的反馈也会结束提醒。
+  const checks = manualFollowUpCandidates(data.manualActions ?? [], data.jobs, today).filter(({ job, day }) => {
+    const history = actions.get(job.id) ?? []
+    return dayNumber(today) - dayNumber(day) >= 7 && !pendingTrace(job, history) &&
+      !history.some(row => row.result === 'review' || row.replyOn && row.replyOn >= day) &&
+      !job.messages?.some(message => message.day >= day)
+  })
+  return { ...all, eligible: all.base, waiting, unknownVersion, missingJob, checks, byChannel: [...channels.values()],
     byVersion: [...versions.values()], byDirection: [...directions.values()] }
 }

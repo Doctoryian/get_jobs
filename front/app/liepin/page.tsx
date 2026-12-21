@@ -297,7 +297,7 @@ export default function LiepinPage() {
           <CardContent>
             <div className="space-y-4">
               <p className="text-sm text-muted-foreground">请在浏览器标签页中登录 猎聘 平台，登录成功后系统会自动检测登录状态。</p>
-              <p className="text-sm text-muted-foreground">登录成功后，点击“开始投递”按钮启动自动投递任务。</p>
+              <p className="text-sm text-muted-foreground">登录后，可按已保存的规则重新找岗并投递，也可在候选预览中仅投递已选岗位。</p>
               <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
             </div>
           </CardContent>

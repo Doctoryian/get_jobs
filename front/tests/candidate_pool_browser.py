@@ -214,7 +214,7 @@ def check_selected_drafts(page, helpers, origin):
     button(page, "AI 诊断与话术").first.click()
     editor = page.get_by_label("编辑开场白")
     save = button(page, "保存话术")
-    deliver = button(page, "跨平台批量定向投递", False)
+    deliver = button(page, "仅投递已选岗位", False)
     select = page.locator('input[type="checkbox"].cursor-pointer')
     select.first.check()
     expect(deliver).to_be_enabled()
@@ -300,6 +300,63 @@ def check_selected_drafts(page, helpers, origin):
     helpers["assert_width"](page)
 
 
+def check_late_pool_refresh(page, helpers, origin):
+    """An old form may complete after the user has already changed platform."""
+    button = helpers["button"]
+    boss = {"id": 481, "companyName": "旧筛选", "jobName": "原平台岗位", "platform": "boss", "greetingDraft": "",
+            "deliveryReview": {"revision": "a" * 64, "message": "合成开场白"}, "score": 91, "delivered": 0,
+            "jobUrl": "https://www.zhipin.com/job_detail/481.html", "decision": "MATCH"}
+    current = dict(boss, id=482, companyName="新筛选", jobName="当前平台岗位", platform="liepin",
+                   jobUrl="https://www.liepin.com/job/482.shtml")
+    care = {"revision": 1, "conditions": {}, "answers": {}, "stale": False, "archived": False,
+            "matched": 0, "requested": 0, "commuteMinutes": None}
+
+    def candidates(route):
+        scope = parse_qs(urlsplit(route.request.url).query)["platform"][0]
+        assert route.request.method == "GET" and scope in ("boss", "liepin")
+        item = boss if scope == "boss" else current
+        route.fulfill(json={"success": True, "items": [dict(item, care=care)], "total": 1, "minScore": 70, "page": 1})
+
+    def save(route):
+        assert route.request.method in ("PUT", "POST")
+        if scenario == "conflict":
+            return route.fulfill(status=409, json={"success": False, "message": "原稿已更新"})
+        updated = dict(boss, care=care, greetingDraft="修改后", missingSkills="合成建议", interviewTips="合成追问")
+        return route.fulfill(json={"success": True, "data": updated})
+
+    page.route(origin + "/api/match/candidates?*", candidates)
+    page.route(origin + "/api/match/candidates/481/*", save)
+    for scenario in ("save", "conflict", "insights"):
+        page.goto(origin + "/candidates?platform=boss")
+        button(page, "AI 诊断与话术").click()
+        path = "/481/insights" if scenario == "insights" else "/481/greeting"
+        page.evaluate("""path => {
+            const read = window.fetch
+            window.fetch = (...args) => {
+                const response = read(...args)
+                if (!String(args[0]).endsWith(path)) return response
+                window.fetch = read
+                return new Promise(resolve => { window.releaseSave = () => resolve(response) })
+            }
+        }""", path)
+        with page.expect_response("**" + path):
+            if scenario == "insights":
+                button(page, "生成 AI 诊断").click()
+            else:
+                page.get_by_label("编辑开场白").fill("修改后")
+                button(page, "保存话术").click()
+        button(page, "猎聘").click()
+        expect(page.get_by_label("选择 新筛选 · 当前平台岗位")).to_be_visible()
+        with page.expect_response("**/api/match/candidates?*") as refreshed:
+            page.evaluate("() => window.releaseSave()")
+        query = parse_qs(urlsplit(refreshed.value.url).query)
+        assert query["platform"] == ["liepin"], (scenario, query)
+        expect(button(page, "猎聘")).to_have_attribute("aria-pressed", "true")
+        expect(page.get_by_label("选择 旧筛选 · 原平台岗位")).to_have_count(0)
+        assert exported_row(page)["岗位"] == "当前平台岗位"
+    print("Late replies: success, conflict and diagnosis reread and export only the current filter")
+
+
 def check_current_policy(page, helpers, origin, pictures):
     """A crossed-out row cannot re-enter via all rows, select-all, or a dialog left open."""
     button = helpers["button"]
@@ -338,8 +395,8 @@ def check_current_policy(page, helpers, origin, pictures):
     csv_rows = list(csv.DictReader(StringIO(download(page, "CSV"))))
     assert [row["状态"] for row in csv_rows] == ["AI达标", "低于当前门槛", "AI达标"]
     expect(page.locator(".app-page-header h1")).to_have_text("候选岗位")
-    expect(button(page, "启动自动投递")).to_have_accessible_description(
-        "全平台自动投递会重新找岗，不按下方筛选或勾选执行。只投所选岗位请用「定向投递」。")
+    expect(button(page, "按规则重新找岗并投递")).to_have_accessible_description(
+        "全平台按已保存条件重新找岗，不按列表筛选执行。只投指定岗位，请先勾选。")
     for theme in ("dark", "light"):
         button(page, "切换深色主题" if theme == "dark" else "切换浅色主题").click()
         expect(page.locator("html")).to_have_class(theme)
@@ -353,7 +410,7 @@ def check_current_policy(page, helpers, origin, pictures):
     assert not submissions
     select_all = button(page, "全选本页达标待投", False)
     select_all.click()
-    deliver = button(page, "跨平台批量定向投递", False)
+    deliver = button(page, "仅投递已选岗位", False)
     expect(deliver).to_contain_text("(2)")
     page.locator("summary").filter(has_text="筛选策略与漏斗分析").click()
     # A focus refresh must not read the old policy while its replacement is pending.
@@ -404,7 +461,7 @@ def check_current_policy(page, helpers, origin, pictures):
     expect(page.get_by_text("低于当前门槛", exact=True)).to_have_count(1)
     expect(choose).to_have_count(2)
     button(page, "全选达标未投").click()
-    start = button(page, "精准投递已选", False)
+    start = button(page, "仅投递已选岗位", False)
     start.click()
     dialog = page.get_by_role("dialog", name="核对定向操作")
     expect(dialog).to_contain_text("评分参考：分析版")
@@ -551,24 +608,33 @@ def check_boss_review(page, helpers, origin):
     expect(button(page, "转入进度").last).to_be_disabled()
     expect(page.get_by_role("checkbox", name="选择 合成", exact=False)).to_have_count(1)
     page.get_by_role("checkbox", name="选择 合成", exact=False).check()
-    submit = button(page, "跨平台批量定向投递", False)
+    submit = button(page, "仅投递已选岗位", False)
     expect(submit).to_be_disabled()
-    expect(button(page, "启动自动投递")).to_be_disabled()
+    expect(button(page, "按规则重新找岗并投递")).to_have_count(0)
     expect(page.get_by_text("本批未启动：详情额度已用完，预计", exact=False)).to_be_visible()
     helpers["assert_width"](page)
     quota.update(cardQuotaError="BOSS 详情额度记录异常，请先核实本机记录", cardRetryAt=0)
     button(page, "刷新岗位和额度").click()
     expect(page.get_by_text("本批未启动：BOSS 详情额度记录异常", exact=False)).to_be_visible()
     expect(submit).to_be_disabled()
-    expect(button(page, "启动自动投递")).to_be_disabled()
+    expect(button(page, "按规则重新找岗并投递")).to_have_count(0)
     del quota["cardQuotaError"]
     quota.update(remainingCardClicks=3, cardRetryAt=None)
     button(page, "刷新岗位和额度").click()
     expect(submit).to_be_enabled()
+    expect(button(page, "按规则重新找岗并投递")).to_have_count(0)
+    button(page, "查看已选与核对条件", False).click()
+    expect(page.locator("#selection-actions")).to_be_focused()
+    submit.click()
+    review_dialog = page.get_by_role("dialog", name="核对定向操作")
+    expect(review_dialog).to_contain_text("BOSS 沟通 1 · 最多占用 1 次共享额度")
+    button(review_dialog, "返回列表").click()
+    button(page, "取消勾选").click()
     prompts = []
     page.once("dialog", lambda dialog: (prompts.append(dialog.message), dialog.dismiss()))
-    button(page, "启动自动投递").click()
+    button(page, "按规则重新找岗并投递").click()
     assert len(prompts) == 1 and "BOSS直聘" in prompts[0] and "不按下方筛选或勾选" in prompts[0]
+    page.get_by_role("checkbox", name="选择 合成", exact=False).check()
     expect(submit).to_be_enabled()
     page.route(origin + "/api/risk/status", lambda route: route.fulfill(status=503, json={}), times=1)
     button(page, "刷新岗位和额度").click()
@@ -622,7 +688,7 @@ def check_boss_review(page, helpers, origin):
     expect(page.get_by_role("checkbox", name="选择 合成", exact=False)).to_have_count(0)
     assert calls == ["status", "preview", "preview", "review", "status", "preview", "review"]
     page.once("dialog", lambda dialog: (prompts.append(dialog.message), dialog.dismiss()))
-    button(page, "启动自动投递").click()
+    button(page, "按规则重新找岗并投递").click()
     assert len(prompts) == 2 and all(label in prompts[-1] for label in ("BOSS直聘", "猎聘", "前程无忧", "智联招聘"))
 
 
@@ -687,10 +753,13 @@ def check_delivery_recovery(page, helpers, origin):
                "startedAt": "2026-12-20T13:05:00"}
     state = {"enabled": False, "platforms": ["liepin"], "timesText": "09:30", "dailyLimit": 5,
              "mode": "deliver", "weekdaysOnly": True, "todayDeliveredCount": 2, "deliverySlots": 0,
+             "actionUsage": {"bossFirst": 0, "bossRepeat": 0, "liepinChat": 0, "application": 2, "unclassified": 0},
+             "hourlyRemaining": 12, "perRunLimit": 15,
              "deliveryBlockedReason": "上次操作待核实", "previewBlockedReason": None,
              "busy": False, "running": False, "scheduleRevision": "saved-a", "pendingDelivery": pending}
     writes = []
     prompts = []
+    cleared = set()
     running = False
     page.add_init_script("""window.EventSource = class extends EventTarget {
         constructor() {
@@ -704,6 +773,23 @@ def check_delivery_recovery(page, helpers, origin):
     def reply(route):
         req = route.request
         path = urlsplit(req.url).path
+        if path == "/api/match/candidates":
+            query = parse_qs(urlsplit(req.url).query)
+            scope = query.get("platform", ["all"])[0]
+            if scope in {"boss", "liepin", "51job", "zhilian"}:
+                if req.method == "DELETE":
+                    assert scope not in cleared
+                    cleared.add(scope)
+                    return route.fulfill(json={"success": True, "removed": 1})
+                assert req.method == "GET"
+                items = [{"id": 611, "platform": scope, "companyName": "合成已操作公司", "jobName": "保留的历史岗位",
+                          "delivered": 1, "decision": "MATCH", "score": 82}]
+                if scope not in cleared:
+                    items.append({"id": 612, "platform": scope, "companyName": "合成未操作公司", "jobName": "待清空岗位",
+                                  "delivered": 0, "decision": "SKIP_AI", "score": 30})
+                if "decision" in query:
+                    items = []
+                return route.fulfill(json={"success": True, "minScore": 70, "items": items, "total": len(items)})
         if req.method == "GET":
             if path == "/api/match/schedule":
                 return route.fulfill(json={"success": True, "data": state})
@@ -742,11 +828,15 @@ def check_delivery_recovery(page, helpers, origin):
     page.route(origin + "/api/**", reply)
     page.goto(origin + "/candidates")
     release = button(page, "我已逐项核实，解除暂停")
-    auto = button(page, "启动自动投递")
+    auto = button(page, "按规则重新找岗并投递")
     expect(release).to_be_visible()
     expect(auto).to_be_disabled()
     expect(button(page, "清空当前池")).to_be_disabled()
     expect(button(page, "全平台抓岗预览")).to_be_enabled()
+    page.get_by_text("今日额度已用 2/5", exact=False).click()
+    expect(page.get_by_text("申请职位 2", exact=False)).to_be_visible()
+    expect(page.get_by_text("近一小时剩余 12 次", exact=False)).to_be_visible()
+    assert not writes
     for job_id in pending["candidateIds"]:
         expect(page.get_by_role("link", name=f"核对岗位 #{job_id}")).to_have_attribute(
             "href", f"/candidates?candidateId={job_id}")
@@ -780,7 +870,7 @@ def check_delivery_recovery(page, helpers, origin):
     for platform in ("boss", "liepin", "51job", "zhilian"):
         state.update(deliverySlots=0, pendingDelivery=pending)
         page.goto(f"{origin}/{platform}")
-        start = button(page, "开始自动投递" if platform == "boss" else "开始投递")
+        start = button(page, "按规则重新找岗并投递")
         expect(page.get_by_role("link", name="到候选岗位核实")).to_be_visible()
         expect(start).to_be_disabled()
         state.update(deliverySlots=3, pendingDelivery=None)
@@ -800,17 +890,32 @@ def check_delivery_recovery(page, helpers, origin):
         button(page, "刷新任务状态").click()
         expect(start).to_be_enabled()
         assert writes[count:] == [(f"/api/{platform}/start", {"confirmed": True})]
+        button(page, "勾选投递 · 查看候选" if platform == "boss" else "快速预览本平台候选", False).click()
+        pane = page.locator("#platform-selected")
+        button(pane, "全部记录").click()
+        expect(pane.get_by_text("待清空岗位", exact=True)).to_be_visible()
+        consent(False)
+        button(pane, "清空").click()
+        assert all(word in prompts[-1] for word in ("未操作", "归档", "核实", "已有操作", "保留"))
+        assert platform not in cleared
+        consent(True)
+        with page.expect_response(lambda r: r.request.method == "GET" and "/api/match/candidates?" in r.url):
+            button(pane, "清空").click()
+        assert platform in cleared
+        expect(page.get_by_text("1 条未操作", exact=False)).to_be_visible()
+        expect(pane.get_by_text("待清空岗位", exact=True)).to_have_count(0)
+        expect(pane.get_by_text("保留的历史岗位", exact=True)).to_be_visible()
     running = True
     state.update(busy=True)
     page.goto(origin + "/liepin")
     stop = button(page, "停止投递")
     stop.click()
     expect(page.get_by_text("已请求停止", exact=False)).to_be_visible()
-    expect(button(page, "开始投递")).to_have_count(0)
+    expect(button(page, "按规则重新找岗并投递")).to_have_count(0)
     running = False
     state.update(busy=False)
     button(page, "刷新任务状态").click()
-    expect(button(page, "开始投递")).to_be_enabled()
+    expect(button(page, "按规则重新找岗并投递")).to_be_enabled()
 
     page.goto(origin + "/#channels")
     panel = page.get_by_role("region", name="定时任务", exact=True)
@@ -891,7 +996,7 @@ def check_platform_status(page, helpers, origin):
         page.goto(f"{origin}/{platform}")
         keywords = page.get_by_placeholder("如：Java, 后端, Spring") if platform == "zhilian" else page.locator("#keywords")
         expect(keywords).to_have_value("数据, 报表")
-        start = button(page, "开始自动投递" if platform == "boss" else "开始投递")
+        start = button(page, "按规则重新找岗并投递")
         expect(start).to_be_visible()
         keywords.fill("未保存的筛选")
         if platform == "boss":
@@ -920,6 +1025,135 @@ def check_platform_status(page, helpers, origin):
             trigger = button(page, "合成行业")
             expect(trigger).to_be_focused()
             expect(trigger).to_have_attribute("aria-expanded", "false")
+
+
+def check_preferences(page, helpers, origin, pictures):
+    button = helpers["button"]
+    care = {"revision": 0, "answers": {}, "archived": False, "stale": False, "commuteMinutes": None,
+            "conditions": {"rest": {"source": "SUMMARY", "state": "YES", "evidence": "周末双休"},
+                           "bonus": {"source": "AI", "state": "VERIFY", "evidence": "仅在匹配说明中出现，待核实"},
+                           "fund": {"source": "SUMMARY", "state": "NO", "evidence": "公积金：不缴纳"},
+                           "lunch": {"source": "SUMMARY", "state": "VERIFY", "evidence": "午休：看情况"},
+                           "annual": {"source": "SUMMARY", "state": "NO", "evidence": "年假：0天"},
+                           "remote": {"source": "MIXED", "state": "CONFLICT", "evidence": "远程办公：是 / 远程办公：否"},
+                           "month14": {"source": "SALARY", "state": "YES", "evidence": "15-20K·14薪"}}}
+    row = {"id": 993, "companyName": "星云合成", "jobName": "运营分析师", "platform": "liepin", "salary": "15-20K·14薪",
+           "jobUrl": "https://www.liepin.com/job/993.shtml", "jdSummary": "周末双休", "score": 85, "decision": "MATCH",
+           "benefitTags": "旧年终奖,房补,住房公积金,年假,午休,可远程办公", "delivered": 0, "deliveryReview": {"revision": "c" * 64}}
+    searches, writes = [], []
+
+    def query(route):
+        params = parse_qs(urlsplit(route.request.url).query)
+        searches.append(params)
+        lane = params["lane"][0]
+        matched = 1 if "prefer" in params else 0
+        requested = 3 if "prefer" in params else 0
+        if "prefer" in params and care["commuteMinutes"] is not None:
+            matched += 1
+        visible = lane == "ALL" or lane == ("ARCHIVED" if care["archived"] else "READY")
+        items = [dict(row, care=dict(care, requested=requested, matched=matched))] if visible else []
+        route.fulfill(json={"success": True, "items": items, "page": 1, "total": len(items), "minScore": 70})
+
+    def save(route):
+        assert route.request.method == "PUT"
+        body = route.request.post_data_json
+        writes.append(body)
+        if len(writes) == 1:
+            return route.fulfill(status=409, json={"success": False})
+        assert body["revision"] == care["revision"]
+        care.update(body)
+        if body["answers"].get("bonus") is False:
+            care["conditions"]["bonus"] = {"source": "USER", "state": "NO", "evidence": "本人已排除"}
+        care["revision"] += 1
+        route.fulfill(json={"success": True, "care": care})
+
+    page.route(origin + "/api/match/candidates?*", query)
+    page.route(origin + "/api/match/candidates/993/care", save)
+    page.set_viewport_size({"width": 1440, "height": 960})
+    page.goto(origin + "/candidates")
+    lanes = page.get_by_role("group", name="岗位去向")
+    expect(button(lanes, "可核对投递")).to_have_attribute("aria-pressed", "true")
+    expect(page.get_by_label("选择 星云合成 · 运营分析师")).to_be_visible()
+    assert searches[-1]["lane"] == ["READY"]
+    button(page, "我在意的条件").click()
+    dialog = page.get_by_role("dialog")
+    button(dialog, "周末双休").click()
+    button(dialog, "年终奖").click()
+    dialog.get_by_label("单程通勤上限").fill("361")
+    expect(dialog.get_by_role("alert")).to_contain_text("0–360")
+    dialog.get_by_label("单程通勤上限").fill("35")
+    if pictures:
+        page.screenshot(path=pictures / "preferences.png", animations="disabled")
+    with page.expect_response("**/api/match/candidates?*"):
+        button(dialog, "应用 3 项条件").click()
+    expect(button(page, "符合 1/3", False)).to_be_visible()
+    page.reload()
+    expect(button(page, "符合 1/3", False)).to_be_visible()
+    assert searches[-1]["commuteMax"] == ["35"] and searches[-1]["prefer"] == ["rest,bonus"]
+    button(page, "符合 1/3", False).click()
+    expect(dialog.get_by_text("待核实 · 匹配说明")).to_be_visible()
+    expect(dialog.get_by_text("符合 · 平台摘要")).to_be_visible()
+    for status, raw in (("不符", "公积金：不缴纳"), ("不符", "年假：0天"),
+                        ("待核实", "午休：看情况"), ("说法不一", "远程办公：是 / 远程办公：否")):
+        expect(dialog.locator("p").filter(has_text=raw)).to_contain_text(status)
+    expect(button(dialog, "复制待核实问题")).to_be_visible()
+    dialog.get_by_label("我的单程通勤 · 分钟").fill("26")
+    dialog.get_by_label("核实年终奖").select_option("false")
+    if pictures:
+        page.screenshot(path=pictures / "conditions.png", animations="disabled")
+    dialog.get_by_label("手动归档此岗位", exact=False).check()
+    button(dialog, "保存并归档").click()
+    expect(dialog.get_by_role("alert")).to_contain_text("未覆盖")
+    assert writes[0] == {"revision": 0, "answers": {"bonus": False}, "archived": True, "commuteMinutes": 26}
+    expect(dialog.get_by_label("我的单程通勤 · 分钟")).to_have_value("26")
+    button(dialog, "保存并归档").click()
+    expect(button(page, "查看全部记录")).to_be_visible()
+    button(lanes, "已归档").click()
+    expect(button(page, "查看与恢复", False)).to_be_visible()
+    expect(page.get_by_label("选择 星云合成 · 运营分析师")).to_have_count(0)
+    assert exported_row(page)["福利标签"] == "周末双休、至少 14 薪"
+    markdown = download(page, "MD")
+    assert "周末双休、至少 14 薪" in markdown
+    assert not any(text in markdown for text in ("年终奖", "房补", "住房公积金", "年假", "午休", "可远程办公", "26 分钟"))
+    page.set_viewport_size({"width": 390, "height": 844})
+    button(page, "查看与恢复", False).click()
+    helpers["assert_width"](page)
+    assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+    dialog.get_by_label("手动归档此岗位", exact=False).uncheck()
+    button(dialog, "保存并恢复").click()
+    expect(button(page, "查看全部记录")).to_be_visible()
+    button(lanes, "可核对投递").click()
+    expect(page.get_by_label("选择 星云合成 · 运营分析师")).to_be_visible()
+    assert len(writes) == 3 and writes[-1]["revision"] == 1 and not writes[-1]["archived"]
+    button(page, "我在意的条件", False).click()
+    dialog.get_by_label("只看全部明确满足的岗位").check()
+    with page.expect_response("**/api/match/candidates?*"):
+        button(dialog, "应用 3 项条件").click()
+    assert searches[-1]["strict"] == ["true"]
+    page.goto(origin + "/candidates?candidateId=993")
+    expect(page.get_by_text("正在核对候选 #993", exact=False)).to_be_visible()
+    expect(button(page, "核实岗位条件", False)).to_be_visible()
+    assert "prefer" not in searches[-1] and searches[-1]["lane"] == ["ALL"]
+    page.evaluate("localStorage.removeItem('getjob.candidate-preferences.v1')")
+    # 全量导出按钮只在超过 25 条时显示，不能用当前页冒充跨页结果。
+    def export_pages(route):
+        params = parse_qs(urlsplit(route.request.url).query)
+        assert route.request.method == "GET" and params["page"] == ["1"]
+        size = int(params["size"][0])
+        items = [dict(row, id=1001 + i, jobName=f"合成岗位 {i + 1}", care=dict(care, matched=0, requested=0))
+                 for i in range(min(size, 26))]
+        route.fulfill(json={"success": True, "page": 1, "minScore": 70, "items": items, "total": 26})
+
+    page.route(origin + "/api/match/candidates?*", export_pages)
+    page.goto(origin + "/candidates")
+    with page.expect_download() as file:
+        button(page, "导出全部 CSV").click()
+    exported = file.value.path().read_text(encoding="utf-8-sig")
+    records = list(csv.DictReader(StringIO(exported)))
+    assert len(records) == 26 and records[-1]["岗位"] == "合成岗位 26"
+    assert all(record["福利标签"] == "周末双休、至少 14 薪" for record in records)
+    assert not any(text in exported for text in ("年终奖", "房补", "住房公积金", "年假", "午休", "可远程办公", "26 分钟"))
+    print("Conditions: preference persistence, evidence, export, minutes, conflict, archive, restore and direct links passed")
 
 
 def check_upgrades(page, helpers, origin, pictures):
@@ -983,7 +1217,7 @@ def check_upgrades(page, helpers, origin, pictures):
     expect(page.get_by_text("疑似重发 · 与更早的", exact=False)).to_be_visible()
     page.get_by_label("BOSS 预留投递复核", exact=False).select_option("3")
     expect(button(page, "BOSS直聘 抓岗预览")).to_be_disabled()
-    expect(button(page, "启动自动投递")).to_be_enabled()
+    expect(button(page, "按规则重新找岗并投递")).to_be_enabled()
     expect(page.get_by_text("预览最多再用 0 次", exact=False)).to_be_visible()
     helpers["assert_width"](page)
     if pictures:
@@ -1272,6 +1506,10 @@ def main():
             checks.on("pageerror", lambda error: errors.append(str(error)))
             check_selected_drafts(checks, helpers, origin)
             checks.close()
+            late = context.new_page()
+            late.on("pageerror", lambda error: errors.append(str(error)))
+            check_late_pool_refresh(late, helpers, origin)
+            late.close()
             policy = context.new_page()
             policy.on("pageerror", lambda error: errors.append(str(error)))
             check_current_policy(policy, helpers, origin, args.screenshots)
@@ -1289,6 +1527,10 @@ def main():
             delivery.on("pageerror", lambda error: errors.append(str(error)))
             check_delivery_recovery(delivery, helpers, origin)
             delivery.close()
+            care = context.new_page()
+            care.on("pageerror", lambda error: errors.append(str(error)))
+            check_preferences(care, helpers, origin, args.screenshots)
+            care.close()
             check_platform_status(page, helpers, origin)
             assert not blocked and not errors, (blocked, errors)
             browser.close()

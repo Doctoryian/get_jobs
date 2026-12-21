@@ -63,6 +63,7 @@ public class BossJobService extends ManagedJobService {
             if (run.getAsBoolean()) return 0;
             interruption = startBlock(scanOnly);
             if (interruption == null && candidates != null) interruption = resumeMatchService.deliveryBlock(candidates.size());
+            if (interruption == null && candidates != null) interruption = resumeMatchService.bossSelectionBlock(candidates.size());
             if (interruption != null) return 0;
             callback.accept(JobProgressMessage.info(PLATFORM, "检查浏览器状态..."));
             playwrightManager.ensureReady();
@@ -93,6 +94,7 @@ public class BossJobService extends ManagedJobService {
             count = onBrowser(run, () -> {
                 String blocked = startBlock(scanOnly);
                 if (blocked == null && candidates != null) blocked = resumeMatchService.deliveryBlock(candidates.size());
+                if (blocked == null && candidates != null) blocked = resumeMatchService.bossSelectionBlock(candidates.size());
                 if (blocked != null) {
                     run.pause(blocked);
                     return 0;

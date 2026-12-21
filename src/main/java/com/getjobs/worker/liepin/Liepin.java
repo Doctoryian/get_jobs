@@ -779,7 +779,7 @@ public class Liepin implements StandardJobService.Worker {
                     info(String.format("[猎聘] 抓岗达标(%d分)：%s · %s", aiScore.score(), companyName, jobName));
                     continue;
                 }
-                if (candidate == null || candidate.getId() == null || Integer.valueOf(1).equals(candidate.getDelivered())) continue;
+                if (candidate == null || candidate.getId() == null || candidate.isArchivedForDelivery() || Integer.valueOf(1).equals(candidate.getDelivered())) continue;
                 com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(
                         com.getjobs.worker.common.HumanBehaviorPacer.sampleHumanDelayMillis(280L, 760L), this::shouldStop);
                 Locator chat = button;

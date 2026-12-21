@@ -266,58 +266,16 @@ public class LiepinService {
 
     // ==================== 分析与列表（参考 BossService） ====================
 
-    public static class SalaryInfo {
-        public Integer minK;
-        public Integer maxK;
-        public Integer months;
-        public Double medianK;
-        public Long annualTotal;
-    }
-
-    /** 解析薪资文本为区间与中位数K（支持“面议”“X-Yk·N薪”等） */
-    public static SalaryInfo parseSalary(String salaryText) {
-        if (salaryText == null) return null;
-        String s = salaryText.trim();
-        if (s.isEmpty()) return null;
-        if (s.contains("面议")) return null;
-
-        Integer months = null;
-        java.util.regex.Matcher mMonths = java.util.regex.Pattern.compile("([0-9]{1,2})[\u00B7\u00D7xX*]?(?:薪|月)").matcher(s);
-        if (mMonths.find()) {
-            try { months = Integer.parseInt(mMonths.group(1)); } catch (Exception ignored) {}
-        }
-
-        String cleaned = s.replaceAll("[·\u00B7\u00D7xX*].*$", "").trim();
-        Integer minK = null, maxK = null;
-        java.util.regex.Matcher mRange = java.util.regex.Pattern.compile("(\\d+)[Kk]?\\s*[-~–—]\\s*(\\d+)[Kk]").matcher(cleaned);
-        java.util.regex.Matcher mSingle = java.util.regex.Pattern.compile("^(\\d+)[Kk]$").matcher(cleaned);
-        if (mRange.find()) {
-            try { minK = Integer.parseInt(mRange.group(1)); maxK = Integer.parseInt(mRange.group(2)); } catch (Exception ignored) {}
-        } else if (mSingle.find()) {
-            try { minK = Integer.parseInt(mSingle.group(1)); maxK = minK; } catch (Exception ignored) {}
-        }
-
-        if (minK == null || maxK == null) return null;
-        SalaryInfo info = new SalaryInfo();
-        info.minK = minK;
-        info.maxK = maxK;
-        info.months = months != null ? months : 12;
-        info.medianK = (minK + maxK) / 2.0;
-        info.annualTotal = Math.round(info.medianK * 1000 * info.months);
-        return info;
-    }
-
     public static class Kpi {
         public long total;
         public long delivered;
         public long pending;
         public long filtered; // 猎聘暂无，置0
         public long failed;   // 猎聘暂无，置0
-        public Double avgMonthlyK; // 平均中位数K
+        public Double avgMonthlyK; // 月薪中点均值 K
     }
 
     public static class NameValue { public String name; public long value; public NameValue(){} public NameValue(String n,long v){name=n;value=v;} }
-    public static class BucketValue { public String bucket; public long value; public BucketValue(){} public BucketValue(String b,long v){bucket=b;value=v;} }
 
     public static class Charts {
         public List<NameValue> byStatus;
@@ -326,7 +284,7 @@ public class LiepinService {
         public List<NameValue> byCompany;
         public List<NameValue> byExperience;
         public List<NameValue> byDegree;
-        public List<BucketValue> salaryBuckets;
+        public List<AnalyticsSalary.Bucket> salaryBuckets;
         public List<NameValue> dailyTrend;
         public List<NameValue> hrActivity;
     }
@@ -366,7 +324,6 @@ public class LiepinService {
         charts.byCompany = new ArrayList<>();
         charts.byExperience = new ArrayList<>();
         charts.byDegree = new ArrayList<>();
-        charts.salaryBuckets = new ArrayList<>();
         charts.dailyTrend = new ArrayList<>();
         charts.hrActivity = new ArrayList<>();
 
@@ -398,30 +355,11 @@ public class LiepinService {
                         .or().like("hr_name", kw));
             }
 
-            wrapper.orderByDesc("create_time");
+            wrapper.orderByDesc("create_time", "job_id");
             List<LiepinEntity> all = liepinMapper.selectList(wrapper);
 
-            // 薪资区间过滤（按中位数K）
-            List<LiepinEntity> filtered = new ArrayList<>();
-            double sumMedian = 0.0; long countMedian = 0;
-            for (LiepinEntity e : all) {
-                SalaryInfo info = parseSalary(e.getJobSalaryText());
-                boolean passSalary;
-                if (minK == null && maxK == null) passSalary = true;
-                else {
-                    if (info == null || info.medianK == null) passSalary = false;
-                    else {
-                        boolean ok = true;
-                        if (minK != null) ok = ok && (info.medianK >= minK);
-                        if (maxK != null) ok = ok && (info.medianK <= maxK);
-                        passSalary = ok;
-                    }
-                }
-                if (passSalary) {
-                    filtered.add(e);
-                    if (info != null && info.medianK != null) { sumMedian += info.medianK; countMedian++; }
-                }
-            }
+            var filtered = AnalyticsSalary.matching(all, LiepinEntity::getJobSalaryText, minK, maxK);
+            var salary = AnalyticsSalary.summarize(filtered, LiepinEntity::getJobSalaryText);
 
             // KPI
             resp.kpi.total = filtered.size();
@@ -429,7 +367,7 @@ public class LiepinService {
             resp.kpi.pending = filtered.stream().filter(e -> e.getDelivered() == null || Objects.equals(e.getDelivered(), 0)).count();
             resp.kpi.filtered = 0;
             resp.kpi.failed = 0;
-            resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
+            resp.kpi.avgMonthlyK = salary.average();
 
             // Charts 聚合
             Map<String, Long> byStatus = filtered.stream()
@@ -474,48 +412,16 @@ public class LiepinService {
                     .sorted(Map.Entry.comparingByKey())
                     .forEach(en -> charts.dailyTrend.add(new NameValue(en.getKey(), en.getValue())));
 
-            Map<String, Long> hrAct = filtered.stream()
-                    .filter(e -> e.getHrName() != null && !e.getHrName().trim().isEmpty())
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getHrName()), Collectors.counting()));
-            hrAct.forEach((k, v) -> charts.hrActivity.add(new NameValue(k, v)));
-
-            // 薪资桶
-            long b0_10=0,b10_15=0,b15_20=0,b20_top=0,b_ge_top=0;
-            double maxMedian = 0.0;
-            List<Double> medians = new ArrayList<>();
-            for (LiepinEntity e : filtered) {
-                SalaryInfo info = parseSalary(e.getJobSalaryText());
-                if (info == null || info.medianK == null) continue;
-                double m = info.medianK;
-                medians.add(m);
-                if (m > maxMedian) maxMedian = m;
-            }
-            int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5;
-            if (topEdge <= 20) topEdge = 25;
-            for (double m : medians) {
-                if (m < 10) b0_10++;
-                else if (m < 15) b10_15++;
-                else if (m < 20) b15_20++;
-                else if (m < topEdge) b20_top++;
-                else b_ge_top++;
-            }
-            charts.salaryBuckets.add(new BucketValue("0-10K", b0_10));
-            charts.salaryBuckets.add(new BucketValue("10-15K", b10_15));
-            charts.salaryBuckets.add(new BucketValue("15-20K", b15_20));
-            charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
-            charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
-
+            charts.salaryBuckets = salary.buckets();
             resp.charts = charts;
             return resp;
         } catch (Exception e) {
-            log.error("获取猎聘统计失败: {}", e.getMessage(), e);
-            resp.charts = charts;
-            return resp;
+            throw new IllegalStateException("无法读取猎聘投递统计", e);
         }
     }
 
     /**
-     * 列表查询（分页 + 筛选 + 关键词 + 薪资区间基于中位数K）
+     * 列表查询（分页 + 筛选 + 关键词 + 薪资区间按月薪中点 K）
      */
     public PagedResult listLiepinJobs(
             List<String> statuses,
@@ -555,23 +461,10 @@ public class LiepinService {
                     .or().like("hr_name", kw));
         }
 
-        wrapper.orderByDesc("create_time");
+        wrapper.orderByDesc("create_time", "job_id");
         List<LiepinEntity> all = liepinMapper.selectList(wrapper);
 
-        List<LiepinEntity> filtered = new ArrayList<>();
-        for (LiepinEntity e : all) {
-            if (minK == null && maxK == null) {
-                filtered.add(e);
-            } else {
-                SalaryInfo info = parseSalary(e.getJobSalaryText());
-                if (info == null || info.medianK == null) continue;
-                boolean ok = true;
-                if (minK != null) ok = ok && (info.medianK >= minK);
-                if (maxK != null) ok = ok && (info.medianK <= maxK);
-                if (ok) filtered.add(e);
-            }
-        }
-
+        var filtered = AnalyticsSalary.matching(all, LiepinEntity::getJobSalaryText, minK, maxK);
         int safePage = Math.max(1, page);
         int safeSize = Math.max(1, Math.min(size, 1000));
         int total = filtered.size();

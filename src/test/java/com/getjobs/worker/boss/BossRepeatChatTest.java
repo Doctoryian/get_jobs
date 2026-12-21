@@ -130,8 +130,10 @@ class BossRepeatChatTest {
         candidate.setDelivered("继续沟通".equals(text) ? 1 : 0);
         var pool = mock(ResumeMatchService.class);
         org.springframework.test.util.ReflectionTestUtils.setField(boss, "resumeMatchService", pool);
-        when(pool.reserveDelivery("boss", java.util.List.of(candidate)))
-                .thenReturn(new ResumeMatchService.DeliveryReservation("fixture", java.util.Map.of()));
+        boolean repeat = "继续沟通".equals(text);
+        var hold = new ResumeMatchService.DeliveryReservation("fixture", java.util.Map.of());
+        if (repeat) when(pool.reserveRepeatChat(java.util.List.of(candidate))).thenReturn(hold);
+        else when(pool.reserveDelivery("boss", java.util.List.of(candidate))).thenReturn(hold);
         when(pool.markCandidateAction(candidate)).thenReturn(true);
         var submission = Boss.class.getDeclaredMethod("resumeSubmission", String.class, Job.class, String.class,
                 JobMatchCandidateEntity.class);
@@ -147,7 +149,8 @@ class BossRepeatChatTest {
                  });
              })) {
             assertEquals(expected, submission.invoke(boss, "Java", job, null, candidate));
-            verify(pool, times(expected ? 1 : 0)).reserveDelivery("boss", java.util.List.of(candidate));
+            verify(pool, times(expected && !repeat ? 1 : 0)).reserveDelivery("boss", java.util.List.of(candidate));
+            verify(pool, times(expected && repeat ? 1 : 0)).reserveRepeatChat(java.util.List.of(candidate));
             verify(pool, times(expected ? 1 : 0)).finishDelivery("fixture");
             verify(pool, times(expected && !"继续沟通".equals(text) ? 1 : 0)).markCandidateAction(candidate);
             if (expected) playwright.verify(() -> PlaywrightUtil.sleep(1), atLeastOnce());
@@ -223,7 +226,9 @@ class BossRepeatChatTest {
         when(pool.findCandidateById(7L)).thenReturn(job);
         when(pool.isSelectionCurrent(job)).thenReturn(true, !"stale-before-chat".equals(scenario),
                 true, !"stale-before-send".equals(scenario));
-        when(pool.reserveDelivery("boss", java.util.List.of(job))).thenAnswer(inv -> {
+        if (repeat) when(pool.reserveRepeatChat(java.util.List.of(job)))
+                .thenReturn(new ResumeMatchService.DeliveryReservation("fixture", java.util.Map.of()));
+        else when(pool.reserveDelivery("boss", java.util.List.of(job))).thenAnswer(inv -> {
             if ("no-quota".equals(scenario)) throw new IllegalStateException("quota");
             return new ResumeMatchService.DeliveryReservation("fixture", java.util.Map.of());
         });
@@ -283,14 +288,16 @@ class BossRepeatChatTest {
             verify(navigator, times(entered ? 1 : 0)).open(any(), anyBoolean(), anyBoolean(), any(), anyLong());
             if (entered) {
                 var order = inOrder(pool, navigator);
-                order.verify(pool).reserveDelivery("boss", java.util.List.of(job));
+                if (repeat) order.verify(pool).reserveRepeatChat(java.util.List.of(job));
+                else order.verify(pool).reserveDelivery("boss", java.util.List.of(job));
                 order.verify(navigator).open(any(), anyBoolean(), anyBoolean(), any(), anyLong());
             }
             pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(eq(detail), eq(input), eq(message), any()),
                     times(clicked || afterOpen ? 1 : 0));
         }
         verify(send, times(clicked || "send-timeout".equals(scenario) ? 1 : 0)).click();
-        verify(pool, times(reserved ? 1 : 0)).reserveDelivery("boss", java.util.List.of(job));
+        verify(pool, times(reserved && !repeat ? 1 : 0)).reserveDelivery("boss", java.util.List.of(job));
+        verify(pool, times(reserved && repeat ? 1 : 0)).reserveRepeatChat(java.util.List.of(job));
         verify(pool, times(clicked && !"write-failed".equals(scenario) ? 1 : 0)).finishDelivery("fixture");
         verify(pool, never()).cancelBeforeClick(any());
         verify(pool, times(clicked ? 1 : 0)).markCandidateAction(job);

@@ -2,6 +2,9 @@ export interface DeliveryStatus {
   busy: boolean
   running: boolean
   deliverySlots: number
+  hourlyRemaining?: number
+  perRunLimit?: number
+  actionUsage?: { bossFirst: number; bossRepeat: number; liepinChat: number; application: number; unclassified: number }
   deliveryBlockedReason: string | null
   previewBlockedReason: string | null
   pendingDelivery?: { id: string; platform: string; candidateIds: number[]; startedAt: string } | null
@@ -24,6 +27,16 @@ export function isDeliveryStatus(data: unknown): data is DeliveryStatus {
     [state.previewBlockedReason, state.deliveryBlockedReason].some(v => v !== null && typeof v !== 'string') ||
     [state.lastRunAt, state.lastSummary, state.scheduleError,
       state.activeQueueLabel, state.scheduleRevision].some(v => v != null && typeof v !== 'string')) return false
+  if (state.hourlyRemaining !== undefined && (!Number.isSafeInteger(state.hourlyRemaining) ||
+    state.hourlyRemaining < state.deliverySlots)) return false
+  if (state.perRunLimit !== undefined && (!Number.isSafeInteger(state.perRunLimit) ||
+    state.perRunLimit < Math.max(1, state.deliverySlots))) return false
+  if (state.actionUsage !== undefined) {
+    const usage = state.actionUsage
+    if (!usage || state.todayDeliveredCount === null) return false
+    const counts = [usage.bossFirst, usage.bossRepeat, usage.liepinChat, usage.application, usage.unclassified]
+    if (counts.some(n => !Number.isSafeInteger(n) || n < 0) || counts.reduce((sum, n) => sum + n, 0) !== state.todayDeliveredCount) return false
+  }
   const p = state.pendingDelivery
   return p == null || (state.deliverySlots === 0 && typeof p.id === 'string' && !!p.id.trim() && typeof p.startedAt === 'string' &&
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(p.startedAt) &&
@@ -43,6 +56,20 @@ export function deliveryBlock(status?: DeliveryStatus | null, count = 1) {
   if (!Number.isSafeInteger(status.deliverySlots) || status.deliverySlots < 0) return '未能核实可用额度，请刷新'
   if (status.deliverySlots === 0) return '当前没有可用投递额度'
   return count > status.deliverySlots ? `本次最多可操作 ${status.deliverySlots} 个岗位，请减少勾选后重新核对` : ''
+}
+
+export function bossDetailBlock(count: number, quota?: { remainingCardClicks?: number; maxCardClicksPerRun?: number } | null) {
+  if (count === 0 || !quota || quota.remainingCardClicks == null) return ''
+  const left = Math.min(quota.remainingCardClicks, quota.maxCardClicksPerRun ?? quota.remainingCardClicks)
+  if (!Number.isSafeInteger(left) || left < 0) return '暂时无法核实 BOSS 详情额度，请刷新'
+  return count > left ? `本轮 BOSS 详情最多复核 ${left} 个岗位，请减少勾选` : ''
+}
+
+export function actionPreview(platforms: string[]) {
+  const boss = platforms.filter(p => p === 'boss').length
+  const liepin = platforms.filter(p => p === 'liepin').length
+  const apply = platforms.filter(p => p === 'zhilian' || p === '51job').length
+  return [boss && `BOSS 沟通 ${boss}`, liepin && `猎聘沟通 ${liepin}`, apply && `申请职位 ${apply}`].filter(Boolean).join(' · ')
 }
 
 export interface ScheduleFields {

@@ -533,7 +533,7 @@ function summarizeResumeOutcomes(rows: readonly ManualAction[], jobs: readonly J
   return { unlinked, versions }
 }
 
-function manualFollowUpCandidates(records: readonly ManualAction[], jobs: readonly Job[], today: string) {
+export function manualFollowUpCandidates(records: readonly ManualAction[], jobs: readonly Job[], today: string) {
   const latest = new Map<string, { day: string; channels: Set<ActionChannel> }>()
   for (const row of records) {
     if (!isConfirmedManualApplication(row) || row.day > today) continue

@@ -216,30 +216,25 @@ public final class JobRelevanceFilter {
         Set<String> benefits = new LinkedHashSet<>();
         Set<String> redFlags = new LinkedHashSet<>();
 
-        // 福利标签（先排除明确否定表达）
-        if ((lower.contains("双休") || lower.contains("周末双休") || lower.contains("做五休二") || lower.contains("五天八小时"))
-                && !lower.contains("非双休") && !lower.contains("无双休") && !lower.contains("不是双休")) {
-            benefits.add("双休");
+        var facts = JobConditions.extract(null, jobTitle, company, jdText, "CARD", null);
+        String description = (JobConditions.withoutCompany(jobTitle, company) + "\n"
+                + JobConditions.withoutCompany(jdText, company)).toLowerCase(Locale.ROOT);
+        if (JobConditions.yes(facts, "rest")) benefits.add("双休");
+        if (JobConditions.yes(facts, "fund") && JobConditions.yes(facts, "insurance")) {
+            for (String label : List.of("七险二金", "六险二金", "六险一金", "五险一金")) {
+                if (description.contains(label)) {
+                    benefits.add(label);
+                    break;
+                }
+            }
         }
-        if ((lower.contains("六险一金") || lower.contains("六险二金") || lower.contains("七险二金"))
-                && !lower.contains("无六险")) {
-            benefits.add("六险一金");
-        } else if ((lower.contains("五险一金") || lower.contains("全额公积金") || lower.contains("足额公积金"))
-                && !lower.contains("无五险一金") && !lower.contains("不交公积金")) {
-            benefits.add("五险一金");
-        }
-        if (lower.contains("弹性工作") || lower.contains("弹性打卡") || lower.contains("不打卡") || lower.contains("弹性上下班")) {
+        if ((description.contains("弹性工作") || description.contains("弹性打卡") || description.contains("不打卡")
+                || description.contains("弹性上下班")) && !description.contains("非弹性") && !description.contains("不支持弹性")) {
             benefits.add("弹性工作");
         }
-        if (lower.contains("补充医疗") || lower.contains("商业保险") || lower.contains("年度体检")) {
-            benefits.add("补充医疗");
-        }
-        if (lower.contains("餐补") || lower.contains("房补") || lower.contains("住房补贴") || lower.contains("免费三餐") || lower.contains("包吃")) {
-            benefits.add("餐补/房补");
-        }
-        if (lower.contains("远程办公") || lower.contains("混合办公") || lower.contains("居家办公") || lower.contains("wfh")) {
-            benefits.add("远程/混合");
-        }
+        if (JobConditions.yes(facts, "medical")) benefits.add("补充医疗");
+        if (JobConditions.yes(facts, "meals")) benefits.add("工作餐/餐补");
+        if (JobConditions.yes(facts, "remote")) benefits.add("远程/混合办公");
 
         // 红旗风险标签（排除明确否定表达）
         if ((lower.contains("大小周") || lower.contains("隔周单休") || lower.contains("大周小周"))

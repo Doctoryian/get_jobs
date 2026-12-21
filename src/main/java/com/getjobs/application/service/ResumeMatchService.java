@@ -66,6 +66,7 @@ public class ResumeMatchService {
     public static final String KEY_TODAY_COUNT = "SCHEDULE_TODAY_COUNT";
 
     private static final String KEY_PENDING = "DELIVERY_PENDING_REVIEW";
+    private static final String KEY_ACTIONS = "DELIVERY_DAILY_ACTIONS";
 
     private static final long DEDUP_CACHE_TTL_MS = 10_000L;
     private static final int GREETING_LIMIT = 600;
@@ -151,6 +152,7 @@ public class ResumeMatchService {
             candidateMapper.createPostingIndex();
             candidateMapper.ensureRounds();
             candidateMapper.ensureObservations();
+            candidateMapper.ensureCare();
             candidateMapper.ensureRoundIndex();
             candidateMapper.ensureSimilarIndex();
             backfillMissingJobTags();
@@ -244,6 +246,18 @@ public class ResumeMatchService {
         return scanOnly ? null : bossDeliveryBlock();
     }
 
+    /** 定向批次要逐岗复核；不能在详情只够一部分时静默接受整批。 */
+    public String bossSelectionBlock(int requested) {
+        try {
+            var pace = getPacePresetEnum();
+            int left = Math.max(0, Math.min(pace.maxCardClicksPerRun,
+                    pace.maxCardClicksPerHour - accountRiskService.getHourlyCardClickCount()));
+            return requested > left ? "BOSS 详情复核最多还可查看 " + left + " 个岗位，请减少勾选" : null;
+        } catch (IllegalStateException invalid) {
+            return AccountRiskService.CARD_QUOTA_ERROR;
+        }
+    }
+
     public int previewReserve() {
         var value = configService.getConfigValue(KEY_PREVIEW_RESERVE);
         if (value == null || value.isBlank()) return 0;
@@ -268,7 +282,8 @@ public class ResumeMatchService {
         return accountRiskService.hasActiveAlert() ? "请先处理人工接管提醒" : null;
     }
 
-    record DeliveryBudget(int used, int dailyLimit, List<Long> events, int slots, String reason, PendingDelivery pending) {
+    record DeliveryBudget(int used, int dailyLimit, List<Long> events, int slots, String reason, PendingDelivery pending,
+                          int hourlyRemaining, int perRunLimit, Map<String, Integer> actionUsage) {
         String block(int requested) {
             if (reason != null) return reason;
             return requested > slots ? "本次最多可操作 " + slots + " 个岗位，请减少勾选后重新核对" : null;
@@ -289,7 +304,7 @@ public class ResumeMatchService {
         if (reason == null && day <= 0) reason = "今日投递额度已用完";
         if (reason == null && hour <= 0) reason = "最近一小时投递额度已用完";
         return new DeliveryBudget(used, limit, events, reason == null ? Math.min(Math.min(day, hour), preset.maxPerRun) : 0,
-                reason, pending);
+                reason, pending, Math.max(0, hour), preset.maxPerRun, actionUsage(now.toLocalDate().toString(), used));
     }
 
     synchronized DeliveryBudget deliveryBudget() {
@@ -380,13 +395,53 @@ public class ResumeMatchService {
         throw new IllegalStateException("待核实操作记录异常，请检查本机数据");
     }
 
-    /** 先在同一个事务提交日期、每日总数、滚动时间窗和待核实标记。持久化失败绝不点击。 */
+    // 分项只解释已占用的共享总额。升级前或损坏的分项记为未分类，不反推、不重置可用额度。
+    private Map<String, Integer> actionUsage(String day, int used) {
+        var empty = Map.of("bossFirst", 0, "bossRepeat", 0, "liepinChat", 0, "application", 0, "unclassified", used);
+        if (used == 0) return empty;
+        String raw = configService.getConfigValue(KEY_ACTIONS);
+        if (raw == null || raw.isBlank()) return empty;
+        try {
+            var data = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(raw);
+            if (!day.equals(data.path("date").textValue())) return empty;
+            var counts = new LinkedHashMap<String, Integer>();
+            long sum = 0;
+            for (var key : empty.keySet()) {
+                var value = data.path(key);
+                if (!value.isIntegralNumber() || !value.canConvertToInt() || value.intValue() < 0) return empty;
+                counts.put(key, value.intValue());
+                sum += value.intValue();
+            }
+            return sum == used ? counts : empty;
+        } catch (JsonProcessingException invalid) {
+            log.warn("今日操作分项无法读取，保留共享总额：{}", invalid.getClass().getSimpleName());
+            return empty;
+        }
+    }
+
+    private String encodeActions(String day, Map<String, Integer> counts) throws JsonProcessingException {
+        Map<String, Object> data = new LinkedHashMap<>(counts);
+        data.put("date", day);
+        return objectMapper.writeValueAsString(data);
+    }
+
     public synchronized DeliveryReservation reserveDelivery(String platform, List<JobMatchCandidateEntity> rows) {
+        return reserve(platform, rows, false);
+    }
+
+    public synchronized DeliveryReservation reserveRepeatChat(List<JobMatchCandidateEntity> rows) {
+        return reserve("boss", rows, true);
+    }
+
+    /** 共享总数、操作分项、滚动时间窗和待核实标记在同一事务写入。持久化失败绝不点击。 */
+    private DeliveryReservation reserve(String platform, List<JobMatchCandidateEntity> rows, boolean repeatChat) {
         if (platform == null || rows == null || rows.stream().anyMatch(row -> row == null || !platform.equals(row.getPlatform()))) {
             throw new IllegalArgumentException("无法核实操作岗位");
         }
         List<Long> ids = rows.stream().map(JobMatchCandidateEntity::getId).toList();
         if (!validDeliveryIds(platform, ids)) throw new IllegalArgumentException("操作岗位编号或数量无效");
+        if (candidateMapper.countHeld(ids) != 0) throw new IllegalStateException("岗位已归档或超过 30 天未观察，请重新核对");
         var now = java.time.ZonedDateTime.now();
         var budget = budget(now);
         String reason = budget.block(ids.size());
@@ -397,17 +452,27 @@ public class ResumeMatchService {
         var events = budget.events();
         String id = java.util.UUID.randomUUID().toString();
         var pending = new PendingDelivery(id, platform, ids, now.toLocalDateTime().withNano(0).toString());
-        Map<String, String> previous = Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used),
-                AccountRiskService.KEY_HOURLY_TIMESTAMPS, joinEvents(events), KEY_PENDING, "");
-        for (int i = 0; i < ids.size(); i++) events.add(timestamp);
+        String action = switch (platform) {
+            case "boss" -> repeatChat ? "bossRepeat" : "bossFirst";
+            case "liepin" -> "liepinChat";
+            case "51job", "zhilian" -> "application";
+            default -> throw new IllegalArgumentException("无法核实操作平台");
+        };
+        var updated = new LinkedHashMap<>(budget.actionUsage());
+        updated.merge(action, ids.size(), Integer::sum);
         try {
+            Map<String, String> previous = Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used),
+                    KEY_ACTIONS, encodeActions(day, budget.actionUsage()),
+                    AccountRiskService.KEY_HOURLY_TIMESTAMPS, joinEvents(events), KEY_PENDING, "");
+            for (int i = 0; i < ids.size(); i++) events.add(timestamp);
             saveUsage(Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used + ids.size()),
+                    KEY_ACTIONS, encodeActions(day, updated),
                     AccountRiskService.KEY_HOURLY_TIMESTAMPS, joinEvents(events),
                     KEY_PENDING, objectMapper.writeValueAsString(pending)));
+            return new DeliveryReservation(id, previous);
         } catch (JsonProcessingException invalid) {
             throw new IllegalStateException("无法记录待核实操作", invalid);
         }
-        return new DeliveryReservation(id, previous);
     }
 
     private static String joinEvents(List<Long> events) {
@@ -798,10 +863,11 @@ public class ResumeMatchService {
                 if (!acted) unscored++;
                 return;
             }
-            boolean pass = "MATCH".equals(row.getDecision());
+            boolean held = "MATCH_HELD".equals(row.getDecision());
+            boolean pass = held || "MATCH".equals(row.getDecision());
             if (pass) {
                 matched++;
-                if (!acted && row.getScore() >= minimum && row.getScore() <= 100) pending++;
+                if (!acted && !held && row.getScore() >= minimum && row.getScore() <= 100) pending++;
             } else if (!acted) {
                 intercepted++;
             }
@@ -844,7 +910,7 @@ public class ResumeMatchService {
             String keyword = safeStr(c.getKeyword());
             keywords.computeIfAbsent(keyword.isBlank() ? "未标记关键词" : keyword, k -> new Funnel()).add(c, minimum);
             if (Integer.valueOf(0).equals(c.getDelivered())) reasons.merge(c.getDecision(), 1, Integer::sum);
-            if ("MATCH".equals(c.getDecision())) matchSum += c.getScore();
+            if ("MATCH".equals(c.getDecision()) || "MATCH_HELD".equals(c.getDecision())) matchSum += c.getScore();
         }
         var totals = overall.summary();
         totals.put("matchPending", overall.pending);
@@ -992,7 +1058,7 @@ public class ResumeMatchService {
         var saved = findCandidateById(candidateId);
         if (saved == null) throw new OptimisticLockingFailureException("该岗位已移除，请刷新候选池");
         checkGreeting(saved, expectedGreeting);
-        if (bossService != null) bossService.attachBossFacts(List.of(saved));
+        CandidateCare.attach(candidateMapper, List.of(saved), CandidateView.DEFAULT);
         attachDeliveryReviews(List.of(saved), getMinScore());
         return saved;
     }
@@ -1211,6 +1277,7 @@ public class ResumeMatchService {
                 candidateMapper.updateById(existing);
             }
             CandidateRadar.record(candidateMapper, existing, false, beforeSalary, beforeJd);
+            existing.setArchivedForDelivery(candidateMapper.archived(existing.getId()));
             return existing;
         }
         LocalDateTime now = LocalDateTime.now();
@@ -1252,6 +1319,7 @@ public class ResumeMatchService {
             candidateMapper.updateById(row);
         }
         CandidateRadar.record(candidateMapper, row, existing == null, beforeSalary, beforeJd);
+        row.setArchivedForDelivery(existing != null && candidateMapper.archived(row.getId()));
         if (existing != null && Integer.valueOf(1).equals(incoming.getDelivered())) markCandidateAction(row);
         return row;
     }
@@ -1370,10 +1438,11 @@ public class ResumeMatchService {
                     .or().like(JobMatchCandidateEntity::getKeyword, kw)
                     .or().like(JobMatchCandidateEntity::getLocation, kw));
         }
-        JobMatchCandidateMapper.filterTags(q, onlyDoubleRest, hideRedFlags);
+        JobMatchCandidateMapper.filterTags(q, hideRedFlags);
         options.filter(q);
-        if (options.needsSignals()) {
-            var signalResult = options.signalPage(view, candidateMapper, bossService, page, size, minimum);
+        if (options.needsSignals() || onlyDoubleRest) {
+            var signalResult = options.signalPage(view, candidateMapper, bossService, page, size, minimum, onlyDoubleRest,
+                    chunk -> attachDeliveryReviews(chunk, minimum));
             if (companyDossierService != null) companyDossierService.attachBriefs(signalResult.items());
             return signalResult;
         }
@@ -1385,6 +1454,7 @@ public class ResumeMatchService {
         var items = candidateMapper.selectList(q);
         if (bossService != null) bossService.attachBossFacts(items);
         CandidateRadar.attach(candidateMapper, items, options.round());
+        CandidateCare.attach(candidateMapper, items, options);
         if (companyDossierService != null) companyDossierService.attachBriefs(items);
         return new CandidatePage(items, total, current, size, minimum);
     }
@@ -1424,7 +1494,11 @@ public class ResumeMatchService {
             String message = null;
             String repeat = null;
             String blocked = null;
-            if (!DeliverySelection.matchesTarget(row, row.getJobUrl())) {
+            if (row.getCare() != null && row.getCare().archived()) {
+                blocked = "已手动归档，恢复后再核对";
+            } else if (row.getCare() != null && row.getCare().stale()) {
+                blocked = "超过 30 天没有新观察，请重新抓岗核实";
+            } else if (!DeliverySelection.matchesTarget(row, row.getJobUrl())) {
                 blocked = "无法核对岗位详情编号";
             } else if (row.getBossFacts() != null && row.getBossFacts().blocked()) {
                 blocked = "岗位已关闭或命中过滤规则";
@@ -1508,6 +1582,24 @@ public class ResumeMatchService {
     }
 
     @org.springframework.transaction.annotation.Transactional
+    public synchronized JobMatchCandidateEntity.Care saveCare(long id, Map<String, Object> body) {
+        var input = CandidateCare.input(id, body);
+        if (pendingDelivery() != null) throw new IllegalStateException("请先核实待确认操作");
+        var row = candidateMapper.selectById(id);
+        if (row == null) throw new IllegalStateException("候选记录已变化");
+        if (input.archived()) {
+            var last = candidateMapper.lastObservation(id);
+            if (!Integer.valueOf(0).equals(row.getDelivered()) || row.getDeliveryTrace() != null || last != null && last.actionPending()) {
+                throw new IllegalStateException("已有操作的岗位保留在历史中");
+            }
+        }
+        int updated = input.revision() == 0 ? candidateMapper.createCare(input) : candidateMapper.updateCare(input);
+        if (updated != 1) throw new IllegalStateException("岗位条件已在其他页面修改，请刷新");
+        CandidateCare.attach(candidateMapper, List.of(row), CandidateView.DEFAULT);
+        return row.getCare();
+    }
+
+    @org.springframework.transaction.annotation.Transactional
     public synchronized int clearCandidates(String platform) {
         if (pendingDelivery() != null) {
             throw new IllegalStateException("有岗位正在操作或待核实，请先核对再清空候选记录");
@@ -1516,8 +1608,10 @@ public class ResumeMatchService {
         if (platform != null && !platform.isBlank() && !"all".equalsIgnoreCase(platform)) {
             q.eq(JobMatchCandidateEntity::getPlatform, platform.trim().toLowerCase(Locale.ROOT));
         }
+        JobMatchCandidateMapper.filterClearable(q);
         int deleted = candidateMapper.delete(q);
         candidateMapper.removeClearedObservations();
+        candidateMapper.removeClearedCare();
         invalidateDeliveredCache();
         return deleted;
     }

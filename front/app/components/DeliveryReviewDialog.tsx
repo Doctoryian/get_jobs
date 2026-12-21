@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { API_BASE } from '@/lib/api'
 import { candidateLink, jdLabel, type CandidateItem } from '@/lib/candidate-pool'
 import { SOURCES } from '@/lib/workspace'
+import { actionPreview } from '@/lib/delivery-status'
 import { Dialog } from '../workspace/ui'
 
 export default function DeliveryReviewDialog({ items, disabled, onCancel, onConfirm }: {
@@ -15,6 +16,9 @@ export default function DeliveryReviewDialog({ items, disabled, onCancel, onConf
   return (
     <Dialog title="核对定向操作" onClose={onCancel}
       subtitle={`共 ${items.length} 个岗位。评分参考简历不等于实际发送的附件，点击也不代表平台已收件。`}>
+      <p className="mb-3 rounded-xl bg-primary/[.07] px-3 py-2 text-sm font-medium text-primary">
+        {actionPreview(items.map(item => item.platform))} · 最多占用 {items.length} 次共享额度
+      </p>
       <ol className="space-y-3 text-sm">
         {items.map(item => {
           const review = item.deliveryReview

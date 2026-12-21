@@ -44,6 +44,7 @@ record PlatformTaskRequest(String platform, JobPlatformService worker, Playwrigh
             var rows = selection == null ? null : DeliverySelection.parse(selection).resolve(pool, platform);
             if (rows != null) {
                 reason = pool.deliveryBlock(rows.size());
+                if (reason == null && "boss".equals(platform)) reason = pool.bossSelectionBlock(rows.size());
                 if (reason != null) return rejected("blocked", reason);
             }
             if (!worker.startAsync(scan, cap, rows, message -> {

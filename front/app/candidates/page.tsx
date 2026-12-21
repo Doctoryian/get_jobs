@@ -6,11 +6,8 @@ import { useSearchParams } from 'next/navigation'
 import {
   AlertTriangle,
   Ban,
-  BarChart3,
   BookmarkPlus,
   Building2,
-  ChevronDown,
-  ChevronUp,
   Copy,
   Download,
   ExternalLink,
@@ -30,20 +27,23 @@ import {
   Trash2,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
+import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { API_BASE } from '@/lib/api'
-import { deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
-import { BossCapacity, BossLastRun, BossSignals, bossBlock, type BossQuota, type BossReport } from '@/app/components/BossStatus'
+import { bossDetailBlock, deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
+import { BossCapacity, BossLastRun, BossSignals, OperationUsage, bossBlock, type BossQuota, type BossReport } from '@/app/components/BossStatus'
 import CompanyDossierDrawer, { companyStanceLabel } from '@/app/components/CompanyDossierDrawer'
 import DeliveryReviewDialog from '@/app/components/DeliveryReviewDialog'
 import PageHeader from '@/app/components/PageHeader'
 import JevReview from './JevReview'
+import { CandidateLanes, CareSummary, ConditionsDialog, PreferenceDialog, type Lane } from './JobPreferences'
 import BlindComparison from './BlindComparison'
+import DeliveryAnalyticsPanel, { type DeliveryAnalyticsData } from './DeliveryAnalyticsPanel'
 import { initialView, ObservationDetail, ObservationRadar, type RoundSummary } from './ObservationRadar'
 import {
-  actionLabel, candidateLink, canReviewCandidate, currentMinimum, deliveryRequest, isClosedCandidate, jdLabel,
-  matchIssue, sameSelection, scoreLabel, transferCandidate, unscoredLabels, type CandidateItem,
+  applyPreferences, emptyPreferences, preferenceKey, readPreferences, type Preferences,
+  actionLabel, candidateLink, canReviewCandidate, clearPoolPrompt, clearPoolReceipt, currentMinimum, deliveryRequest, isClosedCandidate, jdLabel,
+  matchIssue, sameSelection, scoreLabel, transferCandidate, unscoredLabels, verifiedBenefits, type CandidateItem,
 } from '@/lib/candidate-pool'
 import { workspaceJobHash } from '@/lib/job-advice'
 import { exportCsvFile } from '@/lib/utils'
@@ -87,45 +87,6 @@ interface RiskStatus extends BossQuota {
   alertPlatform?: string
   alertReason?: string
   alertAt?: string
-}
-
-interface AnalyticsData {
-  totals: {
-    total: number
-    matched: number
-    scoreCount: number
-    matchPending: number
-    delivered: number
-    skipOutsourcing: number
-    skipBlacklist: number
-    skipDuplicate: number
-    skipAi: number
-    unscored: number
-    intercepted: number
-    avgMatchScore: number
-    hitRate: number
-  }
-  byPlatform: Array<{
-    platform: string
-    scoreCount: number
-    label: string
-    total: number
-    matched: number
-    pending: number
-    delivered: number
-    intercepted: number
-    hitRate: number
-  }>
-  byKeyword: Array<{
-    keyword: string
-    scoreCount: number
-    total: number
-    matched: number
-    delivered: number
-    intercepted: number
-    avgScore: number
-    hitRate: number
-  }>
 }
 
 interface ProfileData {
@@ -219,14 +180,17 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const [view, setView] = useState(params.get('radar') === 'ROUND' ? { ...initialView, radar: 'ROUND', sort: 'SEEN' } : initialView)
   const [round, setRound] = useState<RoundSummary | null>(null)
   const [target, setTarget] = useState(id && /^[1-9]\d*$/.test(id) && Number.isSafeInteger(Number(id)) ? id : '')
+  const [lane, setLane] = useState<Lane>(target || params.get('radar') === 'ROUND' ? 'ALL' : params.get('verify') === '1' ? 'ACTED' : 'READY')
+  const [prefs, setPrefs] = useState<Preferences | null>(null)
+  const [editingPrefs, setEditingPrefs] = useState(false)
+  const [conditionTarget, setConditionTarget] = useState<CandidateItem | null>(null)
   const [minScoreFilter, setMinScoreFilter] = useState<number>(0)
   const [queryText, setQueryText] = useState('')
   const [onlyDoubleRest, setOnlyDoubleRest] = useState(false)
   const [hideRedFlags, setHideRedFlags] = useState(false)
-  const [showFunnelTables, setShowFunnelTables] = useState(true)
 
   const [candidates, setCandidates] = useState<CandidateItem[]>([])
-  const [analytics, setAnalytics] = useState<AnalyticsData | null>(null)
+  const [analytics, setAnalytics] = useState<DeliveryAnalyticsData | null>(null)
   const [riskStatus, setRiskStatus] = useState<RiskStatus | null>(null)
   const [bossStatus, setBossStatus] = useState<{ isRunning?: boolean; lastRun?: BossReport } | null>(null)
   const [ackBusy, setAckBusy] = useState(false)
@@ -279,9 +243,58 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     setPage(next)
   }
 
+  useEffect(() => {
+    // 待核实的直达链接不继承偏好条件，不让上次的严格筛选藏起历史。
+    if (params.has('candidateId') || params.has('verify') || params.has('radar')) return setPrefs(emptyPreferences)
+    try {
+      const raw = localStorage.getItem(preferenceKey)
+      const restored = readPreferences(raw)
+      if (raw && !restored) showNotice('本机偏好格式已变化，暂不按偏好筛选。', true)
+      setPrefs(restored ?? emptyPreferences)
+    } catch {
+      setPrefs(emptyPreferences)
+      showNotice('浏览器未允许读取偏好，本次不限制条件。', true)
+    }
+  }, [params, showNotice])
+
+  const savePreferences = (next: Preferences) => {
+    try {
+      localStorage.setItem(preferenceKey, JSON.stringify(next))
+    } catch {
+      showNotice('条件已在本页应用，但浏览器未能记住偏好。', true)
+    }
+    changePage()
+    setPrefs(next)
+    setEditingPrefs(false)
+  }
+
+  const switchLane = (next: Lane) => {
+    if (next === lane && decision === 'all') return
+    changePage()
+    setLane(next)
+    setDecision('all')
+    setView({ ...view, radar: 'ALL', roundId: '', signal: 'ALL' })
+  }
+
+  const poolQuery = useMemo(() => {
+    const params = new URLSearchParams({ platform, lane })
+    if (view.radar !== 'ALL') params.set('radar', view.radar)
+    if (target) params.set('candidateId', target)
+    if (view.roundId) params.set('roundId', view.roundId)
+    if (view.sort !== 'SCORE') params.set('sort', view.sort)
+    if (view.signal !== 'ALL') params.set('signal', view.signal)
+    if (decision !== 'all') params.set('decision', decision)
+    if (minScoreFilter > 0) params.set('minScore', String(minScoreFilter))
+    if (queryText.trim()) params.set('q', queryText.trim())
+    if (onlyDoubleRest) params.set('onlyDoubleRest', 'true')
+    if (hideRedFlags) params.set('hideRedFlags', 'true')
+    if (prefs) applyPreferences(params, prefs)
+    return params
+  }, [platform, lane, view, target, decision, minScoreFilter, queryText, onlyDoubleRest, hideRedFlags, prefs])
+
   const loadAll = useCallback(async function refresh(manual = false) {
     // 保存结束后由下方 effect 按最新筛选重读，期间不让焦点或轮询带回旧门槛。
-    if (savingPolicy) return
+    if (savingPolicy || prefs === null) return
     currentRequest.current?.abort()
     const controller = new AbortController()
     currentRequest.current = controller
@@ -289,17 +302,10 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     const { signal } = controller
     setLoading(true)
     try {
-      const params = new URLSearchParams({ platform, page: String(page), size: String(PAGE_SIZE), review: 'true' })
-      if (view.radar !== 'ALL') params.set('radar', view.radar)
-      if (target) params.set('candidateId', target)
-      if (view.roundId) params.set('roundId', view.roundId)
-      if (view.sort !== 'SCORE') params.set('sort', view.sort)
-      if (view.signal !== 'ALL') params.set('signal', view.signal)
-      if (decision !== 'all') params.set('decision', decision)
-      if (minScoreFilter > 0) params.set('minScore', String(minScoreFilter))
-      if (queryText.trim()) params.set('q', queryText.trim())
-      if (onlyDoubleRest) params.set('onlyDoubleRest', 'true')
-      if (hideRedFlags) params.set('hideRedFlags', 'true')
+      const params = new URLSearchParams(poolQuery)
+      params.set('page', String(page))
+      params.set('size', String(PAGE_SIZE))
+      params.set('review', 'true')
 
       const read = async (path: string) => {
         const response = await fetch(`${API_BASE}/api/${path}`, { cache: 'no-store', signal })
@@ -354,6 +360,9 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       setTotal(0)
       setRound(null)
       setLoadFailed(true)
+      setAnalytics(null)
+      setRiskStatus(null)
+      setBossStatus(null)
       setSchedStatus(null)
       if (failure instanceof Error && failure.message === 'ROUND_EXPIRED') {
         showNotice('所选轮次已过期或不存在。请点「查看最近一轮」重新核对。', true)
@@ -361,11 +370,18 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     } finally {
       if (!signal.aborted) setLoading(false)
     }
-  }, [platform, decision, minScoreFilter, queryText, onlyDoubleRest, hideRedFlags, page, savingPolicy, view, target, showNotice])
+  }, [platform, page, savingPolicy, view.roundId, prefs, poolQuery, showNotice])
 
+  // 保存、诊断等回执可能比切换平台更晚到达。只允许当前页面的查询重新加载列表和漏斗。
+  const activeLoader = useRef<typeof loadAll | null>(null)
+  const refreshCurrent = () => { void activeLoader.current?.() }
   useEffect(() => {
+    activeLoader.current = loadAll
     void loadAll()
-    return () => currentRequest.current?.abort()
+    return () => {
+      activeLoader.current = null
+      currentRequest.current?.abort()
+    }
   }, [loadAll])
 
   // 队列运行时每 5 秒自动刷新进度与新抓到的候选岗
@@ -413,13 +429,14 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const previewBlock = requestBlock || deliveryBlock(schedStatus, 0) ||
     (platform === 'boss' ? bossBlock(riskStatus, true, profile.previewReserve) : '')
   const autoBlock = sharedBlock || (platform === 'boss' ? bossBlock(riskStatus) : '')
+  const bossSkip = platform === 'all' && !sharedBlock ? bossBlock(riskStatus) : ''
   const sending = queueBusy || delivering || savingPolicy || loading
   const cannotClear = sending || executing || uncertain || !schedStatus || !!pending
 
   const handleRunAll = async (mode: 'scan' | 'deliver') => {
-    if (sending || (mode === 'scan' ? previewBlock : autoBlock)) return
+    if (sending || (mode === 'scan' ? previewBlock : selectedDrafts.size || autoBlock)) return
     if (mode === 'deliver' && !window.confirm(
-      `确定启动自动投递？\n范围：${targets.map(p => PLATFORM_META[p].label).join('、')}。本轮当前最多可操作 ${schedStatus?.deliverySlots} 个岗位。\n按已保存的条件重新找岗并联系招聘方，不按下方筛选或勾选执行。\n只想投所选岗位，请取消并使用「定向投递」。`
+      `确认按已保存的规则重新找岗并投递？\n范围：${targets.map(p => PLATFORM_META[p].label).join('、')}。本轮最多操作 ${schedStatus?.deliverySlots} 个岗位。\n不按下方筛选或勾选执行。${bossSkip ? 'BOSS 当前受限：' + bossSkip + '，不符合条件时会跳过。' : ''}未登录的平台会跳过。\nBOSS、猎聘发起沟通；前程无忧、智联招聘申请职位。沟通不等于简历送达。`
     )) return
     setQueueBusy(true)
     const reply = await postTask(`${API_BASE}/api/match/run-all`, mode === 'scan' ? '预览' : '投递',
@@ -427,7 +444,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     setUncertain(reply.kind === 'unknown')
     showNotice(reply.text, reply.kind !== 'accepted')
     setQueueBusy(false)
-    void loadAll()
+    refreshCurrent()
   }
 
   const handleStopAll = async () => {
@@ -437,7 +454,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     if (reply.kind === 'unknown') setUncertain(true)
     showNotice(reply.kind === 'accepted' ? '已请求停止，请等待当前操作退出。' : reply.text, reply.kind !== 'accepted')
     setQueueBusy(false)
-    void loadAll()
+    refreshCurrent()
   }
 
   const acknowledge = async () => {
@@ -447,7 +464,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     setUncertain(reply.kind === 'unknown')
     showNotice(reply.text, reply.kind !== 'accepted')
     setQueueBusy(false)
-    void loadAll()
+    refreshCurrent()
   }
 
   const visibleCandidates = candidates
@@ -455,7 +472,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.ctrlKey || event.metaKey || event.altKey || dossierTarget || reviewing) return
+      if (event.ctrlKey || event.metaKey || event.altKey || dossierTarget || reviewing || editingPrefs || conditionTarget) return
       const el = event.target as HTMLElement | null
       const isTextInput = !!el && (
         el.tagName === 'TEXTAREA' ||
@@ -502,7 +519,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [visibleCandidates, activeIndex, dossierTarget, reviewing, minimum, delivering, loading, savingPolicy])
+  }, [visibleCandidates, activeIndex, dossierTarget, reviewing, editingPrefs, conditionTarget, minimum, delivering, loading, savingPolicy])
   const selection = deliverableItems.filter(item => selectedDrafts.has(item.id))
   const incomplete = selection.length !== selectedDrafts.size
   const draftIssue = (item: CandidateItem) => {
@@ -517,8 +534,9 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const blockedDraft = selection.find(draftIssue)
   const bossBusy = bossStatus?.isRunning ? 'BOSS 正在运行，请等待任务结束' : ''
   const sharedSelectionBlock = requestBlock || deliveryBlock(schedStatus, selectedDrafts.size)
+  const bossCount = selection.filter(item => item.platform === 'boss').length
   const selectionBlock = selectedDrafts.size ? sharedSelectionBlock ||
-    (selection.some(item => item.platform === 'boss') ? bossBlock(riskStatus) : '') : ''
+    (bossCount ? bossBlock(riskStatus) || bossDetailBlock(bossCount, riskStatus) : '') : ''
   const canDeliver = selectedDrafts.size > 0 && !incomplete && !blockedDraft && !selectionBlock && !sending
   const canConfirm = canDeliver && reviewing?.length === selection.length &&
     reviewing.every(item => sameSelection(item, selectedDrafts.get(item.id)))
@@ -531,7 +549,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       if (res.ok && json?.success) {
         if (json.data) setRiskStatus(json.data)
         showNotice('已解除人工接管告警，投递前仍会核对额度和待核实记录。')
-        void loadAll()
+        refreshCurrent()
       } else {
         showNotice('未能解除人工接管告警，请先刷新核实。', true)
       }
@@ -559,13 +577,9 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     }
   }
 
-  const handleExportCsv = () => {
-    if (visibleCandidates.length === 0) {
-      showNotice('当前列表为空，无法导出。', true)
-      return
-    }
+  const downloadCandidates = (items: CandidateItem[], label: string) => {
     const headers = ['分数', '平台', '状态', '公司', '岗位', '薪资', '城市', '福利标签', '风险标签', '匹配亮点', '风险/拦截原因', '命中简历', '岗位链接']
-    const rows = visibleCandidates.map((c) => [
+    const rows = items.map((c) => [
       scoreLabel(c),
       PLATFORM_META[c.platform]?.label || c.platform,
       exportStatus(c, minimum),
@@ -573,14 +587,22 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       c.jobName,
       c.salary || '',
       c.location || '',
-      c.benefitTags || '',
+      verifiedBenefits(c),
       c.redFlagTags || '',
       c.matchedEvidence || '',
       c.riskReason || '',
       c.delivered === 1 ? (c.deliveryTrace?.resumeLabel || '未记录') : (c.resumeLabel || ''),
       candidateLink(c),
     ].map(spreadsheetText))
-    exportCsvFile(`GetJob-候选岗位-${localDateKey()}.csv`, headers, rows)
+    exportCsvFile('GetJob-' + label + '-' + localDateKey() + '.csv', headers, rows)
+  }
+
+  const handleExportCsv = () => {
+    if (visibleCandidates.length === 0) {
+      showNotice('当前列表为空，无法导出。', true)
+      return
+    }
+    downloadCandidates(visibleCandidates, '候选岗位')
     showNotice(`已导出 ${visibleCandidates.length} 条候选岗位至 CSV（Excel 可直接打开）。`)
   }
 
@@ -593,47 +615,27 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     try {
       const collected: CandidateItem[] = []
       const batchSize = 300
-      const pagesToFetch = Math.min(20, Math.ceil(total / batchSize))
+      const pagesToFetch = Math.ceil(total / batchSize)
+      if (pagesToFetch > 20) throw new Error('单次最多导出 6,000 条，请缩小筛选范围后再导出。')
       for (let p = 1; p <= pagesToFetch; p++) {
-        const params = new URLSearchParams({ platform, page: String(p), size: String(batchSize) })
-        if (view.radar !== 'ALL') params.set('radar', view.radar)
-        if (target) params.set('candidateId', target)
-        if (view.roundId) params.set('roundId', view.roundId)
-        if (view.sort !== 'SCORE') params.set('sort', view.sort)
-        if (view.signal !== 'ALL') params.set('signal', view.signal)
-        if (decision !== 'all') params.set('decision', decision)
-        if (minScoreFilter > 0) params.set('minScore', String(minScoreFilter))
-        if (queryText.trim()) params.set('q', queryText.trim())
-        if (onlyDoubleRest) params.set('onlyDoubleRest', 'true')
-        if (hideRedFlags) params.set('hideRedFlags', 'true')
+        const params = new URLSearchParams(poolQuery)
+        params.set('page', String(p))
+        params.set('size', String(batchSize))
         const res = await fetch(`${API_BASE}/api/match/candidates?${params}`, { cache: 'no-store' })
         if (!res.ok) throw new Error('拉取全部候选失败')
         const json = await res.json()
         const chunk: CandidateItem[] = Array.isArray(json?.items) ? json.items : []
+        if (!json?.success || json.total !== total || json.page !== p || chunk.length !== Math.min(batchSize, total - collected.length)) {
+          throw new Error('候选列表已变化，未导出不完整文件。请刷新后重试。')
+        }
         collected.push(...chunk)
-        if (chunk.length < batchSize) break
       }
+      if (new Set(collected.map(item => item.id)).size !== total) throw new Error('候选岗位发生重复，请刷新列表后再导出。')
       if (!collected.length) {
         showNotice('未读取到可导出的候选岗位。', true)
         return
       }
-      const headers = ['分数', '平台', '状态', '公司', '岗位', '薪资', '城市', '福利标签', '风险标签', '匹配亮点', '风险/拦截原因', '命中简历', '岗位链接']
-      const rows = collected.map((c) => [
-        scoreLabel(c),
-        PLATFORM_META[c.platform]?.label || c.platform,
-        exportStatus(c, minimum),
-        c.companyName,
-        c.jobName,
-        c.salary || '',
-        c.location || '',
-        c.benefitTags || '',
-        c.redFlagTags || '',
-        c.matchedEvidence || '',
-        c.riskReason || '',
-        c.delivered === 1 ? (c.deliveryTrace?.resumeLabel || '未记录') : (c.resumeLabel || ''),
-        candidateLink(c),
-      ].map(spreadsheetText))
-      exportCsvFile(`GetJob-全部候选-${localDateKey()}.csv`, headers, rows)
+      downloadCandidates(collected, '全部候选')
       showNotice(`已导出全部命中结果共 ${collected.length} 条至 CSV。`)
     } catch (e) {
       showNotice(e instanceof Error ? e.message : '导出全部失败。', true)
@@ -656,7 +658,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       '| 分数 | 平台 | 状态 | 公司 | 岗位 | 薪资 | 福利/风险 | 匹配亮点 | 链接 |',
       '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
       ...visibleCandidates.map((c) => {
-        const tagText = [c.benefitTags ? `福利:${c.benefitTags}` : '', c.redFlagTags ? `风险:${c.redFlagTags}` : '']
+        const benefits = verifiedBenefits(c)
+        const tagText = [benefits ? `福利:${benefits}` : '', c.redFlagTags ? `风险:${c.redFlagTags}` : '']
           .filter(Boolean)
           .join(' / ')
         const url = candidateLink(c)
@@ -686,7 +689,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     setUncertain(reply.kind === 'unknown')
     showNotice(reply.text, reply.kind !== 'accepted')
     setDelivering(false)
-    void loadAll()
+    refreshCurrent()
   }
 
   const handleBlacklistCompany = async (companyName: string) => {
@@ -700,7 +703,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       if (res.ok && json?.success) {
         showNotice(`已将「${companyName}」加入四平台共享黑名单（同步拦截 ${json.data?.updatedCandidates ?? 0} 条待投记录）。`)
         setSelectedDrafts(new Map())
-        void loadAll()
+        refreshCurrent()
       } else {
         showNotice(json?.message || '拉黑失败', true)
       }
@@ -719,9 +722,20 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
 
   const acceptSavedDraft = (updated: CandidateItem) => {
     draftRevision.current++
-    setCandidates(prev => prev.map(item => item.id === updated.id ? { ...item, ...updated } : item))
-    setSelectedDrafts(prev => prev.has(updated.id) ? new Map(prev).set(updated.id, updated) : prev)
+    setCandidates(prev => prev.map(item => item.id === updated.id ? {
+      ...item, ...updated, care: updated.care ?? item.care, radar: updated.radar ?? item.radar,
+      companyBrief: updated.companyBrief ?? item.companyBrief,
+    } : item))
+    setSelectedDrafts(prev => {
+      if (!prev.has(updated.id)) return prev
+      const next = new Map(prev)
+      if (canReviewCandidate(updated, minimum)) next.set(updated.id, updated)
+      else next.delete(updated.id)
+      return next
+    })
     clearEdit(updated.id)
+    // 保存回执不含本次筛选、偏好排名和观察轮次，按当前条件重读。
+    if (updated.care) refreshCurrent()
   }
 
   // 编辑时锁定首次看到的原稿，后台刷新列表不能把未保存的编辑变成基于新稿的覆盖操作。
@@ -750,7 +764,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         acceptSavedDraft(updated)
         showNotice('已生成并保存开场白、差距诊断与面试追问。', false, item.id)
       } else {
-        if (res.status === 409) void loadAll()
+        if (res.status === 409) refreshCurrent()
         showNotice(draftError(json, '未收到完整诊断，已保留本次编辑。'), true, item.id)
       }
     } catch {
@@ -778,7 +792,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         acceptSavedDraft(json.data)
         showNotice('开场白已保存。已有操作记录中的草稿不会被改写。', false, id)
       } else {
-        if (res.status === 409) void loadAll()
+        if (res.status === 409) refreshCurrent()
         showNotice(draftError(json, '未能确认保存结果，已保留本次编辑。'), true, id)
       }
     } catch {
@@ -800,13 +814,14 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const handleClearPool = async () => {
     if (cannotClear) return
     const scope = platform === 'all' ? '全部平台' : PLATFORM_META[platform].label
-    if (!window.confirm(`清空${scope}的全部候选及操作快照？此操作不限于本页或筛选结果，不能撤销。已转入求职进度的记录不受影响。`)) return
+    if (!window.confirm(clearPoolPrompt(scope))) return
     try {
       const res = await fetch(`${API_BASE}/api/match/candidates?platform=${platform}`, { method: 'DELETE' })
       if (res.ok) {
+        const message = clearPoolReceipt(scope, await res.json())
         setSelectedDrafts(new Map())
-        showNotice(`已清空${platform === 'all' ? '全部平台' : PLATFORM_META[platform]?.label}候选记录。`)
-        void loadAll()
+        showNotice(message)
+        refreshCurrent()
       } else {
         showNotice('未清空候选岗位，请先等待任务退出并核实操作记录。', true)
       }
@@ -819,11 +834,21 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
 
   return (
     <div className="space-y-4">
+      {editingPrefs && prefs && <PreferenceDialog value={prefs} close={() => setEditingPrefs(false)} apply={savePreferences} />}
+      {conditionTarget?.care && prefs && <ConditionsDialog item={conditionTarget} care={conditionTarget.care} prefs={prefs}
+        disabled={cannotClear} close={() => setConditionTarget(null)} saved={archived => {
+          setConditionTarget(null)
+          setSelectedDrafts(new Map())
+          showNotice(archived ? '已保存并归档，可在「已归档」恢复。' : '核实结果已保存，正在按最新条件刷新。')
+          refreshCurrent()
+        }} />}
       {reviewing && <DeliveryReviewDialog items={reviewing} disabled={!canConfirm}
         onCancel={() => setReviewing(null)} onConfirm={() => void handleBatchDeliver()} />}
       {/* 顶部标题与一键全平台队列操作 */}
       <PageHeader title="候选岗位" icon={<Layers />} workspaceSection="个人求职 / 候选总池与漏斗"
-        subtitle={<span id="queue-scope">{scopeLabel}自动投递会重新找岗，不按下方筛选或勾选执行。只投所选岗位请用「定向投递」。</span>}
+        subtitle={<span id="queue-scope">{selectedDrafts.size
+          ? `已选 ${selectedDrafts.size} 个岗位。只核对这批岗位，取消勾选后才能重新找岗。`
+          : `${scopeLabel}按已保存条件重新找岗，不按列表筛选执行。只投指定岗位，请先勾选。`}</span>}
         actions={<>
           <Button
             type="button"
@@ -834,15 +859,13 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             <Sparkles className="mr-1.5 h-4 w-4 text-orange-500" />
             {scanLabel}
           </Button>
-          <Button
-            type="button"
-            aria-describedby="queue-scope"
-            disabled={sending || !!autoBlock}
-            onClick={() => void handleRunAll('deliver')}
-          >
-            <Play className="mr-1.5 h-4 w-4" />
-            启动自动投递
-          </Button>
+          {selectedDrafts.size ? <Button type="button" aria-describedby="queue-scope"
+            onClick={() => document.getElementById('selection-actions')?.focus()}>
+            查看已选与核对条件 ({selectedDrafts.size})
+          </Button> : <Button type="button" aria-describedby="queue-scope"
+            disabled={sending || !!autoBlock} onClick={() => void handleRunAll('deliver')}>
+            <Play aria-hidden="true" />按规则重新找岗并投递
+          </Button>}
           {executing && (
             <Button type="button" variant="destructive" disabled={queueBusy} onClick={() => void handleStopAll()}>
               <Square className="mr-1.5 h-3.5 w-3.5" />
@@ -876,7 +899,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             <span className="font-semibold">{riskStatus.healthLabel}</span>
             {(riskStatus.activeAlert || !riskStatus.withinActiveHours) && <span>{riskStatus.healthSummary}</span>}
             {(platform === 'all' || platform === 'boss') && <BossCapacity quota={riskStatus} reserve={profile.previewReserve} />}
-            <span>今日额度已用 {schedStatus?.todayDeliveredCount ?? '—'}/{schedStatus?.dailyLimit ?? '—'}</span>
+            <OperationUsage status={schedStatus} />
           </div>
           <div className="flex items-center gap-2">
             {riskStatus.activeAlert && (
@@ -903,10 +926,11 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
               {bossBlock(riskStatus, true, profile.previewReserve) && <span>{bossBlock(riskStatus, true, profile.previewReserve)}</span>}
             </label>
           )}
-          {platform === 'all' && bossBlock(riskStatus) && <p className="w-full">全平台任务仍按各平台条件检查，BOSS 暂不能投递。仅沟通额度用完时仍可抓岗预览。</p>}
+          {bossSkip && <p className="w-full">BOSS 当前受限：{bossSkip}。重新找岗时可跳过该平台；含 BOSS 的已选批次不会部分提交。</p>}
           {bossStatus?.lastRun && <div className="w-full text-foreground"><BossLastRun report={bossStatus.lastRun} /></div>}
         </div>
       )}
+      {!riskStatus && !loading && <OperationUsage status={schedStatus} />}
       {!riskStatus && !loading && (platform === 'all' || platform === 'boss') && (
         <div className="space-y-3 rounded-xl border bg-card px-4 py-3">
           <BossCapacity quota={null} />
@@ -1043,114 +1067,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         </CardContent>
       </Card>
 
-      {/* 拦截漏斗 KPI 卡片 */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
-        {[
-          { label: '累计扫描', value: totals?.total ?? 0, tone: 'text-foreground' },
-          { label: '外包拦截', value: totals?.skipOutsourcing ?? 0, tone: 'text-rose-600' },
-          { label: '黑名单拦截', value: totals?.skipBlacklist ?? 0, tone: 'text-slate-600' },
-          { label: '跨平台去重', value: totals?.skipDuplicate ?? 0, tone: 'text-sky-600' },
-          { label: 'AI 未达标', value: totals?.skipAi ?? 0, tone: 'text-amber-600' },
-          { label: '达标待投', value: totals?.matchPending ?? 0, tone: 'text-teal-600' },
-          { label: '未评分待核实', value: totals?.unscored ?? 0, tone: 'text-amber-600' },
-          { label: '已有操作', value: totals?.delivered ?? 0, tone: 'text-emerald-600' },
-        ].map((kpi) => (
-          <Card key={kpi.label}>
-            <CardContent className="p-3.5">
-              <div className="text-[11px] text-muted-foreground">{kpi.label}</div>
-              <div className={`mt-1 text-xl font-bold ${kpi.tone}`}>{kpi.value}</div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
-
-      {/* 平台对比 & 关键词命中率排行（可折叠） */}
-      <Card>
-        <CardHeader className="py-3.5">
-          <div className="flex items-center justify-between">
-            <div>
-              <CardTitle className="flex items-center gap-2 text-sm">
-                <BarChart3 className="h-4 w-4 text-primary" />
-                平台对比与关键词命中率（达标均分 {totals?.matched ? `${totals.avgMatchScore} 分` : '—'} · 综合命中率 {totals?.scoreCount ? `${totals.hitRate}%` : '—'}）
-              </CardTitle>
-              <CardDescription className="text-xs">命中率按已评分岗位计算；评分失败、资料不足和规则拦截不计入分母。操作记录不等同于已收件。</CardDescription>
-            </div>
-            <Button type="button" variant="ghost" size="sm" aria-label="展开或收起平台对比" aria-expanded={showFunnelTables} onClick={() => setShowFunnelTables((v) => !v)}>
-              {showFunnelTables ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
-            </Button>
-          </div>
-        </CardHeader>
-        {showFunnelTables && (
-          <CardContent className="grid gap-4 pt-0 lg:grid-cols-2">
-            <div className="overflow-x-auto rounded-lg border">
-              <table className="w-full text-left text-xs">
-                <thead className="bg-muted/50 text-muted-foreground">
-                  <tr>
-                    <th className="px-3 py-2">平台</th>
-                    <th className="px-3 py-2">扫描</th>
-                    <th className="px-3 py-2">待投</th>
-                    <th className="px-3 py-2">已操作</th>
-                    <th className="px-3 py-2">拦截</th>
-                    <th className="px-3 py-2">命中率</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {(analytics?.byPlatform || []).map((row) => (
-                    <tr key={row.platform}>
-                      <td className="px-3 py-2 font-medium">{row.label}</td>
-                      <td className="px-3 py-2">{row.total}</td>
-                      <td className="px-3 py-2 text-teal-600 font-medium">{row.pending}</td>
-                      <td className="px-3 py-2 text-emerald-600 font-medium">{row.delivered}</td>
-                      <td className="px-3 py-2 text-muted-foreground">{row.intercepted}</td>
-                      <td className="px-3 py-2">
-                        <div className="flex items-center gap-2">
-                          <div className="h-1.5 w-16 overflow-hidden rounded-full bg-muted">
-                            <div className="h-full bg-primary" style={{ width: `${Math.min(100, row.hitRate)}%` }} />
-                          </div>
-                          <span>{row.scoreCount ? `${row.hitRate}%` : '—'}</span>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-
-            <div className="max-h-52 overflow-auto rounded-lg border">
-              <table className="w-full text-left text-xs">
-                <thead className="sticky top-0 bg-muted/80 text-muted-foreground backdrop-blur">
-                  <tr>
-                    <th className="px-3 py-2">搜索关键词</th>
-                    <th className="px-3 py-2">扫描</th>
-                    <th className="px-3 py-2">达标</th>
-                    <th className="px-3 py-2">均分</th>
-                    <th className="px-3 py-2">命中率</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y">
-                  {(analytics?.byKeyword || []).length === 0 ? (
-                    <tr>
-                      <td colSpan={5} className="px-3 py-6 text-center text-muted-foreground">
-                        当前范围暂无关键词统计。可使用上方「{scanLabel}」查看匹配结果，不会发送消息。
-                      </td>
-                    </tr>
-                  ) : (
-                    (analytics?.byKeyword || []).map((kw) => (
-                      <tr key={kw.keyword}>
-                        <td className="px-3 py-2 font-medium">{kw.keyword}</td>
-                        <td className="px-3 py-2">{kw.total}</td>
-                        <td className="px-3 py-2 text-teal-600 font-medium">{kw.matched}</td>
-                        <td className="px-3 py-2">{kw.scoreCount ? kw.avgScore : '—'}</td>
-                        <td className="px-3 py-2">{kw.scoreCount ? `${kw.hitRate}%` : '—'}</td>
-                      </tr>
-                    ))
-                  )}
-                </tbody>
-              </table>
-            </div>
-          </CardContent>
-        )}
-      </Card>
+      <DeliveryAnalyticsPanel analytics={analytics} minimum={minimum} scopeLabel={scopeLabel} />
 
         </div>
       </details>
@@ -1159,7 +1076,14 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         <a href="/candidates?blind=1" target="_blank" rel="noopener noreferrer" className="font-medium text-primary hover:underline">先盲标，再对照 Jev ↗</a>
         <Link href="/#verify" prefetch={false} className="text-primary hover:underline">回到今天 · 核实操作结果</Link>
       </div>
-      <ObservationRadar summary={round} view={view} change={next => { changePage(); setView(next) }} />
+      <ObservationRadar summary={round} view={view} change={next => {
+        changePage()
+        setView(next)
+        if (next.radar !== view.radar || next.roundId !== view.roundId || next.signal !== view.signal) {
+          setLane('ALL')
+          setDecision('all')
+        }
+      }} />
       {target && <div className="flex flex-wrap items-center gap-3 rounded-xl border bg-card p-3 text-sm">
         正在核对候选 #{target} · 先核对岗位，再转入进度记录实际结果。
         <Link href="/#verify" prefetch={false} className="text-primary">回到今天核实</Link>
@@ -1167,6 +1091,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       </div>}
       <Card>
         <CardContent className="space-y-3 pt-4">
+          {!target && <CandidateLanes lane={lane} prefs={prefs ?? emptyPreferences} onLane={switchLane} edit={() => setEditingPrefs(true)} />}
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-1.5 text-xs">
               {(['all', 'boss', 'liepin', '51job', 'zhilian'] as PlatformFilter[]).map((pk) => (
@@ -1184,29 +1109,21 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                   {pk === 'all' ? '全部平台' : PLATFORM_META[pk]?.label}
                 </button>
               ))}
-              <span className="mx-1 text-border">|</span>
-              {([
-                { key: 'all', label: '全部状态' },
-                { key: 'PENDING', label: '达标待投' },
-                { key: 'DELIVERED', label: '已有操作' },
-                { key: 'UNSCORED', label: '未评分待核实' },
-                { key: 'INTERCEPTED', label: '已拦截' },
-                ...((platform === 'all' || platform === 'boss') ? [{ key: 'SKIP_CLOSED', label: '岗位已关闭' }] : []),
-              ] as Array<{ key: DecisionFilter; label: string }>).map((d) => (
-                <button
-                  key={d.key}
-                  type="button"
-                  aria-pressed={d.key === decision}
-                  onClick={() => { if (d.key !== decision) { changePage(); setDecision(d.key); if (d.key === 'UNSCORED' || d.key === 'SKIP_CLOSED') setMinScoreFilter(0) } }}
-                  className={`rounded-md border px-2.5 py-1 transition ${
-                    decision === d.key
-                      ? 'border-primary bg-primary/10 font-semibold text-primary'
-                      : 'border-border text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  {d.label}
-                </button>
-              ))}
+              <select aria-label="筛选评分状态" value={decision} className="h-8 rounded-lg border bg-background px-2 text-xs"
+                onChange={e => {
+                  const next = e.target.value as DecisionFilter
+                  changePage()
+                  setLane('ALL')
+                  setDecision(next)
+                  if (next === 'UNSCORED' || next === 'SKIP_CLOSED') setMinScoreFilter(0)
+                }}>
+                <option value="all">全部评分状态</option>
+                <option value="PENDING">达标待投</option>
+                <option value="DELIVERED">已操作记录</option>
+                <option value="UNSCORED">未评分待核实</option>
+                <option value="INTERCEPTED">已拦截</option>
+                {(platform === 'all' || platform === 'boss') && <option value="SKIP_CLOSED">岗位已关闭</option>}
+              </select>
             </div>
 
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -1263,7 +1180,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             </div>
           </div>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+          <div id="selection-actions" tabIndex={-1} className="flex scroll-mt-8 flex-wrap items-center justify-between gap-2 border-t pt-3 focus-visible:outline-primary">
             <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
               <span>共 <strong>{total}</strong> 条 · 本页 {visibleCandidates.length} 条 · 可选 {deliverableItems.length} 条 · 已选 {selectedDrafts.size} 条</span>
               <span className="hidden items-center gap-1 rounded-full border border-border/70 bg-muted/40 px-2 py-0.5 text-[11px] lg:inline-flex" title="焦点不在输入框时可用键盘极速审岗">
@@ -1293,7 +1210,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                 onClick={() => setReviewing(selection)}
               >
                 <Send className="mr-1.5 h-3.5 w-3.5" />
-                跨平台批量定向投递 ({selectedDrafts.size})
+                仅投递已选岗位 ({selectedDrafts.size})
               </Button>
               <Button type="button" size="sm" variant="outline" onClick={handleExportCsv}>
                 <Download className="mr-1 h-3.5 w-3.5" />
@@ -1337,7 +1254,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       {loadFailed ? (
         <div role="alert" className="rounded-lg border p-5 text-sm">
           暂时无法读取候选岗位，请确认本地服务和访问授权。
-          <Button type="button" variant="outline" size="sm" onClick={() => void loadAll()}>重新加载</Button>
+          <Button type="button" variant="outline" size="sm" onClick={() => refreshCurrent()}>重新加载</Button>
           {view.roundId && <Button type="button" variant="outline" size="sm"
             onClick={() => { changePage(); setView({ ...view, roundId: '' }); setNotice(null) }}>查看最近一轮</Button>}
         </div>
@@ -1346,7 +1263,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       ) : visibleCandidates.length === 0 ? (
         <Card>
           <CardContent className="py-12 text-center text-sm text-muted-foreground">
-              没有符合当前条件的岗位。可调整状态、城市、分数或福利筛选后再试。
+            {lane === 'READY' ? '暂时没有可勾选的岗位。' : '没有符合当前条件的岗位。'}可调整状态、城市、分数或福利筛选后再试。
+            {!target && lane !== 'ALL' && <div className="mt-3"><Button variant="outline" size="sm" onClick={() => switchLane('ALL')}>查看全部记录</Button></div>}
           </CardContent>
         </Card>
       ) : (
@@ -1366,7 +1284,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             const conflict = edit && edit.original !== saved
             const draftBusy = insightBusyId === item.id || savingGreetingId === item.id || (delivering && checked)
             const excess = draftVal.length - GREETING_LIMIT
-            const bTags = splitTags(item.benefitTags)
+            const bTags = item.care ? [] : splitTags(item.benefitTags)
             const rTags = splitTags(item.redFlagTags)
             const brief = item.companyBrief
             const stanceTag = companyStanceLabel(brief?.stance)
@@ -1461,6 +1379,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                             {item.keyword ? ` · 搜索词：${item.keyword}` : ''}
                           </span>
                         </div>
+                        {item.care && <CareSummary care={item.care} edit={() => setConditionTarget(item)} />}
                         <ObservationDetail item={item} />
                         <BossSignals item={item} />
                         {item.deliveryReview?.blockedReason && !isClosedCandidate(item) &&
@@ -1705,7 +1624,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
           companyName={dossierTarget.companyName}
           candidateId={dossierTarget.candidateId}
           onClose={() => setDossierTarget(null)}
-          onUpdated={() => void loadAll()}
+          onUpdated={refreshCurrent}
         />
       )}
     </div>

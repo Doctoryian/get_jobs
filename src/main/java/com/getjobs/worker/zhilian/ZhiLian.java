@@ -615,7 +615,7 @@ public class ZhiLian implements StandardJobService.Worker {
                         log.info("岗位【{}】未找到立即投递按钮，跳过", pj.jobTitle);
                         continue;
                     }
-                    if (candidate == null || candidate.getId() == null || Integer.valueOf(1).equals(candidate.getDelivered())) continue;
+                    if (candidate == null || candidate.getId() == null || candidate.isArchivedForDelivery() || Integer.valueOf(1).equals(candidate.getDelivered())) continue;
                     Locator link = card.locator("a.jobinfo__name, a.job-name, a[href*='jobdetail']").first();
                     boolean clicked = DeliveryAttempt.click(resumeMatchService, safetyGuard, "zhilian", List.of(candidate),
                             this::shouldStop, () -> link.count() == 1 && !applyBtn.isDisabled()

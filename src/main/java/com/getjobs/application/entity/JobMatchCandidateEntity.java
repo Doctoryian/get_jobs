@@ -10,6 +10,7 @@ import com.fasterxml.jackson.annotation.JsonIgnore;
 import lombok.Data;
 
 import java.time.LocalDateTime;
+import java.util.Map;
 
 /**
  * 简历与岗位 JD 匹配候选记录（先抓取 AI 打分，支持界面预览与人工勾选投递）。
@@ -21,6 +22,18 @@ public class JobMatchCandidateEntity {
     /** 只记录本机观察到的动作和当时用于匹配的材料，不代表平台已收件。 */
     public record DeliveryTrace(String day, String kind, String resumeVersionId, String resumeLabel,
                                 String greetingDraft, String jdSummary, String jdSource) {}
+
+    public record Condition(String state, String source, String evidence) {}
+
+    public record Care(int revision, boolean archived, boolean stale, Integer commuteMinutes,
+                       Map<String, Boolean> answers, Map<String, Condition> conditions, int matched, int requested) {}
+
+    @TableField(exist = false)
+    private Care care;
+
+    @JsonIgnore
+    @TableField(exist = false)
+    private boolean archivedForDelivery;
 
     /** 只对主动核对材料的本地请求生成，不入库；图片仅返回文件名及大小。 */
     public record DeliveryReview(String revision, String message, String repeatMessage, String imageName,

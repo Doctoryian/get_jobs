@@ -1,4 +1,5 @@
 import { Clock3, ExternalLink, ShieldAlert } from 'lucide-react'
+import { type DeliveryStatus } from '@/lib/delivery-status'
 import { isClosedCandidate, type CandidateItem } from '@/lib/candidate-pool'
 
 export type BossQuota = {
@@ -34,6 +35,24 @@ export function bossBlock(quota: BossQuota | null | undefined, preview = false, 
   return time ? `${reason}，预计 ${timestamp(time)} 可重试` : reason
 }
 
+export function OperationUsage({ status }: { status?: DeliveryStatus | null }) {
+  const usage = status?.actionUsage
+  if (!status) return null
+  return <details className="min-w-0 text-xs leading-5">
+    <summary className="cursor-pointer font-medium">今日额度已用 {status.todayDeliveredCount ?? '—'}/{status.dailyLimit}
+      {' · '}本轮可操作 {status.deliverySlots} 个岗位 · 额度明细</summary>
+    <div className="mt-1.5 space-y-1 rounded-lg border bg-card/85 p-3 text-foreground">
+      <p>四平台共用本机操作上限。每岗一次，BOSS 文字和同次附图不重复扣；预览不占操作额度。</p>
+      {usage ? <p className="font-medium">BOSS 首聊 {usage.bossFirst} · 再次沟通 {usage.bossRepeat} · 猎聘沟通 {usage.liepinChat} · 申请职位 {usage.application}
+        {usage.unclassified > 0 && ' · 未分类 ' + usage.unclassified}</p>
+        : <p>这份记录暂无操作分项。</p>}
+      {status.hourlyRemaining != null && status.perRunLimit != null &&
+        <p>近一小时剩余 {status.hourlyRemaining} 次 · 每轮上限 {status.perRunLimit} 次 · 同时受每日余额限制。</p>}
+      <p>计数包含待核实占位，不表示简历送达。招聘平台自身的限制以原站为准。</p>
+    </div>
+  </details>
+}
+
 export function BossCapacity({ quota, reserve = 0 }: { quota?: BossQuota | null; reserve?: number }) {
   if (quota?.remainingCardClicks == null || quota.remainingDeliveries == null) {
     return <span className="text-xs text-muted-foreground">暂时无法显示 BOSS 余量，启动前由本机服务核实。</span>
@@ -41,8 +60,7 @@ export function BossCapacity({ quota, reserve = 0 }: { quota?: BossQuota | null;
   const reason = bossBlock(quota)
   return <section className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-xs leading-5" aria-label="BOSS 可用额度">
     <span>近 1 小时详情剩余 <strong className="text-sm tabular-nums">{quota.remainingCardClicks}</strong> 次</span>
-    <span>沟通额度剩余 <strong className="text-sm tabular-nums">{quota.remainingDeliveries}</strong> 次</span>
-    <span>预览与投递共用详情额度 · 已预留 {reserve} 次复核，预览最多再用 {Math.max(0, quota.remainingCardClicks - reserve)} 次</span>
+    <span>BOSS 预览和投递复核共用详情额度 · 已预留 {reserve} 次复核，预览最多再用 {Math.max(0, Math.min(quota.maxCardClicksPerRun ?? Infinity, quota.remainingCardClicks - reserve))} 次</span>
     {reason && <span className="inline-flex items-center gap-1 font-medium text-amber-800 dark:text-amber-300">
       <Clock3 className="size-3.5 shrink-0" aria-hidden />{reason}
     </span>}

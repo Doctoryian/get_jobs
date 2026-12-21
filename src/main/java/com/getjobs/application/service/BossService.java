@@ -30,8 +30,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.stream.Collectors;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Boss数据服务
@@ -725,75 +723,6 @@ public class BossService {
 
     // ==================== 投递分析（Dashboard）相关方法 ====================
 
-    /**
-     * 薪资解析结果
-     */
-    public static class SalaryInfo {
-        public Integer minK;      // 最小K（单位：K/月）
-        public Integer maxK;      // 最大K（单位：K/月）
-        public Integer months;    // 月数（默认12）
-        public Double medianK;    // 中位数K
-        public Long annualTotal;  // 年包（单位：元）
-    }
-
-    /**
-     * 解析薪资字符串，支持示例：
-     *  - 20-40K
-     *  - 35-65K·16薪
-     *  - 30K·15薪
-     *  - 面议（返回null）
-     */
-    public static SalaryInfo parseSalary(String salary) {
-        if (salary == null) return null;
-        String s = salary.trim();
-        if (s.isEmpty()) return null;
-        if (s.contains("面议")) return null;
-        s = s.replace(" ", "");
-
-        Integer months = 12;
-        // 提取 months=xx（如 ·16薪）
-        Matcher mMonths = Pattern.compile("[·\\.\\-]?([0-9]+)薪").matcher(s);
-        if (mMonths.find()) {
-            try { months = Integer.parseInt(mMonths.group(1)); } catch (Exception ignore) {}
-            // 去掉薪资后缀以便解析区间
-            s = s.substring(0, mMonths.start());
-        }
-
-        // 提取区间或单值（K/k）
-        Integer minK = null, maxK = null;
-        Matcher mRange = Pattern.compile("^(\\d+)-(\\d+)[Kk]$").matcher(s);
-        Matcher mSingle = Pattern.compile("^(\\d+)[Kk]$").matcher(s);
-        if (mRange.find()) {
-            minK = Integer.parseInt(mRange.group(1));
-            maxK = Integer.parseInt(mRange.group(2));
-        } else if (mSingle.find()) {
-            minK = Integer.parseInt(mSingle.group(1));
-            maxK = minK;
-        } else {
-            // 尝试更宽松解析：去掉非数字和K以外字符
-            String cleaned = s.replaceAll("[^0-9Kk\\-]", "");
-            mRange = Pattern.compile("^(\\d+)-(\\d+)[Kk]$").matcher(cleaned);
-            mSingle = Pattern.compile("^(\\d+)[Kk]$").matcher(cleaned);
-            if (mRange.find()) {
-                minK = Integer.parseInt(mRange.group(1));
-                maxK = Integer.parseInt(mRange.group(2));
-            } else if (mSingle.find()) {
-                minK = Integer.parseInt(mSingle.group(1));
-                maxK = minK;
-            }
-        }
-
-        if (minK == null || maxK == null) return null;
-
-        SalaryInfo info = new SalaryInfo();
-        info.minK = minK;
-        info.maxK = maxK;
-        info.months = months != null ? months : 12;
-        info.medianK = (minK + maxK) / 2.0;
-        info.annualTotal = Math.round(info.medianK * 1000 * info.months);
-        return info;
-    }
-
     /** KPI 指标 */
     public static class Kpi {
         public long total;
@@ -801,7 +730,7 @@ public class BossService {
         public long pending;
         public long filtered;
         public long failed;
-        public Double avgMonthlyK; // 平均中位数K
+        public Double avgMonthlyK; // 月薪中点均值 K
     }
 
     /** 通用 name-value 项 */
@@ -812,14 +741,6 @@ public class BossService {
         public NameValue(String name, long value) { this.name = name; this.value = value; }
     }
 
-    /** 薪资桶 */
-    public static class BucketValue {
-        public String bucket;
-        public long value;
-        public BucketValue() {}
-        public BucketValue(String bucket, long value) { this.bucket = bucket; this.value = value; }
-    }
-
     /** 图表集合 */
     public static class Charts {
         public List<NameValue> byStatus;
@@ -828,7 +749,7 @@ public class BossService {
         public List<NameValue> byCompany;
         public List<NameValue> byExperience;
         public List<NameValue> byDegree;
-        public List<BucketValue> salaryBuckets;
+        public List<AnalyticsSalary.Bucket> salaryBuckets;
         public List<NameValue> dailyTrend; // date 作为 name
         public List<NameValue> hrActivity;
     }
@@ -860,7 +781,6 @@ public class BossService {
         charts.byCompany = new ArrayList<>();
         charts.byExperience = new ArrayList<>();
         charts.byDegree = new ArrayList<>();
-        charts.salaryBuckets = new ArrayList<>();
         charts.dailyTrend = new ArrayList<>();
         charts.hrActivity = new ArrayList<>();
 
@@ -872,25 +792,8 @@ public class BossService {
             resp.kpi.filtered = bossJobDataMapper.countByDeliveryStatusValue("已过滤");
             resp.kpi.failed = bossJobDataMapper.countByDeliveryStatusValue("投递失败");
 
-            // 平均中位数K（忽略面议）与 salaryBuckets
-            double sumMedian = 0.0;
-            long countMedian = 0;
-            double maxMedian = 0.0;
-            List<Double> medians = new ArrayList<>();
-            List<String> salaries = bossJobDataMapper.listNonNullSalaries();
-            if (salaries != null) {
-                for (String s : salaries) {
-                    SalaryInfo info = parseSalary(s);
-                    if (info != null && info.medianK != null) {
-                        double m = info.medianK;
-                        sumMedian += m;
-                        countMedian++;
-                        medians.add(m);
-                        if (m > maxMedian) maxMedian = m;
-                    }
-                }
-            }
-            resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
+            var salary = AnalyticsSalary.summarize(bossJobDataMapper.listNonNullSalaries(), value -> value);
+            resp.kpi.avgMonthlyK = salary.average();
 
             appendNameCounts(charts.byStatus, bossJobDataMapper.groupByDeliveryStatus());
             appendNameCounts(charts.byCity, bossJobDataMapper.topLocations());
@@ -901,30 +804,11 @@ public class BossService {
             appendNameCounts(charts.dailyTrend, bossJobDataMapper.groupByDailyTrend());
             appendNameCounts(charts.hrActivity, bossJobDataMapper.groupByHrActivity());
 
-            // salaryBuckets（基于中位数K按档统计，动态上限）
-            long b0_10 = 0, b10_15 = 0, b15_20 = 0, b20_top = 0, b_ge_top = 0;
-            int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5; // 向上取整到5的倍数
-            if (topEdge <= 20) topEdge = 25; // 避免区间过窄
-            for (double m : medians) {
-                if (m < 10) b0_10++;
-                else if (m < 15) b10_15++;
-                else if (m < 20) b15_20++;
-                else if (m < topEdge) b20_top++;
-                else b_ge_top++;
-            }
-            charts.salaryBuckets.add(new BucketValue("0-10K", b0_10));
-            charts.salaryBuckets.add(new BucketValue("10-15K", b10_15));
-            charts.salaryBuckets.add(new BucketValue("15-20K", b15_20));
-            charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
-            charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
-
+            charts.salaryBuckets = salary.buckets();
             resp.charts = charts;
             return resp;
         } catch (Exception e) {
-            log.error("获取Boss统计失败: {}", e.getMessage(), e);
-            // 失败时返回空集合，避免前端崩溃
-            resp.charts = charts;
-            return resp;
+            throw new IllegalStateException("无法读取 BOSS 投递统计", e);
         }
     }
 
@@ -950,7 +834,6 @@ public class BossService {
         charts.byCompany = new ArrayList<>();
         charts.byExperience = new ArrayList<>();
         charts.byDegree = new ArrayList<>();
-        charts.salaryBuckets = new ArrayList<>();
         charts.dailyTrend = new ArrayList<>();
         charts.hrActivity = new ArrayList<>();
 
@@ -970,34 +853,14 @@ public class BossService {
                         .or().like("hr_name", keyword));
             }
             if (filterHeadhunter) {
-                wrapper.and(w -> w.isNull("hr_position").or().notLike("hr_position", "猎头"));
+                wrapper.and(w -> w.isNull("hr_position").or(t -> t.notLike("hr_position", "猎头").notLike("hr_position", "獵頭")));
             }
-            wrapper.orderByDesc("created_at");
+            wrapper.orderByDesc("created_at", "id");
 
             List<BossJobDataEntity> all = bossJobDataMapper.selectList(wrapper);
 
-            // 内存进行薪资区间过滤（按中位数K）
-            List<BossJobDataEntity> filtered = new ArrayList<>();
-            double sumMedian = 0.0; long countMedian = 0;
-            for (BossJobDataEntity e : all) {
-                SalaryInfo info = parseSalary(e.getSalary());
-                boolean passSalary;
-                if (minK == null && maxK == null) {
-                    passSalary = true;
-                } else {
-                    if (info == null || info.medianK == null) passSalary = false; // 面议或不可解析
-                    else {
-                        boolean ok = true;
-                        if (minK != null) ok = ok && (info.medianK >= minK);
-                        if (maxK != null) ok = ok && (info.medianK <= maxK);
-                        passSalary = ok;
-                    }
-                }
-                if (passSalary) {
-                    filtered.add(e);
-                    if (info != null && info.medianK != null) { sumMedian += info.medianK; countMedian++; }
-                }
-            }
+            var filtered = AnalyticsSalary.matching(all, BossJobDataEntity::getSalary, minK, maxK);
+            var salary = AnalyticsSalary.summarize(filtered, BossJobDataEntity::getSalary);
 
             // KPI
             resp.kpi.total = filtered.size();
@@ -1005,7 +868,7 @@ public class BossService {
             resp.kpi.pending = filtered.stream().filter(e -> "未投递".equals(e.getDeliveryStatus())).count();
             resp.kpi.filtered = filtered.stream().filter(e -> "已过滤".equals(e.getDeliveryStatus())).count();
             resp.kpi.failed = filtered.stream().filter(e -> "投递失败".equals(e.getDeliveryStatus())).count();
-            resp.kpi.avgMonthlyK = countMedian > 0 ? Math.round((sumMedian / countMedian) * 100.0) / 100.0 : null;
+            resp.kpi.avgMonthlyK = salary.average();
 
             // Charts - 分组聚合（在内存中统计）
             Map<String, Long> byStatus = filtered.stream()
@@ -1052,44 +915,17 @@ public class BossService {
                     .sorted(Map.Entry.comparingByKey())
                     .forEach(en -> charts.dailyTrend.add(new NameValue(en.getKey(), en.getValue())));
 
-            // hrActivity（活跃状态非空的 hr_name 计数）
+            // 只统计抓取时可见的活跃状态，不按招聘者姓名分组。
             Map<String, Long> hrAct = filtered.stream()
                     .filter(e -> e.getHrActiveStatus() != null && !e.getHrActiveStatus().trim().isEmpty())
-                    .collect(Collectors.groupingBy(e -> nullSafe(e.getHrName()), Collectors.counting()));
+                    .collect(Collectors.groupingBy(e -> e.getHrActiveStatus().strip(), Collectors.counting()));
             hrAct.forEach((k, v) -> charts.hrActivity.add(new NameValue(k, v)));
 
-            // salaryBuckets（动态上限）
-            long b0_10=0,b10_15=0,b15_20=0,b20_top=0,b_ge_top=0;
-            double maxMedian = 0.0;
-            List<Double> medians = new ArrayList<>();
-            for (BossJobDataEntity e : filtered) {
-                SalaryInfo info = parseSalary(e.getSalary());
-                if (info == null || info.medianK == null) continue;
-                double m = info.medianK;
-                medians.add(m);
-                if (m > maxMedian) maxMedian = m;
-            }
-            int topEdge = (int) Math.ceil(maxMedian / 5.0) * 5;
-            if (topEdge <= 20) topEdge = 25;
-            for (double m : medians) {
-                if (m < 10) b0_10++;
-                else if (m < 15) b10_15++;
-                else if (m < 20) b15_20++;
-                else if (m < topEdge) b20_top++;
-                else b_ge_top++;
-            }
-            charts.salaryBuckets.add(new BucketValue("0-10K", b0_10));
-            charts.salaryBuckets.add(new BucketValue("10-15K", b10_15));
-            charts.salaryBuckets.add(new BucketValue("15-20K", b15_20));
-            charts.salaryBuckets.add(new BucketValue("20-" + topEdge + "K", b20_top));
-            charts.salaryBuckets.add(new BucketValue(">=" + topEdge + "K", b_ge_top));
-
+            charts.salaryBuckets = salary.buckets();
             resp.charts = charts;
             return resp;
         } catch (Exception e) {
-            log.error("获取Boss筛选统计失败: {}", e.getMessage(), e);
-            resp.charts = charts;
-            return resp;
+            throw new IllegalStateException("无法读取 BOSS 投递统计", e);
         }
     }
 
@@ -1104,7 +940,7 @@ public class BossService {
     private String nullSafe(String s) { return s == null || s.isEmpty() ? "未知" : s; }
 
     /**
-     * 列表查询（分页 + 筛选 + 关键词 + 薪资区间基于中位数K）
+     * 列表查询（分页 + 筛选 + 关键词 + 薪资区间按月薪中点 K）
      */
     public PagedResult listBossJobs(
             List<String> statuses,
@@ -1137,28 +973,15 @@ public class BossService {
 
         // 查询阶段过滤猎头：hr_position 不包含“猎头”或为空
         if (filterHeadhunter) {
-            wrapper.and(w -> w.isNull("hr_position").or().notLike("hr_position", "猎头"));
+            wrapper.and(w -> w.isNull("hr_position").or(t -> t.notLike("hr_position", "猎头").notLike("hr_position", "獵頭")));
         }
 
-        wrapper.orderByDesc("created_at");
+        wrapper.orderByDesc("created_at", "id");
 
         // 取符合条件的记录（猎头已在查询阶段过滤），随后在内存进行薪资区间过滤与分页
         List<BossJobDataEntity> all = bossJobDataMapper.selectList(wrapper);
 
-        List<BossJobDataEntity> filtered = new ArrayList<>();
-        for (BossJobDataEntity e : all) {
-            if (minK == null && maxK == null) {
-                filtered.add(e);
-            } else {
-                SalaryInfo info = parseSalary(e.getSalary());
-                if (info == null || info.medianK == null) continue; // 面议或不可解析
-                boolean ok = true;
-                if (minK != null) ok = ok && (info.medianK >= minK);
-                if (maxK != null) ok = ok && (info.medianK <= maxK);
-                if (ok) filtered.add(e);
-            }
-        }
-
+        var filtered = AnalyticsSalary.matching(all, BossJobDataEntity::getSalary, minK, maxK);
         int safePage = Math.max(1, page);
         int safeSize = Math.max(1, Math.min(size, 1000));
         int total = filtered.size();

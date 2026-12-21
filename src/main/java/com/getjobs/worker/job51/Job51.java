@@ -513,7 +513,7 @@ public class Job51 implements StandardJobService.Worker {
                         continue;
                     }
 
-                    if (candidate == null || candidate.getId() == null || Integer.valueOf(1).equals(candidate.getDelivered())
+                    if (candidate == null || candidate.getId() == null || candidate.isArchivedForDelivery() || Integer.valueOf(1).equals(candidate.getDelivered())
                             || checkedBatch.stream().anyMatch(item -> item.getId().equals(candidate.getId()))) continue;
                     if (checkedBatch.size() >= batchCapacity()) break;
 

@@ -185,6 +185,9 @@ public class ScheduledDeliveryService {
             map.put("pendingDelivery", budget.pending());
             map.put("deliveryBlockedReason", budget.reason());
             map.put("deliverySlots", budget.slots());
+            map.put("actionUsage", budget.actionUsage());
+            map.put("hourlyRemaining", budget.hourlyRemaining());
+            map.put("perRunLimit", budget.perRunLimit());
         } catch (RuntimeException unavailable) {
             log.warn("无法读取本机投递记录：{}", unavailable.getClass().getSimpleName());
             map.put("todayDeliveredCount", null);
@@ -235,6 +238,13 @@ public class ScheduledDeliveryService {
         if (activeQueue != run) return;
         activeQueue = null;
         jobStartGate.release(run.permit);
+    }
+
+    public JobMatchCandidateEntity.Care saveCare(long id, Map<String, Object> body) {
+        synchronized (jobStartGate) {
+            if (jobStartGate.busy() || jobStartGate.isClosed()) throw new Rejected("请等待任务退出后再核实岗位");
+            return resumeMatchService.saveCare(id, body);
+        }
     }
 
     public int clearCandidates(String platform) {
@@ -440,6 +450,7 @@ public class ScheduledDeliveryService {
         }
         if (grouped.containsKey("boss")) {
             String blocked = bossJobService.startBlock(false);
+            if (blocked == null) blocked = resumeMatchService.bossSelectionBlock(grouped.get("boss").size());
             if (blocked != null) throw new Rejected("BOSS：" + blocked + "。本批未启动，可取消勾选 BOSS 后重试");
         }
         return grouped;
@@ -464,7 +475,18 @@ public class ScheduledDeliveryService {
         boolean paused = false;
         try {
             // 入队到获得执行权之间，任一岗位失效都不能让剩余岗位自动开始。
-            if (!run.permit.stopped()) selection.resolve(resumeMatchService, null);
+            if (!run.permit.stopped()) {
+                selection.resolve(resumeMatchService, null);
+                if (grouped.containsKey("boss")) {
+                    String block = resumeMatchService.bossSelectionBlock(grouped.get("boss").size());
+                    if (block != null) {
+                        String message = "排队期间详情额度发生变化，本批未启动：" + block;
+                        saveLastRun(startedAt, message);
+                        if (statusListener != null) statusListener.accept(message);
+                        return;
+                    }
+                }
+            }
             int remaining = grouped.values().stream().mapToInt(List::size).sum();
             Consumer<JobProgressMessage> logCb = pm -> {
                 log.info("[跨平台定向投递][{}] {}", pm.getPlatform(), pm.getMessage());

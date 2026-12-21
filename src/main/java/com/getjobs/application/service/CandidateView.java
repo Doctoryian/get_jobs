@@ -13,21 +13,31 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /** 分页前完成筛选；动态公司规则和 HR 原文复用原有判断，不把一页重排冒充全池排序。 */
-public record CandidateView(String radar, String sort, String signal, Long round) {
+public record CandidateView(String radar, String sort, String signal, Long round, String lane,
+                            List<String> preferences, boolean strict, Integer commuteMax) {
+    public CandidateView(String radar, String sort, String signal, Long round) {
+        this(radar, sort, signal, round, "ALL", List.of(), false, null);
+    }
+
     public static final CandidateView DEFAULT = new CandidateView("ALL", "SCORE", "ALL", null);
 
     public boolean valid() {
         return Set.of("ALL", "ROUND", "NEW", "CHANGED", "REPEAT", "CLOSED", "REOPENED", "UNKNOWN", "REPOST", "ACTION")
                 .contains(radar) && Set.of("SCORE", "SEEN", "HR", "BLIND").contains(sort)
                 && Set.of("ALL", "ACTIVE", "BLOCKED", "OUTSOURCE", "CLEAR").contains(signal)
-                && (round == null || round >= 0);
+                && Set.of("ALL", "READY", "VERIFY", "ACTED", "STALE", "ARCHIVED").contains(lane)
+                && (commuteMax == null || commuteMax >= 0 && commuteMax <= 360)
+                && preferences.size() <= CandidateCare.KEYS.size() && CandidateCare.KEYS.containsAll(preferences)
+                && preferences.stream().distinct().count() == preferences.size() && (round == null || round >= 0);
     }
 
     void filter(LambdaQueryWrapper<JobMatchCandidateEntity> query) {
         if (!valid()) throw new IllegalArgumentException("候选池筛选条件无效");
         if (round != null) CandidateObservationQueries.filterRound(query, round, radar);
+        JobMatchCandidateMapper.filterLane(query, lane);
     }
 
     void order(QueryWrapper<JobMatchCandidateEntity> query) {
@@ -39,23 +49,42 @@ public record CandidateView(String radar, String sort, String signal, Long round
     }
 
     boolean needsSignals() {
-        return !"ALL".equals(signal) || "HR".equals(sort);
+        return !"ALL".equals(signal) || "HR".equals(sort) || gradeConditions() || checkEligibility();
     }
 
-    private record Hit(long id, LocalDateTime activity) {}
+    private boolean gradeConditions() {
+        return !preferences.isEmpty() || commuteMax != null;
+    }
+
+    private boolean checkEligibility() {
+        return "READY".equals(lane) || "VERIFY".equals(lane);
+    }
+
+    private record Hit(long id, LocalDateTime activity, int matched) {}
 
     ResumeMatchService.CandidatePage signalPage(QueryWrapper<JobMatchCandidateEntity> view, JobMatchCandidateMapper mapper,
-                                                 BossService boss, int page, int size, int minimum) {
+                                                 BossService boss, int page, int size, int minimum, boolean onlyDoubleRest,
+                                                 Consumer<List<JobMatchCandidateEntity>> review) {
         var hits = new ArrayList<Hit>();
-        // 分块只保留身份和排序值；全部材料仅回读最终一页。
-        view.select("id", "platform", "posting_key", "encrypt_id", "job_url", "company_name",
+        // 分块核对，不把全池材料带回前端；命中列表只保留身份与排序值。
+        if (gradeConditions() || checkEligibility() || onlyDoubleRest) JobMatchCandidateMapper.selectPoolFields(view);
+        else view.select("id", "platform", "posting_key", "encrypt_id", "job_url", "company_name",
                 "job_name", "jd_summary", JobMatchCandidateMapper.READ_DECISION + " AS decision");
         order(view);
         LocalDateTime cutoff = LocalDateTime.now().minusDays(7);
         for (int offset = 0; ; offset += 250) {
             var chunk = mapper.selectList(view.last("LIMIT 250 OFFSET " + offset));
             if (boss != null) boss.attachBossFacts(chunk);
+            if (gradeConditions() || onlyDoubleRest) CandidateCare.attach(mapper, chunk, this);
+            if (checkEligibility()) review.accept(chunk);
             for (var row : chunk) {
+                if (checkEligibility()) {
+                    boolean eligible = row.getDeliveryReview() != null && row.getDeliveryReview().revision() != null;
+                    if (eligible != "READY".equals(lane)) continue;
+                }
+                if (onlyDoubleRest && !CandidateCare.doubleRest(row)) continue;
+                var care = row.getCare();
+                if (strict && care != null && care.matched() != care.requested()) continue;
                 var f = row.getBossFacts();
                 boolean blocked = "SKIP_BLACKLIST".equals(row.getDecision()) || f != null && f.blacklistReason() != null;
                 boolean outsourcing = "SKIP_OUTSOURCING".equals(row.getDecision()) || (f != null ? f.outsourcingReason() != null
@@ -68,11 +97,12 @@ public record CandidateView(String radar, String sort, String signal, Long round
                     case "ACTIVE" -> activity != null && !activity.isBefore(cutoff);
                     default -> true;
                 };
-                if (matches) hits.add(new Hit(row.getId(), activity));
+                if (matches) hits.add(new Hit(row.getId(), activity, care == null ? 0 : care.matched()));
             }
             if (chunk.size() < 250) break;
         }
         if ("HR".equals(sort)) hits.sort(Comparator.comparing(Hit::activity, Comparator.nullsLast(Comparator.reverseOrder())));
+        if (gradeConditions()) hits.sort(Comparator.comparingInt(Hit::matched).reversed());
         int current = Math.min(page, Math.max(1, (hits.size() + size - 1) / size));
         var ids = hits.stream().skip((long) (current - 1) * size).limit(size).map(Hit::id).toList();
         List<JobMatchCandidateEntity> rows = new ArrayList<>();
@@ -83,6 +113,7 @@ public record CandidateView(String radar, String sort, String signal, Long round
             rows.sort(Comparator.comparingInt(row -> ids.indexOf(row.getId())));
             if (boss != null) boss.attachBossFacts(rows);
             CandidateRadar.attach(mapper, rows, round);
+            CandidateCare.attach(mapper, rows, this);
         }
         return new ResumeMatchService.CandidatePage(rows, hits.size(), current, size, minimum);
     }

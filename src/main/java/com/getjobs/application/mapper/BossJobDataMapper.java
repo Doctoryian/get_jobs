@@ -107,7 +107,7 @@ public interface BossJobDataMapper extends BaseMapper<BossJobDataEntity> {
     @Select("SELECT substr(created_at, 1, 10) AS name, COUNT(*) AS cnt FROM boss_data GROUP BY name ORDER BY name")
     List<NameCount> groupByDailyTrend();
 
-    @Select("SELECT hr_name AS name, COUNT(*) AS cnt FROM boss_data WHERE hr_active_status IS NOT NULL AND TRIM(hr_active_status) <> '' GROUP BY hr_name")
+    @Select("SELECT TRIM(hr_active_status) AS name, COUNT(*) AS cnt FROM boss_data WHERE hr_active_status IS NOT NULL AND TRIM(hr_active_status) <> '' GROUP BY TRIM(hr_active_status)")
     List<NameCount> groupByHrActivity();
 
     @Update("PRAGMA wal_checkpoint(TRUNCATE)")

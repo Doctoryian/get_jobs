@@ -52,7 +52,27 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
 
     static LambdaQueryWrapper<JobMatchCandidateEntity> analyticsFields() {
         return new QueryWrapper<JobMatchCandidateEntity>().select("platform", "keyword", "delivered",
-                READ_DECISION + " AS decision", READ_SCORE + " AS score").lambda();
+                "CASE WHEN " + READ_DECISION + "='MATCH' AND " + HELD + " THEN 'MATCH_HELD' ELSE "
+                        + READ_DECISION + " END AS decision", READ_SCORE + " AS score").lambda();
+    }
+
+    static void filterLane(LambdaQueryWrapper<JobMatchCandidateEntity> query, String lane) {
+        if ("ACTED".equals(lane)) query.eq(JobMatchCandidateEntity::getDelivered, 1);
+        else if (!"ALL".equals(lane)) {
+            query.eq(JobMatchCandidateEntity::getDelivered, 0);
+            String archived = "(id IN (SELECT candidate_id FROM gj_candidate_care WHERE archived=1) OR "
+                    + READ_DECISION + "='SKIP_CLOSED')";
+            if ("ARCHIVED".equals(lane)) query.apply(archived);
+            else {
+                query.apply("NOT " + archived);
+                query.apply(("STALE".equals(lane) ? "" : "NOT ") + STALE);
+            }
+        }
+    }
+
+    static void filterClearable(LambdaQueryWrapper<JobMatchCandidateEntity> query) {
+        query.eq(JobMatchCandidateEntity::getDelivered, 0).isNull(JobMatchCandidateEntity::getDeliveryTrace)
+                .apply("id NOT IN (SELECT candidate_id FROM gj_candidate_observation WHERE action_pending=1)");
     }
 
     static void filterDecision(LambdaQueryWrapper<JobMatchCandidateEntity> q, String decision) {
@@ -61,7 +81,7 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
 
     static void filterPending(LambdaQueryWrapper<JobMatchCandidateEntity> q, int minimum) {
         filterDecision(q.eq(JobMatchCandidateEntity::getDelivered, 0), "MATCH");
-        q.between(JobMatchCandidateEntity::getScore, minimum, 100);
+        q.between(JobMatchCandidateEntity::getScore, minimum, 100).apply("NOT " + HELD);
     }
 
     static void filterScored(LambdaQueryWrapper<JobMatchCandidateEntity> q, int minimum) {
@@ -74,10 +94,7 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
         else q.apply(READ_DECISION + " NOT IN ('MATCH','SCORE_FAILED','NEEDS_REVIEW','MISSING_INFO','NO_AI')");
     }
 
-    static void filterTags(LambdaQueryWrapper<JobMatchCandidateEntity> query, boolean onlyDoubleRest, boolean hideRedFlags) {
-        if (onlyDoubleRest) {
-            query.apply("instr(',' || replace(replace(benefit_tags, '，', ','), ' ', '') || ',', {0}) > 0", ",双休,");
-        }
+    static void filterTags(LambdaQueryWrapper<JobMatchCandidateEntity> query, boolean hideRedFlags) {
         if (hideRedFlags) {
             query.apply("trim(coalesce(red_flag_tags, ''), ' ,，') = ''");
         }

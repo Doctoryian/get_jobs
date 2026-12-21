@@ -4,7 +4,75 @@ import {
   type DeliveryTrace, type Platform, type Workspace,
 } from './workspace.ts'
 
+export const conditionNames = {
+  rest: '周末双休', month13: '至少 13 薪', month14: '至少 14 薪', bonus: '年终奖',
+  lunch: '午休', annual: '年假', insurance: '社保 / 五险', fund: '住房公积金', fullFund: '足额公积金',
+  overtime: '不加班', travel: '不出差', direct: '非外包 / 直签', remote: '可远程办公', meals: '工作餐 / 餐补', medical: '补充医疗',
+} as const
+export type ConditionKey = keyof typeof conditionNames
+export type Preferences = { keys: ConditionKey[]; strict: boolean; commuteMax: number | null }
+export const emptyPreferences: Preferences = { keys: [], strict: false, commuteMax: null }
+export const preferenceKey = 'getjob.candidate-preferences.v1'
+export type CandidateCare = {
+  revision: number; archived: boolean; stale: boolean; commuteMinutes: number | null
+  answers: Partial<Record<ConditionKey, boolean>>
+  conditions: Partial<Record<ConditionKey, {
+    state: 'YES' | 'NO' | 'VERIFY' | 'CONFLICT'; source: keyof typeof JD_SOURCES | 'JD' | 'SALARY' | 'TITLE' | 'AI' | 'USER' | 'MIXED'; evidence: string
+  }>>
+  matched: number; requested: number
+}
+
+export function confirmedConditions(care: CandidateCare) {
+  const facts = care.conditions
+  return (Object.keys(conditionNames) as ConditionKey[]).filter(key => facts[key]?.state === 'YES' &&
+    !(key === 'month13' && facts.month14?.state === 'YES') && !(key === 'fund' && facts.fullFund?.state === 'YES'))
+}
+
+export function verifiedBenefits(item: CandidateItem) {
+  if (!item.care) return item.benefitTags || ''
+  return confirmedConditions(item.care).map(key => conditionNames[key]).join('、')
+}
+
+export function clearPoolPrompt(scope: string) {
+  return '清空' + scope + '所有未操作的候选、归档及核实信息？不限于本页或筛选结果，不能撤销。已有操作及求职进度保留。'
+}
+
+export function clearPoolReceipt(scope: string, result: { success?: boolean; removed?: number } | null) {
+  const removed = result?.removed
+  if (result?.success !== true || removed == null || !Number.isSafeInteger(removed) || removed < 0) {
+    throw new Error('未收到有效清空回执')
+  }
+  return scope + '已清空 ' + removed + ' 条未操作的候选记录，已有操作保留。'
+}
+
+export function parseMinutes(text: string) {
+  if (text === '') return null
+  return /^\d{1,3}$/.test(text) && Number(text) <= 360 ? Number(text) : undefined
+}
+
+export function readPreferences(raw: string | null): Preferences | null {
+  if (!raw) return null
+  try {
+    const value = JSON.parse(raw)
+    if (!value || typeof value !== 'object' || Object.keys(value).length !== 3) return null
+    const { keys, strict, commuteMax } = value
+    if (!Array.isArray(keys) || !keys.every(k => typeof k === 'string' && Object.hasOwn(conditionNames, k)) ||
+        keys.length !== new Set(keys).size || typeof strict !== 'boolean' ||
+        !(commuteMax === null || Number.isInteger(commuteMax) && commuteMax >= 0 && commuteMax <= 360)) return null
+    return { keys, strict, commuteMax }
+  } catch {
+    return null // 已损坏或旧格式不应误筛掉岗位
+  }
+}
+
+export function applyPreferences(params: URLSearchParams, prefs: Preferences) {
+  if (prefs.keys.length) params.set('prefer', prefs.keys.join(','))
+  if (prefs.commuteMax !== null) params.set('commuteMax', String(prefs.commuteMax))
+  if (prefs.strict && (prefs.keys.length || prefs.commuteMax !== null)) params.set('strict', 'true')
+}
+
 export interface CandidateItem {
+  care?: CandidateCare
   id: number
   platform: Platform
   keyword?: string
@@ -95,6 +163,8 @@ function validScore(score: number) {
 // 历史 MATCH 不随设置改写，展示、导出和勾选都要再用本次查询的门槛判断。
 export function matchIssue(item: CandidateItem, minimum: number | null) {
   if (isClosedCandidate(item)) return '岗位已关闭'
+  if (item.care?.archived) return '已手动归档'
+  if (item.care?.stale) return '超过 30 天未观察'
   if (item.decision !== 'MATCH') return ''
   if (!validScore(item.score)) return '分数待核实'
   const threshold = currentMinimum(minimum)

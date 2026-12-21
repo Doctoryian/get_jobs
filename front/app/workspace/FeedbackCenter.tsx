@@ -106,18 +106,49 @@ export function FeedbackCenter({ desk, job }: { desk: Desk; job: Job }) {
   </div>
 }
 
-export function OutcomeReview({ desk }: { desk: Desk }) {
+export function OutcomeReview({ desk, open }: { desk: Desk; open: (id: string) => void }) {
+  const [limit, setLimit] = useState(5)
+  useEffect(() => {
+    function visit() {
+      if (window.location.hash !== '#outcomes') return
+      const panel = document.getElementById('outcomes')
+      if (panel instanceof HTMLDetailsElement) {
+        panel.open = true
+        panel.scrollIntoView({ block: 'start' })
+      }
+    }
+    visit()
+    window.addEventListener('hashchange', visit)
+    return () => window.removeEventListener('hashchange', visit)
+  }, [])
   const [dimension, setDimension] = useState<'byChannel' | 'byVersion' | 'byDirection'>('byChannel')
   const stats = observedOutcomes(desk.data, desk.today)
-  return <details className="ws-disclosure">
+  return <details id="outcomes" className="ws-disclosure scroll-mt-6">
     <summary>投递效果 · 完整观察 7 天 · {stats.eligible} 次</summary>
     <p className="ws-muted">本浏览器全部本人确认投递，含投递日的前 7 个完整自然日。仅计明确关联的结果，同次投递多轮面试只计一次。尚未满窗 {stats.waiting}，未关联版本 {stats.unknownVersion}，岗位已移除 {stats.missingJob}。未登记不等于未收到，不据此排名。</p>
     {stats.eligible ? <>
+      <dl className="grid grid-cols-3 gap-2" aria-label="首七日已登记结果">
+        {([['回复', stats.replies], ['有面试', stats.interviews], ['录用邀约', stats.offers]] as const).map(([label, count]) =>
+          <div key={label} className="min-w-0 rounded-xl border border-primary/15 bg-primary/[.06] p-3">
+            <dt className="text-xs text-muted-foreground">{label}</dt>
+            <dd className="mt-1 font-semibold tabular-nums text-primary">{count} / {stats.eligible}</dd>
+          </div>)}
+      </dl>
       <SelectField label="观察维度" value={dimension} options={{ byChannel: '按渠道', byDirection: '按岗位方向（原职位名）', byVersion: '按实际版本' }}
         onChange={event => setDimension(event.target.value as typeof dimension)} />
-      <ul className="ws-lines" aria-label="等窗口投递结果">{[stats, ...stats[dimension]].map((g, i) =>
+      <ul className="ws-lines" aria-label="等窗口投递结果">{stats[dimension].map((g, i) =>
         <li key={i} className="ws-break"><strong>{g.label}</strong>
           <span>回复 {g.replies}/{g.base} · 有面试 {g.interviews}/{g.base} · 录用邀约 {g.offers}/{g.base}</span></li>)}</ul>
+      {stats.checks.length > 0 && <div className="ws-stack">
+        <h3 className="text-sm font-semibold">满 7 天未登记反馈 · {stats.checks.length} 个岗位</h3>
+        <p className="ws-muted">从最近一次本人确认投递算起。先核对原平台，再决定是否跟进；不自动发消息，也不判定拒绝。</p>
+        <ul className="ws-lines" aria-label="尚未登记反馈的岗位">{stats.checks.slice(0, limit).map(({ job, day }) =>
+          <li key={job.id}>
+            <div className="ws-row-main ws-break"><strong>{job.company} · {job.title}</strong><p className="ws-muted">最近投递 {day}</p></div>
+            <Button size="sm" variant="outline" onClick={() => open(job.id)}>查看投递记录</Button>
+          </li>)}</ul>
+        {limit < stats.checks.length && <Button size="sm" variant="outline" onClick={() => setLimit(limit + 5)}>再看 5 个岗位</Button>}
+      </div>}
     </> : <p className="ws-muted">暂无完整观察样本。</p>}
   </details>
 }

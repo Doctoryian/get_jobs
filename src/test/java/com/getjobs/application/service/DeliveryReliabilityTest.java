@@ -387,6 +387,65 @@ class DeliveryReliabilityTest {
         });
     }
 
+    @Test void actionBreakdownSharesTheCapAndRollsBackWithTheReservation() {
+        config.batchUpdateConfigs(Map.of(KEY_DAILY_LIMIT, "7", KEY_TODAY_DATE, LocalDate.now().toString(), KEY_TODAY_COUNT, "2"));
+        assertEquals(Map.of("bossFirst", 0, "bossRepeat", 0, "liepinChat", 0, "application", 0, "unclassified", 2),
+                scheduler.getStatusMap().get("actionUsage"), "旧版占用不可猜测分类");
+        var chat = pool.reserveDelivery("liepin", List.of(row));
+        pool.finishDelivery(chat.id());
+        row.setPlatform("boss");
+        var first = pool.reserveDelivery("boss", List.of(row));
+        pool.finishDelivery(first.id());
+        var before = scheduler.getStatusMap().get("actionUsage");
+        var repeat = pool.reserveRepeatChat(List.of(row));
+        pool.cancelBeforeClick(repeat);
+        assertEquals(before, scheduler.getStatusMap().get("actionUsage"));
+        repeat = pool.reserveRepeatChat(List.of(row));
+        pool.finishDelivery(repeat.id());
+        row.setPlatform("51job");
+        var second = new JobMatchCandidateEntity();
+        second.setId(2L);
+        second.setPlatform("51job");
+        var batch = pool.reserveDelivery("51job", List.of(row, second));
+        assertEquals(0, pool.deliverySlots(), "未确认占位也要计入共享限制");
+        assertEquals(Map.of("bossFirst", 1, "bossRepeat", 1, "liepinChat", 1, "application", 2, "unclassified", 2),
+                scheduler.getStatusMap().get("actionUsage"));
+        pool.finishDelivery(batch.id());
+        assertEquals(7, pool.getTodayDeliveredCount());
+        assertEquals(5, risk.getHourlyDeliveredCount());
+        assertEquals(0, pool.deliverySlots());
+        assertThrows(IllegalStateException.class, () -> pool.reserveDelivery("51job", List.of(row)));
+        config.writeConfig("DELIVERY_DAILY_ACTIONS", "invalid");
+        assertEquals(7, ((Map<?, ?>) scheduler.getStatusMap().get("actionUsage")).get("unclassified"));
+        assertEquals(0, pool.deliverySlots(), "损坏的分项不能增加总余量");
+    }
+
+    @Test void actionBreakdownWriteFailurePreventsChargeAndClick() {
+        db.execute("""
+                CREATE TRIGGER reject_action BEFORE INSERT ON config WHEN new.config_key = 'DELIVERY_DAILY_ACTIONS'
+                BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END
+                """);
+        withQueue(() -> {
+            assertTrue(api.deliverSelectedAcrossPlatforms(selection).getStatusCode().is2xxSuccessful());
+            tasks.remove().run();
+            verify(button, never()).click();
+            assertNull(pool.pendingDelivery());
+            assertEquals(0, pool.getTodayDeliveredCount());
+            assertEquals(0, risk.getHourlyDeliveredCount());
+            assertFalse(gate.busy());
+        });
+    }
+
+    @Test void bossSelectionMustFitTheWholeDetailWindowAndMustNotConsumeItDuringPreflight() {
+        int cap = pool.getPacePresetEnum().maxCardClicksPerHour;
+        config.writeConfig(AccountRiskService.KEY_HOURLY_CARD_TIMESTAMPS,
+                String.join(",", java.util.Collections.nCopies(cap - 1, String.valueOf(System.currentTimeMillis()))));
+        assertNull(pool.bossSelectionBlock(1));
+        assertTrue(pool.bossSelectionBlock(2).contains("详情"));
+        assertEquals(cap - 1, risk.getHourlyCardClickCount());
+        assertNull(pool.deliveryBlock(1), "BOSS 详情限制不影响其他平台");
+    }
+
     @Test void reservationFailureRollsBackAllCountersAndDoesNotClick() {
         db.execute("""
                 CREATE TRIGGER reject_pending BEFORE INSERT ON config WHEN new.config_key = 'DELIVERY_PENDING_REVIEW'

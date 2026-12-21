@@ -137,6 +137,10 @@ public class ResumeMatchController {
             @RequestParam(value = "sort", defaultValue = "SCORE") String sort,
             @RequestParam(value = "signal", defaultValue = "ALL") String signal,
             @RequestParam(value = "roundId", required = false) Long roundId,
+            @RequestParam(value = "lane", defaultValue = "ALL") String lane,
+            @RequestParam(value = "prefer", defaultValue = "") String prefer,
+            @RequestParam(value = "commuteMax", required = false) Integer commuteMax,
+            @RequestParam(value = "strict", defaultValue = "false") boolean strict,
             @RequestParam(value = "review", defaultValue = "false") boolean review
     ) {
         if (roundId != null && roundId < 1) return ResponseEntity.badRequest().body(Map.of("success", false, "message", "观察轮次无效"));
@@ -145,7 +149,8 @@ public class ResumeMatchController {
             return ResponseEntity.status(409).body(Map.of("success", false, "message", "所选轮次不存在或已过期，请重新选择最近一轮。"));
         }
         Long selectedRound = "ALL".equals(radar) && roundId == null ? null : ((Number) round.get("id")).longValue();
-        var options = new CandidateView(radar, sort, signal, selectedRound);
+        var options = new CandidateView(radar, sort, signal, selectedRound, lane,
+                prefer.isEmpty() ? java.util.List.of() : java.util.List.of(prefer.split(",", -1)), strict, commuteMax);
         if (!options.valid() || page < 1 || size < 1 || size > 300 || (candidateId != null && candidateId <= 0)
                 || (minScore != null && (minScore < 0 || minScore > 100))) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "候选岗位查询参数无效"));
@@ -156,6 +161,19 @@ public class ResumeMatchController {
         return ResponseEntity.ok(Map.of("success", true, "items", result.items(), "count", result.items().size(),
                 "total", result.total(), "page", result.page(), "size", result.size(), "minScore", result.minimum(),
                 "round", round));
+    }
+
+    @PutMapping("/candidates/{id}/care")
+    public ResponseEntity<Map<String, Object>> saveCare(@PathVariable("id") long id, @RequestBody Map<String, Object> body) {
+        try {
+            var care = scheduledDeliveryService.saveCare(id, body);
+            return ResponseEntity.ok(Map.of("success", true, "care", care));
+        } catch (IllegalArgumentException invalid) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请核对岗位条件和单程通勤分钟数（0–360）"));
+        } catch (IllegalStateException conflict) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message",
+                    "记录已变化、任务进行中或存在待核实操作。请刷新核对；已有操作的岗位不能归档。"));
+        }
     }
 
     @GetMapping("/candidates/{id}/review-image")

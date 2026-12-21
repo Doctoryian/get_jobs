@@ -46,6 +46,51 @@ public interface CandidateObservationQueries {
             """)
     void ensureObservations();
 
+    // 只保存用户的布尔核实结果和单程分钟；无家庭地址、路线或模型输出。
+    @Update("""
+            CREATE TABLE IF NOT EXISTS gj_candidate_care (
+                candidate_id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, archived INTEGER NOT NULL,
+                commute_minutes INTEGER, yes_keys TEXT NOT NULL, no_keys TEXT NOT NULL
+            )
+            """)
+    void ensureCare();
+
+    record CareData(long id, int revision, boolean archived, Integer commuteMinutes, String yesKeys,
+                    String noKeys, boolean stale) {}
+
+    // 不用 updated_at 判定时效：改文案、改配置都不是新观察。没有观察时间的旧数据不推断过期。
+    String STALE = " (delivered=0 AND coalesce(julianday('now','localtime','-30 days') > "
+            + "(SELECT julianday(max(observed_at)) FROM gj_candidate_observation WHERE candidate_id=gj_job_match_candidate.id),0))";
+    String HELD = "(id IN (SELECT candidate_id FROM gj_candidate_care WHERE archived=1) OR " + STALE + ")";
+    String IDS = "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>";
+
+    @Select("<script>SELECT id, coalesce(c.revision,0), coalesce(c.archived,0), c.commute_minutes, "
+            + "coalesce(c.yes_keys,''), coalesce(c.no_keys,'')," + STALE
+            + " FROM gj_job_match_candidate LEFT JOIN gj_candidate_care c ON c.candidate_id=id WHERE id IN " + IDS + "</script>")
+    List<CareData> candidateCare(@Param("ids") List<Long> ids);
+
+    @Select("SELECT EXISTS(SELECT 1 FROM gj_candidate_care WHERE candidate_id=#{id} AND archived=1)")
+    boolean archived(long id);
+
+    @Select("<script>SELECT count(*) FROM gj_job_match_candidate WHERE id IN " + IDS + " AND " + HELD + "</script>")
+    int countHeld(@Param("ids") List<Long> ids);
+
+    @Insert("""
+            INSERT INTO gj_candidate_care(candidate_id,revision,archived,commute_minutes,yes_keys,no_keys)
+            VALUES(#{id},1,#{archived},#{commuteMinutes},#{yesKeys},#{noKeys})
+            ON CONFLICT(candidate_id) DO NOTHING
+            """)
+    int createCare(CareData care);
+
+    @Update("""
+            UPDATE gj_candidate_care SET revision=revision+1, archived=#{archived}, commute_minutes=#{commuteMinutes},
+                yes_keys=#{yesKeys}, no_keys=#{noKeys} WHERE candidate_id=#{id} AND revision=#{revision}
+            """)
+    int updateCare(CareData care);
+
+    @Update("DELETE FROM gj_candidate_care WHERE candidate_id NOT IN (SELECT id FROM gj_job_match_candidate)")
+    void removeClearedCare();
+
     @Update("CREATE INDEX IF NOT EXISTS gj_observation_round ON gj_candidate_observation(round_id, kind)")
     void ensureRoundIndex();
 

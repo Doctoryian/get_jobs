@@ -1591,6 +1591,10 @@ public class Boss {
                 stopRun("未能核实本机岗位记录，未发起沟通");
                 return false;
             }
+            if (candidate.isArchivedForDelivery()) {
+                filter("岗位已手动归档");
+                return false;
+            }
             if (bossService.isPostingClosed(id)) {
                 filter("岗位已关闭");
                 return false;

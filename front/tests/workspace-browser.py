@@ -8,7 +8,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 
@@ -121,7 +121,10 @@ def local_route(context, origin, calls, blocked):
         prefix = "/api/" + platform
         fixtures[prefix + "/config"] = {"config": {}, "options": options}
         fixtures[prefix + "/list"] = {"items": [], "total": 0, "page": 1, "size": 20}
-        fixtures[prefix + "/stats"] = {"kpi": {}, "charts": {key: [] for key in chart_keys}}
+        fixtures[prefix + "/stats"] = {
+            "kpi": {"total": 0, "delivered": 0, "pending": 0, "filtered": 0, "failed": 0, "avgMonthlyK": None},
+            "charts": {key: [] for key in chart_keys},
+        }
 
     def route_request(route):
         url = route.request.url
@@ -737,7 +740,7 @@ def legacy_routes(browser, origin):
     routes = {
         "/": "今天", "/env-config": "环境配置", "/ai-config": "AI 与通知",
         "/boss": "BOSS 直聘", "/liepin": "猎聘配置", "/51job": "51job配置", "/zhilian": "智联招聘配置",
-        "/boss/analysis": "Boss 投递分析", "/51job/analysis": "51job 投递分析", "/zhilian/analysis": "智联 投递分析",
+        "/liepin/analysis": "猎聘投递分析", "/boss/analysis": "Boss 投递分析", "/51job/analysis": "51job 投递分析", "/zhilian/analysis": "智联 投递分析",
     }
     for width, height in ((1440, 1024), (390, 844), (320, 760)):
         for theme in ("light", "dark"):
@@ -772,7 +775,7 @@ def legacy_routes(browser, origin):
                 if path == "/boss":
                     expect(page.locator("[aria-label='BOSS 可用额度']")).to_contain_text("详情剩余 33 次")
                     expect(button(page, "抓岗预览（不投递）")).to_be_disabled()
-                    expect(button(page, "开始自动投递")).to_be_disabled()
+                    expect(button(page, "按规则重新找岗并投递")).to_be_disabled()
                 if path == "/env-config":
                     switch = page.get_by_role("switch", name="企业微信发送开关")
                     expect(switch).to_have_attribute("aria-checked", "false")
@@ -793,7 +796,185 @@ def legacy_routes(browser, origin):
             assert not blocked and not page_errors, (width, theme, blocked, page_errors)
             assert state(page) is None
             context.close()
-    print("✓ 10 个直达页与猎聘内嵌分析：1440/390/320px × 深浅主题，含原表单与浮层", flush=True)
+    print("✓ 11 个直达页与猎聘内嵌分析：1440/390/320px × 深浅主题，含原表单与浮层", flush=True)
+
+
+def delivery_analysis(browser, origin, pictures):
+    """A real tab and export under synthetic, read-only platform APIs."""
+    context = browser.new_context(viewport={"width": 1536, "height": 1024}, reduced_motion="reduce", service_workers="block")
+    page = context.new_page()
+    blocked, errors, requests = [], [], []
+    local_route(context, origin, [], blocked)
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    context.add_init_script("if(!localStorage.getItem('theme')) localStorage.setItem('theme','light')")
+
+    def pairs(names, counts):
+        return [{"name": name, "value": value} for name, value in zip(names, counts, strict=True)]
+
+    def records(route):
+        parts = urlsplit(route.request.url)
+        assert route.request.method == "GET"
+        query = dict(parse_qsl(parts.query))
+        requests.append((parts.path, query.copy()))
+        keyword = query.get("keyword")
+        total = 1 if keyword else 500
+        if parts.path.endswith("/stats"):
+            if keyword == "异常样本":
+                route.fulfill(json={"kpi": {}, "charts": {}})
+                return
+            counts = [0, 0, 1, 0, 0] if keyword else [39, 89, 148, 119, 75]
+            route.fulfill(json={
+                "kpi": {"total": total, "delivered": 1 if keyword else 29, "pending": 0 if keyword else 371,
+                        "filtered": 0 if keyword else 100, "failed": 0, "avgMonthlyK": 17.5 if keyword else 20.34},
+                "charts": {
+                    "byIndustry": pairs(["计算机软件", "互联网", "电子商务", "智能硬件", "电子与半导体", "通信", "智能制造"],
+                                        [90, 87, 51, 28, 22, 16, 15]),
+                    "byCompany": pairs(["云岚科技", "星河创新", "远山智能"], [9, 8, 4]),
+                    "byCity": pairs(["深圳", "广州", "杭州"], [280, 160, 60]),
+                    "byExperience": pairs(["3-5年", "5-10年", "1-3年", "经验不限", "10年以上"], [176, 141, 98, 59, 26]),
+                    "byDegree": pairs(["本科", "大专", "学历不限", "硕士"], [338, 113, 39, 10]),
+                    "hrActivity": [] if keyword else pairs(["今日活跃", "本周活跃"], [98, 61]),
+                    "salaryBuckets": [{"bucket": name, "value": count} for name, count in
+                                      zip(["0-10K", "10-15K", "15-20K", "20-25K", ">=25K"], counts, strict=True)],
+                },
+            })
+            return
+        index, size = int(query["page"]), int(query["size"])
+        start = (index - 1) * size
+        items = [{"id": n + 1, "jobName": "供应链产品经理" if not n else f"合成岗位 {n + 1}",
+                  "companyName": "云岚科技" if not keyword else "=测试公司", "location": "深圳",
+                  "salary": "15-20K·14薪", "experience": "3-5年", "degree": "本科", "hrName": "示例 HR",
+                  "jobUrl": APPLICATION if n else "javascript:alert(1)", "hrActiveStatus": "刚刚活跃",
+                  "deliveryStatus": "已投递" if n < 29 else ("未投递" if n < 400 else "已过滤"),
+                  "jobDescription": "双休，五险一金，年度体检。", "recruitmentStatus": "招聘中"}
+                 for n in range(start, min(start + size, total))]
+        route.fulfill(json={"items": items, "page": index, "size": size, "total": total})
+
+    for name in ("stats", "list"):
+        context.route(origin + "/api/boss/" + name + "**", records)
+    page.goto(origin + "/boss")
+    tab(page, "投递分析")
+    panel = page.get_by_role("region", name="投递分析", exact=True)
+    expect(panel.get_by_role("region", name="投递概览")).to_contain_text("20.34K")
+    expect(panel.get_by_text("5.8%", exact=True)).to_be_visible()
+    expect(panel.get_by_text("470 个有效样本")).to_be_visible()
+    expect(panel.get_by_text("岗位列表", exact=True)).to_be_visible()
+    assert panel.locator("canvas").evaluate("""c => c.getContext('2d').getImageData(0,0,360,360).data.some(x => x)""")
+    assert_width(page)
+    button(page, "展开侧边栏").click()
+    for theme, width, height in (("light", 1536, 1090), ("dark", 1536, 1090), ("light", 390, 850)):
+        if page.locator("html").get_attribute("class") != theme:
+            button(page, "切换深色主题" if theme == "dark" else "切换浅色主题").click()
+            expect(page.locator("html")).to_have_class(theme)
+        page.set_viewport_size({"width": width, "height": height})
+        assert_width(page)
+        page.wait_for_function("""() => {
+            const c = document.querySelector('canvas')
+            const [r,g,b] = c.getContext('2d').getImageData(330,180,1,1).data
+            return getComputedStyle(c.closest('section').querySelectorAll('li i')[1]).backgroundColor ===
+                'rgb(' + [r,g,b].join(', ') + ')'
+        }""", timeout=4000)
+        if pictures:
+            page.get_by_role("tab", name="投递分析").evaluate("node => window.scrollTo(0, node.getBoundingClientRect().top + scrollY - 18)")
+            page.screenshot(path=pictures / f"analytics-{theme}-{width}.png", animations="disabled")
+    page.set_viewport_size({"width": 1536, "height": 1024})
+    button(panel, "展开 7 项行业").click()
+    expect(panel.get_by_text("智能制造", exact=True)).to_be_visible()
+    button(panel, "公司").click()
+    expect(panel.get_by_text("远山智能", exact=True)).to_be_visible()
+    button(panel, "学历").click()
+    expect(panel.get_by_text("学历不限", exact=True)).to_be_visible()
+    button(panel, "HR 活跃").click()
+    activity = panel.get_by_role("list", name="HR 活跃岗位数")
+    expect(activity).to_contain_text("今日活跃98")
+    expect(activity).not_to_contain_text("示例 HR")
+    expect(panel.get_by_text("按采集时的活跃状态统计，不代表当前在线。")).to_be_visible()
+    button(panel, "查看岗位详情：供应链产品经理 · 云岚科技").click()
+    expect(dialog(page)).to_contain_text("双休，五险一金")
+    expect(dialog(page).get_by_role("link")).to_have_count(0)
+    dialog(page).get_by_text("选择或复制岗位原文").click()
+    button(dialog(page), "全选").click()
+    assert dialog(page).locator("textarea").evaluate("e => e.selectionEnd === e.value.length && !e.selectionStart")
+    page.keyboard.press("Escape")
+    expect(dialog(page)).to_have_count(0)
+    button(panel, "下一页").click()
+    expect(panel.get_by_text("合成岗位 21", exact=True)).to_be_visible()
+    button(panel, "更多筛选").click()
+    panel.get_by_label("最低月薪 (K)").fill("25")
+    panel.get_by_label("最高月薪 (K)").fill("20")
+    expect(button(panel, "应用筛选")).to_be_disabled()
+    expect(button(panel, "导出 CSV")).to_be_disabled()
+    panel.get_by_label("最低月薪 (K)").fill("12.5")
+    panel.get_by_label("过滤猎头岗位").check()
+    panel.get_by_label("城市").fill("深圳")
+    button(panel, "已投递").click()
+    panel.get_by_label("搜索岗位").fill("供应链")
+    for width in (390, 320, 820, 1440):
+        page.set_viewport_size({"width": width, "height": 880})
+        assert_width(page)
+    panel.get_by_label("搜索岗位").press("Enter")
+    expect(panel.get_by_role("region", name="投递概览")).to_contain_text("17.5K")
+    expect(button(panel, "HR 活跃")).to_have_count(0)
+    with page.expect_download() as received:
+        button(panel, "导出 CSV").click()
+    csv = received.value.path().read_text(encoding="utf-8-sig")
+    assert "'=测试公司" in csv and "javascript:" not in csv and len(csv.splitlines()) == 2
+    assert {path for path, _ in requests[-3:]} == {"/api/boss/stats", "/api/boss/list"}
+    for _, query in requests[-3:]:
+        assert query.pop("page", "1") == "1"
+        query.pop("size", None)
+        assert query == {"minK": "12.5", "maxK": "20", "filterHeadhunter": "true", "keyword": "供应链",
+                         "location": "深圳", "statuses": "已投递"}, query
+    panel.get_by_label("搜索岗位").fill("异常样本")
+    button(panel, "应用筛选").click()
+    expect(panel.get_by_role("alert")).to_contain_text("统计数据不完整")
+    expect(panel.get_by_role("region", name="投递概览")).to_have_count(0)
+    expect(panel.get_by_text("岗位列表", exact=True)).to_be_visible()
+    button(panel, "重置").click()
+    expect(panel.get_by_role("region", name="投递概览")).to_contain_text("20.34K")
+    panel.get_by_role("link", name="查看本人登记的回复与面试", exact=False).click()
+    expect(page.locator("#outcomes")).to_have_js_property("open", True)
+    expect(page.locator("#outcomes")).to_contain_text("暂无完整观察样本")
+
+    def other_history(route):
+        parts = urlsplit(route.request.url)
+        assert route.request.method == "GET"
+        platform = parts.path.split("/")[2]
+        query = dict(parse_qsl(parts.query))
+        if parts.path.endswith("/stats"):
+            return route.fulfill(json={
+                "kpi": {"total": 1, "delivered": 0, "pending": 1, "filtered": 0, "failed": 0, "avgMonthlyK": 17.5},
+                "charts": {"byCity": pairs(["成都"], [1]), "byExperience": [], "byDegree": [], "byCompany": [],
+                           "byIndustry": [], "hrActivity": pairs(["旧版姓名"], [1]),
+                           "salaryBuckets": [{"bucket": "15-20K", "value": 1}]},
+            })
+        row = {"id": 12, "companyName": "合成公司", "jobName": "合成岗位", "salary": "1.5-2万/月",
+               "location": "成都", "deliveryStatus": "未投递"}
+        if platform == "liepin":
+            row = {"jobId": 27, "compName": "合成公司", "jobTitle": "合成岗位", "jobSalaryText": "1.5-2万/月",
+                   "jobArea": "成都", "delivered": 0}
+        if platform == "zhilian":
+            row["jobTitle"] = row.pop("jobName")
+        route.fulfill(json={"items": [row], "page": 1, "size": int(query["size"]), "total": 1})
+
+    for platform in ("liepin", "51job", "zhilian"):
+        for name in ("stats", "list"):
+            context.route(f"{origin}/api/{platform}/{name}**", other_history)
+        page.goto(f"{origin}/{platform}/analysis")
+        expect(panel.get_by_role("region", name="投递概览")).to_contain_text("17.5K")
+        expect(button(panel, "HR 活跃")).to_have_count(0)
+        expect(button(panel, "查看岗位详情：合成岗位 · 合成公司")).to_be_visible()
+        button(panel, "城市").click()
+        expect(panel.get_by_role("list", name="城市岗位数")).to_contain_text("成都")
+        with page.expect_download() as other_file:
+            button(panel, "导出 CSV").click()
+        exported = other_file.value.path().read_text(encoding="utf-8-sig")
+        assert all(text in exported for text in ("合成公司", "合成岗位", "1.5-2万/月", "未投递"))
+        assert "旧版姓名" not in exported
+        assert_width(page)
+    assert not blocked and not errors, (blocked, errors)
+    context.close()
+    print("✓ 投递分析：深浅主题、四档宽度、图表切换、筛选快照、明细与 CSV、异常响应恢复", flush=True)
 
 
 def environment_save(browser, origin):
@@ -1981,6 +2162,14 @@ def unscheduled_follow_ups(page, restore, backup, today):
     restore(json.dumps(fixture, ensure_ascii=False).encode())
     week = page.get_by_role("region", name="近 7 天求职复盘", exact=True)
     expect(week.get_by_text("近 7 天没有到期或尚未安排跟进的已确认投递。", exact=True)).to_be_visible()
+    week.locator("#outcomes summary").click()
+    checks = week.get_by_role("list", name="尚未登记反馈的岗位")
+    expect(checks.get_by_role("listitem")).to_have_count(1)
+    expect(checks).to_contain_text(primary["title"])
+    button(checks, "查看投递记录").click()
+    expect(dialog(page)).to_contain_text(primary["title"])
+    close(page)
+    week.locator("#outcomes summary").click()
     expect(button(page, "核实首条结果")).to_be_visible()
     inbox = page.get_by_role("list", name="今日必跟进岗位列表").get_by_role("listitem")
     expect(inbox).to_have_count(2)
@@ -3018,6 +3207,7 @@ def main():
             desktop(browser, origin, args.screenshots)
             mobile(browser, origin, args.screenshots)
             legacy_routes(browser, origin)
+            delivery_analysis(browser, origin, args.screenshots)
             environment_save(browser, origin)
             authorization(browser, origin, args.screenshots)
             service_settings(browser, origin)
