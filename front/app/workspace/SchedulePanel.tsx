@@ -151,11 +151,11 @@ export default function SchedulePanel({ refreshKey }: { refreshKey: number }) {
           启用每日定时定量自动任务
         </label>
         <div className="grid gap-4 md:grid-cols-3">
-          <label className="space-y-1.5">每天执行时间点（逗号分隔）
-            <Input value={draft.timesText} onChange={e => edit({ timesText: e.target.value })} placeholder="例如：10:00, 15:30" />
+          <label className="space-y-1.5" htmlFor="schedule-times">每天执行时间点（逗号分隔）
+            <Input id="schedule-times" value={draft.timesText} onChange={e => edit({ timesText: e.target.value })} placeholder="例如：10:00, 15:30" />
           </label>
-          <label className="space-y-1.5">全渠道每日投递上限（1–80）
-            <Input type="text" inputMode="numeric" value={draft.dailyLimit} onChange={e => edit({ dailyLimit: e.target.value })} />
+          <label className="space-y-1.5" htmlFor="schedule-daily-limit">全渠道每日投递上限（1–80）
+            <Input id="schedule-daily-limit" type="text" inputMode="numeric" value={draft.dailyLimit} onChange={e => edit({ dailyLimit: e.target.value })} />
           </label>
           <label className="space-y-1.5">执行模式
             <select className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm" value={draft.mode}
