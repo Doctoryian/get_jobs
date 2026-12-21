@@ -3,7 +3,6 @@ package com.getjobs.application.controller;
 import com.getjobs.application.entity.LiepinConfigEntity;
 import com.getjobs.application.entity.LiepinOptionEntity;
 import com.getjobs.application.service.CookieService;
-import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.LiepinService;
 import com.getjobs.worker.manager.PlaywrightManager;
 import com.getjobs.worker.service.LiepinJobService;
@@ -15,7 +14,6 @@ import org.springframework.web.bind.annotation.*;
 
 import java.util.HashMap;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 
 /**
  * 猎聘控制器
@@ -65,96 +63,29 @@ public class LiepinController {
         }
     }
 
+    private PlatformTaskRequest tasks() {
+        return new PlatformTaskRequest("liepin", liepinJobService, playwrightManager, resumeMatchService, null);
+    }
+
     /**
      * 启动猎聘自动投递任务
      * @return 响应结果
      */
     @PostMapping("/start")
-    public ResponseEntity<Map<String, Object>> startLiepinJob() {
-        Map<String, Object> response = new HashMap<>();
-
-        try {
-            // 未登录则不允许启动
-            if (!playwrightManager.isLoggedIn("liepin")) {
-                response.put("success", false);
-                response.put("message", "请先登录猎聘");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            // 检查是否已有任务在运行
-            if (liepinJobService.isRunning()) {
-                response.put("success", false);
-                response.put("message", "猎聘任务已在运行中，请等待当前任务完成");
-                response.put("status", "running");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            // 异步启动新任务
-            CompletableFuture.runAsync(() -> {
-                liepinJobService.executeDelivery(progressMessage -> {
-                    log.info("[{}] {}", progressMessage.getPlatform(), progressMessage.getMessage());
-                });
-            });
-
-            response.put("success", true);
-            response.put("message", "猎聘任务启动成功");
-            response.put("status", "started");
-
-            log.info("通过API启动猎聘任务成功");
-            return ResponseEntity.ok(response);
-
-        } catch (Exception e) {
-            log.error("启动猎聘任务失败", e);
-            response.put("success", false);
-            response.put("message", "启动猎聘任务失败: " + e.getMessage());
-            response.put("error", e.getClass().getSimpleName());
-            return ResponseEntity.internalServerError().body(response);
-        }
+    public ResponseEntity<Map<String, Object>> startLiepinJob(@RequestBody(required = false) Map<String, Object> body) {
+        return tasks().auto(body);
     }
 
     /** 仅抓岗并 AI 打分预览（不发起聊天） */
     @PostMapping("/scan")
     public ResponseEntity<Map<String, Object>> scanLiepinJobs(@RequestBody(required = false) Map<String, Object> body) {
-        Map<String, Object> response = new HashMap<>();
-        if (!playwrightManager.isLoggedIn("liepin")) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录猎聘"));
-        }
-        if (liepinJobService.isRunning()) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "猎聘任务已在运行中，请稍候"));
-        }
-        int maxPerKeyword = 20;
-        if (body != null && body.get("maxPerKeyword") instanceof Number n) {
-            maxPerKeyword = Math.max(5, Math.min(50, n.intValue()));
-        }
-        final int cap = maxPerKeyword;
-        CompletableFuture.runAsync(() -> liepinJobService.executeScan(cap, pm ->
-                log.info("[{}][scan] {}", pm.getPlatform(), pm.getMessage())));
-        response.put("success", true);
-        response.put("message", "已启动猎聘抓岗与 AI 评分预览（每词最多 " + cap + " 条，绝不发送消息）");
-        return ResponseEntity.ok(response);
+        return tasks().scan(body);
     }
 
     /** 精准投递勾选的高分猎聘岗位 */
     @PostMapping("/deliver-selected")
     public ResponseEntity<Map<String, Object>> deliverSelectedLiepin(@RequestBody Map<String, Object> body) {
-        if (!playwrightManager.isLoggedIn("liepin")) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录猎聘"));
-        }
-        if (liepinJobService.isRunning()) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "猎聘任务已在运行中，请稍候"));
-        }
-        final java.util.List<com.getjobs.application.entity.JobMatchCandidateEntity> candidates;
-        try {
-            candidates = DeliverySelection.parse(body).resolve(resumeMatchService, "liepin");
-        } catch (IllegalArgumentException | org.springframework.dao.OptimisticLockingFailureException stale) {
-            return ResponseEntity.status(409).body(Map.of("success", false, "message",
-                    "所选岗位、门槛或投递材料已变化，请刷新核对后重新勾选"));
-        }
-        CompletableFuture.runAsync(() -> liepinJobService.executeSelectedDelivery(candidates, pm ->
-                log.info("[{}][selected] {}", pm.getPlatform(), pm.getMessage())));
-        return ResponseEntity.ok(Map.of("success", true, "accepted", candidates.size(),
-                "message", "已启动猎聘定向投递（共 " + candidates.size() + " 个岗位）"));
+        return tasks().selected(body);
     }
 
     /**
@@ -181,9 +112,9 @@ public class LiepinController {
             return ResponseEntity.ok(response);
 
         } catch (Exception e) {
-            log.error("停止猎聘任务失败", e);
+            log.error("停止猎聘任务失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "停止猎聘任务失败: " + e.getMessage());
+            response.put("message", "停止猎聘任务失败，请刷新核实");
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -205,9 +136,9 @@ public class LiepinController {
             return ResponseEntity.ok(response);
 
         } catch (Exception e) {
-            log.error("获取猎聘当前状态失败", e);
+            log.error("获取猎聘当前状态失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "获取状态失败: " + e.getMessage());
+            response.put("message", "获取状态失败，请刷新核实");
             return ResponseEntity.internalServerError().body(response);
         }
     }

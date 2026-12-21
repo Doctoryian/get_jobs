@@ -9,10 +9,8 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
-  Clock,
   FileText,
   Layers,
-  Play,
   Radio,
   RefreshCw,
   ShieldAlert,
@@ -24,6 +22,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { API_BASE } from '@/lib/api'
 import { toolHref } from './navigation'
+import SchedulePanel from './SchedulePanel'
 
 type PlatformKey = 'boss' | 'liepin' | '51job' | 'zhilian'
 type PacePreset = 'recovery' | 'conservative' | 'balanced' | 'fast'
@@ -75,22 +74,6 @@ interface RiskStatus {
   alertAt?: string
 }
 
-interface ScheduleState {
-  enabled: boolean
-  times: string[]
-  timesText: string
-  weekdaysOnly: boolean
-  platforms: string[]
-  dailyLimit: number
-  mode: 'scan' | 'deliver'
-  todayDate: string
-  todayDeliveredCount: number
-  remainingToday: number
-  running: boolean
-  lastRunAt: string
-  lastSummary: string
-}
-
 interface RecommendedTrack {
   name: string
   reason: string
@@ -104,13 +87,6 @@ interface RecommendationResult {
   suggestedSalaryMin: number
   suggestedSalaryMax: number
   sayHi: string
-}
-
-const PLATFORM_LABELS: Record<PlatformKey, string> = {
-  boss: 'BOSS直聘',
-  liepin: '猎聘',
-  '51job': '前程无忧',
-  zhilian: '智联招聘',
 }
 
 const PACE_OPTIONS: Array<{
@@ -169,30 +145,13 @@ export function GlobalStrategyCenter() {
   const [activeEnd, setActiveEnd] = useState('22:30')
   const [aiFailClosed, setAiFailClosed] = useState(true)
 
-  const [schedule, setSchedule] = useState<ScheduleState>({
-    enabled: false,
-    times: ['09:30'],
-    timesText: '09:30',
-    weekdaysOnly: true,
-    platforms: ['boss', 'liepin', '51job', 'zhilian'],
-    dailyLimit: 15,
-    mode: 'scan',
-    todayDate: '',
-    todayDeliveredCount: 0,
-    remainingToday: 15,
-    running: false,
-    lastRunAt: '',
-    lastSummary: '',
-  })
-
+  const [scheduleRefresh, setScheduleRefresh] = useState(0)
   const [savingProfile, setSavingProfile] = useState(false)
   const [savingRisk, setSavingRisk] = useState(false)
   const [ackBusy, setAckBusy] = useState(false)
   const [recommending, setRecommending] = useState(false)
   const [applyingRec, setApplyingRec] = useState(false)
   const [recommendation, setRecommendation] = useState<RecommendationResult | null>(null)
-  const [savingSchedule, setSavingSchedule] = useState(false)
-  const [runningScheduleNow, setRunningScheduleNow] = useState(false)
 
   const showMessage = useCallback((text: string, error = false) => {
     setNotice({ text, error })
@@ -201,12 +160,11 @@ export function GlobalStrategyCenter() {
   const loadAll = useCallback(async () => {
     setLoading(true)
     try {
-      const [profRes, riskRes, schedRes] = await Promise.all([
+      const [profRes, riskRes] = await Promise.all([
         fetch(`${API_BASE}/api/match/profile`, { cache: 'no-store' }),
         fetch(`${API_BASE}/api/risk/status`, { cache: 'no-store' }),
-        fetch(`${API_BASE}/api/match/schedule`, { cache: 'no-store' }),
       ])
-      if (!profRes.ok && !riskRes.ok && !schedRes.ok) {
+      if (!profRes.ok && !riskRes.ok) {
         setOffline(true)
         return
       }
@@ -234,12 +192,6 @@ export function GlobalStrategyCenter() {
           setActiveStart(rj.data.activeStart || '08:30')
           setActiveEnd(rj.data.activeEnd || '22:30')
           setAiFailClosed(rj.data.aiFailClosed !== false)
-        }
-      }
-      if (schedRes.ok) {
-        const sj = await schedRes.json()
-        if (sj?.success && sj.data) {
-          setSchedule(sj.data)
         }
       }
     } catch {
@@ -275,6 +227,7 @@ export function GlobalStrategyCenter() {
           resumePreview: json.data.resumePreview || '',
         })
         showMessage(successText || '全局策略已保存，立即对四个招聘平台统一生效。')
+        setScheduleRefresh(key => key + 1)
         void loadAll()
       } else {
         showMessage(json?.message || '保存全局策略失败', true)
@@ -303,6 +256,7 @@ export function GlobalStrategyCenter() {
       const json = await res.json()
       if (res.ok && json?.success) {
         if (json.data) setRisk(json.data)
+        setScheduleRefresh(key => key + 1)
         showMessage(json.message || '安全工作时段与护号护栏已保存。')
       } else {
         showMessage(json?.message || '保存护号护栏失败', true)
@@ -322,6 +276,7 @@ export function GlobalStrategyCenter() {
       const json = await res.json()
       if (res.ok && json?.success) {
         if (json.data) setRisk(json.data)
+        setScheduleRefresh(key => key + 1)
         showMessage(json.message || '已解除人工接管告警。建议切换「养号恢复期」并冷却 24–48 小时后再开启自动投递。')
       } else {
         showMessage(json?.message || '解除告警失败', true)
@@ -389,67 +344,6 @@ export function GlobalStrategyCenter() {
     }
   }
 
-  const handleSaveSchedule = async () => {
-    setSavingSchedule(true)
-    setNotice(null)
-    try {
-      const res = await fetch(`${API_BASE}/api/match/schedule`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          enabled: schedule.enabled,
-          timesText: schedule.timesText,
-          weekdaysOnly: schedule.weekdaysOnly,
-          platforms: schedule.platforms,
-          dailyLimit: Number(schedule.dailyLimit) || 15,
-          mode: schedule.mode,
-        }),
-      })
-      const json = await res.json()
-      if (res.ok && json?.success) {
-        setSchedule(json.data)
-        showMessage(
-          json.data.enabled
-            ? `每日定时定量已开启：每天 ${json.data.timesText}（叠加 0–12 分钟去规律随机偏移），全渠道每日上限 ${json.data.dailyLimit} 条。`
-            : '每日定时定量配置已保存（当前为暂停状态）。'
-        )
-      } else {
-        showMessage(json?.message || '保存定时任务失败', true)
-      }
-    } catch {
-      showMessage('保存定时任务失败，请检查服务。', true)
-    } finally {
-      setSavingSchedule(false)
-    }
-  }
-
-  const handleRunScheduleNow = async () => {
-    setRunningScheduleNow(true)
-    setNotice(null)
-    try {
-      const res = await fetch(`${API_BASE}/api/match/schedule/run-now`, { method: 'POST' })
-      const json = await res.json()
-      if (res.ok && json?.success) {
-        showMessage(json.message || '已按定时定量规则立即执行一次。')
-        void loadAll()
-      } else {
-        showMessage(json?.message || '立即执行失败', true)
-      }
-    } catch {
-      showMessage('立即执行请求失败。', true)
-    } finally {
-      setRunningScheduleNow(false)
-    }
-  }
-
-  const toggleSchedulePlatform = (key: PlatformKey) => {
-    setSchedule((prev) => {
-      const exists = prev.platforms.includes(key)
-      const next = exists ? prev.platforms.filter((p) => p !== key) : [...prev.platforms, key]
-      return { ...prev, platforms: next.length ? next : [key] }
-    })
-  }
-
   const scoreLevelLabel =
     profile.minScore >= 80 ? '严选高匹配（少而精）' : profile.minScore >= 65 ? '均衡精准（推荐）' : '宽松探索（扩大候选池）'
 
@@ -466,7 +360,7 @@ export function GlobalStrategyCenter() {
               各招聘平台页的筛选条件在左侧导航对应平台独立设置；这里集中管理四平台共用的护号节奏、详情点击上限、绑定简历与定时定量，不再多处重复配置。
             </p>
           </div>
-          <Button type="button" size="sm" variant="outline" onClick={() => void loadAll()} disabled={loading}>
+          <Button type="button" size="sm" variant="outline" onClick={() => { void loadAll(); setScheduleRefresh(key => key + 1) }} disabled={loading}>
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
             刷新状态
           </Button>
@@ -520,7 +414,7 @@ export function GlobalStrategyCenter() {
                 单次上限 {risk.maxSessionMinutes ?? '—'} 分钟
               </span>
               <span className="rounded-full border bg-background/85 px-2 py-0.5 text-[11px] font-medium text-foreground">
-                今日总投 {risk.todayDelivered ?? '—'}/{risk.dailyLimit ?? '—'}
+                今日已用 {risk.todayDelivered ?? '—'}/{risk.dailyLimit ?? '—'}
               </span>
             </div>
             {risk.activeAlert && (
@@ -812,115 +706,7 @@ export function GlobalStrategyCenter() {
         )}
       </section>
 
-      <section className="ws-panel ws-stack">
-        <div className="ws-heading">
-          <div>
-            <h2>
-              <Clock size={19} aria-hidden="true" />
-              每日定时定量调度（全渠道统一配额）
-            </h2>
-            <p>定时点自动叠加 0–12 分钟随机起跑偏移，并在触发人工验证告警或非安全时段时自动避让。</p>
-          </div>
-          <span className="text-xs text-muted-foreground">
-            今日已投 <strong className="text-foreground">{schedule.todayDeliveredCount}</strong> / {schedule.dailyLimit} 条（剩余{' '}
-            <strong className="text-primary">{schedule.remainingToday}</strong> 条）
-          </span>
-        </div>
-
-        <div className="space-y-4 text-xs">
-          <label className="flex cursor-pointer items-center gap-2 text-sm font-medium">
-            <input
-              type="checkbox"
-              checked={schedule.enabled}
-              onChange={(e) => setSchedule((prev) => ({ ...prev, enabled: e.target.checked }))}
-              className="h-4 w-4 accent-primary"
-            />
-            启用每日定时定量自动任务
-          </label>
-
-          <div className="grid gap-4 md:grid-cols-3">
-            <div className="space-y-1.5">
-              <Label className="text-xs">每天执行时间点（逗号分隔，建议分时段）</Label>
-              <Input
-                value={schedule.timesText}
-                onChange={(e) => setSchedule((prev) => ({ ...prev, timesText: e.target.value }))}
-                placeholder="例如：10:00, 15:30"
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs">全渠道每日投递上限（恢复期建议 6–10）</Label>
-              <Input
-                type="number"
-                min={1}
-                max={80}
-                value={schedule.dailyLimit}
-                onChange={(e) => setSchedule((prev) => ({ ...prev, dailyLimit: Number(e.target.value) || 15 }))}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label className="text-xs">执行模式</Label>
-              <select
-                className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
-                value={schedule.mode}
-                onChange={(e) =>
-                  setSchedule((prev) => ({ ...prev, mode: e.target.value === 'deliver' ? 'deliver' : 'scan' }))
-                }
-              >
-                <option value="scan">定时先抓岗并 AI 打分预览（发通知等你勾选，最护号）</option>
-                <option value="deliver">定时定量自动投递（达标高分才投，满额即停）</option>
-              </select>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3">
-              <span className="font-medium">参与平台：</span>
-              {(['boss', 'liepin', '51job', 'zhilian'] as PlatformKey[]).map((key) => (
-                <label key={key} className="flex cursor-pointer items-center gap-1.5">
-                  <input
-                    type="checkbox"
-                    checked={schedule.platforms.includes(key)}
-                    onChange={() => toggleSchedulePlatform(key)}
-                    className="h-3.5 w-3.5 accent-primary"
-                  />
-                  {PLATFORM_LABELS[key]}
-                </label>
-              ))}
-            </div>
-            <label className="flex cursor-pointer items-center gap-1.5">
-              <input
-                type="checkbox"
-                checked={schedule.weekdaysOnly}
-                onChange={(e) => setSchedule((prev) => ({ ...prev, weekdaysOnly: e.target.checked }))}
-                className="h-3.5 w-3.5 accent-primary"
-              />
-              仅工作日执行（周一至周五）
-            </label>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <Button type="button" size="sm" disabled={savingSchedule} onClick={() => void handleSaveSchedule()}>
-              {savingSchedule ? '保存中…' : '保存定时定量配置'}
-            </Button>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              disabled={runningScheduleNow || schedule.running}
-              onClick={() => void handleRunScheduleNow()}
-            >
-              <Play className="mr-1 h-3.5 w-3.5" />
-              {schedule.running ? '定时任务运行中…' : '立即按此规则试跑一次'}
-            </Button>
-          </div>
-
-          {schedule.lastRunAt && (
-            <p className="rounded-md bg-muted/40 px-3 py-2 text-muted-foreground">
-              最近一次执行（{schedule.lastRunAt}）：<span className="text-foreground">{schedule.lastSummary}</span>
-            </p>
-          )}
-        </div>
-      </section>
+      <SchedulePanel refreshKey={scheduleRefresh} />
 
       <section className="ws-panel ws-heading">
         <div>

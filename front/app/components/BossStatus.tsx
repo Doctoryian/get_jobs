@@ -4,6 +4,7 @@ import { isClosedCandidate, type CandidateItem } from '@/lib/candidate-pool'
 export type BossQuota = {
   remainingCardClicks?: number; remainingDeliveries?: number
   cardRetryAt?: number; deliveryRetryAt?: number; activeAlert?: boolean
+  cardQuotaError?: string
   maxCardsPerKeyword?: number; maxCardClicksPerRun?: number; maxDeliveriesPerRun?: number
 }
 
@@ -21,6 +22,7 @@ function timestamp(time: number) {
 
 export function bossBlock(quota: BossQuota | null | undefined, preview = false, reserve = 0) {
   if (quota?.activeAlert) return '请先处理人工接管提醒'
+  if (typeof quota?.cardQuotaError === 'string' && quota.cardQuotaError) return quota.cardQuotaError
   if (preview && reserve > 0 && quota?.remainingCardClicks && quota.remainingCardClicks <= reserve) {
     return '已到投递复核预留次数，暂停预览'
   }

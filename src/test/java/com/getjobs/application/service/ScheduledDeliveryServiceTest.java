@@ -40,6 +40,8 @@ class ScheduledDeliveryServiceTest {
 
         QueueFixture() {
             when(config.updateConfig(anyString(), anyString())).thenReturn(true);
+            when(config.batchUpdateConfigs(anyMap())).thenReturn(2);
+            when(pool.deliverySlots()).thenReturn(10);
             when(pool.findCandidatesByIds(List.of(1L))).thenReturn(List.of(job(1L, "原稿")));
             when(browser.isLoggedIn("boss")).thenReturn(true);
         }
@@ -66,7 +68,7 @@ class ScheduledDeliveryServiceTest {
         var messages = new java.util.ArrayList<String>();
         when(f.pool.beginRound()).thenThrow(new IllegalStateException("private fixture details"));
         when(f.config.getConfigValue(ScheduledDeliveryService.KEY_LAST_SUMMARY)).thenReturn("上一轮已完成");
-        when(f.config.updateConfig(eq(ScheduledDeliveryService.KEY_LAST_SUMMARY), anyString())).thenReturn(false);
+        when(f.config.batchUpdateConfigs(anyMap())).thenReturn(0);
         try (var async = mockStatic(CompletableFuture.class)) {
             async.when(() -> CompletableFuture.runAsync(any(Runnable.class))).thenAnswer(call -> {
                 call.<Runnable>getArgument(0).run();
@@ -78,7 +80,8 @@ class ScheduledDeliveryServiceTest {
             String message = messages.getFirst();
             assertTrue(message.contains("未启动") && message.contains("观察轮次"));
             assertFalse(message.contains("private"));
-            verify(f.config).updateConfig(ScheduledDeliveryService.KEY_LAST_SUMMARY, message);
+            verify(f.config).batchUpdateConfigs(argThat(values -> message.equals(values.get(ScheduledDeliveryService.KEY_LAST_SUMMARY))
+                    && values.containsKey(ScheduledDeliveryService.KEY_LAST_RUN_AT)));
             assertEquals(message, f.scheduler.getStatusMap().get("lastSummary"));
             verify(f.pool, times(1)).beginRound();
             verifyNoInteractions(f.browser);
@@ -155,12 +158,12 @@ class ScheduledDeliveryServiceTest {
         try (var async = mockStatic(CompletableFuture.class)) {
             for (Object bad : List.of("boss", List.of(), List.of("typo"), List.of("boss", "unknown"),
                     List.of("boss,liepin"))) {
-                var reply = f.controller.runAllPlatforms(Map.of("mode", "deliver", "platforms", bad));
+                var reply = f.controller.runAllPlatforms(Map.of("mode", "deliver", "confirmed", true, "platforms", bad));
                 assertEquals(400, reply.getStatusCode().value());
             }
             assertFalse(f.scheduler.isQueueRunning());
             async.verifyNoInteractions();
-            var response = f.controller.runAllPlatforms(Map.of("mode", "deliver", "platforms", List.of("boss")));
+            var response = f.controller.runAllPlatforms(Map.of("mode", "deliver", "confirmed", true, "platforms", List.of("boss")));
             assertEquals(200, response.getStatusCode().value());
             var message = response.getBody().get("message").toString();
             assertTrue(message.contains("BOSS直聘"));

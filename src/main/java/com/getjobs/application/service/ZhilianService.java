@@ -212,14 +212,14 @@ public class ZhilianService {
     }
 
     public void markDeliveredByJobId(String jobId) {
-        if (jobId == null || jobId.trim().isEmpty()) return;
+        if (jobId == null || jobId.isBlank()) throw new IllegalArgumentException("智联岗位编号无效");
         ZhilianJobDataEntity upd = new ZhilianJobDataEntity();
         upd.setDeliveryStatus("已投递");
         upd.setUpdateTime(LocalDateTime.now());
         com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<ZhilianJobDataEntity> uw =
                 new com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<>();
         uw.eq("job_id", jobId);
-        zhilianJobDataMapper.update(upd, uw);
+        if (zhilianJobDataMapper.update(upd, uw) < 1) throw new IllegalStateException("智联岗位历史未写入");
     }
 
     public void markDeliveredByTitleAndCompany(String jobTitle, String companyName) {

@@ -65,6 +65,8 @@ public class ResumeMatchService {
     public static final String KEY_TODAY_DATE = "SCHEDULE_TODAY_DATE";
     public static final String KEY_TODAY_COUNT = "SCHEDULE_TODAY_COUNT";
 
+    private static final String KEY_PENDING = "DELIVERY_PENDING_REVIEW";
+
     private static final long DEDUP_CACHE_TTL_MS = 10_000L;
     private static final int GREETING_LIMIT = 600;
     private static final int INSIGHT_RESUME_LIMIT = 2200;
@@ -227,9 +229,14 @@ public class ResumeMatchService {
 
     /** 所有 BOSS 入口（含桌面和定时任务）使用同一个跨轮窗口，不以重新启动任务重置。 */
     public String bossStartBlock(boolean scanOnly) {
-        if (accountRiskService == null) return null;
-        if (accountRiskService.hasActiveAlert()) return "请先处理人工接管提醒，再启动任务";
-        int left = createSafetyGuard(null).getMaxCardClicksPerHour() - accountRiskService.getHourlyCardClickCount();
+        String takeover = takeoverBlock();
+        if (takeover != null) return takeover;
+        int left;
+        try {
+            left = createSafetyGuard(null).getMaxCardClicksPerHour() - accountRiskService.getHourlyCardClickCount();
+        } catch (IllegalStateException invalid) {
+            return AccountRiskService.CARD_QUOTA_ERROR;
+        }
         if (left <= 0) {
             return "最近一小时详情额度已用完，请等下一次详情名额释放";
         }
@@ -253,11 +260,54 @@ public class ResumeMatchService {
     }
 
     public String bossDeliveryBlock() {
-        if (accountRiskService == null) return null;
-        if (accountRiskService.hasActiveAlert()) return "请先处理人工接管提醒";
-        if (getTodayDeliveredCount() >= ScheduledDeliveryService.dailyLimit(configService)) return "今日投递额度已用完";
-        if (accountRiskService.getHourlyDeliveredCount() >= getPacePresetEnum().maxPerHour) return "最近一小时投递额度已用完";
-        return null;
+        return deliveryBlock(1);
+    }
+
+    public String takeoverBlock() {
+        if (accountRiskService == null) return "暂时无法核实人工接管状态";
+        return accountRiskService.hasActiveAlert() ? "请先处理人工接管提醒" : null;
+    }
+
+    record DeliveryBudget(int used, int dailyLimit, List<Long> events, int slots, String reason, PendingDelivery pending) {
+        String block(int requested) {
+            if (reason != null) return reason;
+            return requested > slots ? "本次最多可操作 " + slots + " 个岗位，请减少勾选后重新核对" : null;
+        }
+    }
+
+    private DeliveryBudget budget(java.time.ZonedDateTime now) {
+        int used = getTodayDeliveredCount(now.toLocalDate().toString());
+        int limit = ScheduledDeliveryService.dailyLimit(configService);
+        int day = limit - used;
+        var preset = getPacePresetEnum();
+        var events = AccountRiskService.timestamps(configService.getConfigValue(AccountRiskService.KEY_HOURLY_TIMESTAMPS),
+                now.toInstant().toEpochMilli());
+        int hour = preset.maxPerHour - events.size();
+        String reason = takeoverBlock();
+        var pending = pendingDelivery();
+        if (reason == null && pending != null) reason = "上次操作结果待核实，请到候选岗位核实后解除暂停";
+        if (reason == null && day <= 0) reason = "今日投递额度已用完";
+        if (reason == null && hour <= 0) reason = "最近一小时投递额度已用完";
+        return new DeliveryBudget(used, limit, events, reason == null ? Math.min(Math.min(day, hour), preset.maxPerRun) : 0,
+                reason, pending);
+    }
+
+    synchronized DeliveryBudget deliveryBudget() {
+        return budget(java.time.ZonedDateTime.now());
+    }
+
+    /** 受理前、获得浏览器执行权后和真正点击前均核对，不以页面显示的余量为准。 */
+    public synchronized String deliveryBlock(int requested) {
+        try {
+            return deliveryBudget().block(requested);
+        } catch (RuntimeException storage) {
+            log.warn("无法核实操作额度：{}", storage.getClass().getSimpleName());
+            return "无法核实本机投递额度，请检查本机记录后重试";
+        }
+    }
+
+    public synchronized int deliverySlots() {
+        return deliveryBudget().slots();
     }
 
     public boolean isAutoRouteResume() {
@@ -275,39 +325,115 @@ public class ResumeMatchService {
     }
 
     public synchronized int getTodayDeliveredCount(String today) {
-        String storedDate = configService.getConfigValue(KEY_TODAY_DATE);
-        if (storedDate == null || !today.equals(storedDate.trim())) {
-            return 0;
-        }
-        String raw = configService.getConfigValue(KEY_TODAY_COUNT);
-        if (raw == null || raw.isBlank()) return 0;
+        String date = configService.getConfigValue(KEY_TODAY_DATE);
+        String value = configService.getConfigValue(KEY_TODAY_COUNT);
+        if ((date == null || date.isBlank()) && (value == null || value.isBlank() || "0".equals(value))) return 0;
         try {
-            return Math.max(0, Integer.parseInt(raw.trim()));
-        } catch (NumberFormatException ignored) {
-            return 0;
-        }
-    }
-
-    /** 统一每日已投递记账（手动投递、勾选定向投递、定时任务共用，杜绝口径割裂与超额）。 */
-    public synchronized int incrementTodayDeliveredCount(int delta) {
-        String today = LocalDate.now().toString();
-        return incrementTodayDeliveredCount(today, delta);
-    }
-
-    public synchronized int incrementTodayDeliveredCount(String today, int delta) {
-        int current = getTodayDeliveredCount(today);
-        if (delta <= 0) return current;
-        int next = current + delta;
-        if (!configService.updateConfig(KEY_TODAY_DATE, today)
-                || !configService.updateConfig(KEY_TODAY_COUNT, String.valueOf(next))) {
-            throw new IllegalStateException("本机每日操作次数保存失败，请先核实操作记录");
-        }
-        if (accountRiskService != null) {
-            for (int i = 0; i < Math.min(delta, 50); i++) {
-                accountRiskService.recordHourlyDelivery();
+            LocalDate stored = LocalDate.parse(date == null ? "" : date.trim());
+            LocalDate current = LocalDate.parse(today);
+            if (stored.isBefore(current)) return 0;
+            if (stored.isAfter(current) || value == null || !value.trim().matches("[0-9]{1,9}")) {
+                throw new IllegalStateException("本机每日投递记录异常，请先核实额度");
             }
+            return Integer.parseInt(value.trim());
+        } catch (java.time.format.DateTimeParseException invalid) {
+            throw new IllegalStateException("本机投递日期异常，请先核实额度");
         }
-        return next;
+    }
+
+    /** 只保留核对所需的本机候选编号，不把话术、联系方式或材料写入额度配置。 */
+    public record PendingDelivery(String id, String platform, List<Long> candidateIds, String startedAt) {}
+    public record DeliveryReservation(String id, Map<String, String> before) {}
+
+    private static boolean validDeliveryIds(String platform, List<Long> ids) {
+        // 本机编号还要交给网页逐项核对，不能把超过 JS 安全整数范围的编号舍入到另一个岗位。
+        return platform != null && PLATFORM_LABELS.containsKey(platform) && !ids.isEmpty()
+                && ids.size() <= ("51job".equals(platform) ? 5 : 1) && new HashSet<>(ids).size() == ids.size()
+                && ids.stream().allMatch(id -> id != null && id > 0 && id <= 9_007_199_254_740_991L);
+    }
+
+    public synchronized PendingDelivery pendingDelivery() {
+        String raw = configService.getConfigValue(KEY_PENDING);
+        if (raw == null || raw.isEmpty()) return null;
+        try {
+            JsonNode root = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,
+                    DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY).readTree(raw);
+            if (root == null || !root.isObject()) throw new IllegalArgumentException();
+            String id = root.path("id").textValue();
+            String platform = root.path("platform").textValue();
+            String started = root.path("startedAt").textValue();
+            var values = root.path("candidateIds");
+            if (id == null || !java.util.UUID.fromString(id).toString().equals(id) || !values.isArray() || values.size() > 5
+                    || started == null || !started.matches("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2})?")) {
+                throw new IllegalArgumentException();
+            }
+            LocalDateTime.parse(started);
+            List<Long> ids = new ArrayList<>();
+            for (var value : values) {
+                if (!value.isIntegralNumber() || !value.canConvertToLong()) throw new IllegalArgumentException();
+                ids.add(value.longValue());
+            }
+            if (validDeliveryIds(platform, ids)) return new PendingDelivery(id, platform, List.copyOf(ids), started);
+        } catch (JsonProcessingException | IllegalArgumentException | java.time.DateTimeException invalid) {
+            log.warn("待核实操作记录无法读取：{}", invalid.getClass().getSimpleName());
+        }
+        throw new IllegalStateException("待核实操作记录异常，请检查本机数据");
+    }
+
+    /** 先在同一个事务提交日期、每日总数、滚动时间窗和待核实标记。持久化失败绝不点击。 */
+    public synchronized DeliveryReservation reserveDelivery(String platform, List<JobMatchCandidateEntity> rows) {
+        if (platform == null || rows == null || rows.stream().anyMatch(row -> row == null || !platform.equals(row.getPlatform()))) {
+            throw new IllegalArgumentException("无法核实操作岗位");
+        }
+        List<Long> ids = rows.stream().map(JobMatchCandidateEntity::getId).toList();
+        if (!validDeliveryIds(platform, ids)) throw new IllegalArgumentException("操作岗位编号或数量无效");
+        var now = java.time.ZonedDateTime.now();
+        var budget = budget(now);
+        String reason = budget.block(ids.size());
+        if (reason != null) throw new IllegalStateException(reason);
+        String day = now.toLocalDate().toString();
+        int used = budget.used();
+        long timestamp = now.toInstant().toEpochMilli();
+        var events = budget.events();
+        String id = java.util.UUID.randomUUID().toString();
+        var pending = new PendingDelivery(id, platform, ids, now.toLocalDateTime().withNano(0).toString());
+        Map<String, String> previous = Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used),
+                AccountRiskService.KEY_HOURLY_TIMESTAMPS, joinEvents(events), KEY_PENDING, "");
+        for (int i = 0; i < ids.size(); i++) events.add(timestamp);
+        try {
+            saveUsage(Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used + ids.size()),
+                    AccountRiskService.KEY_HOURLY_TIMESTAMPS, joinEvents(events),
+                    KEY_PENDING, objectMapper.writeValueAsString(pending)));
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalStateException("无法记录待核实操作", invalid);
+        }
+        return new DeliveryReservation(id, previous);
+    }
+
+    private static String joinEvents(List<Long> events) {
+        return events.stream().map(String::valueOf).collect(java.util.stream.Collectors.joining(","));
+    }
+
+    private void saveUsage(Map<String, String> changes) {
+        if (configService.batchUpdateConfigs(changes) != changes.size()) throw new IllegalStateException("本机操作额度保存失败");
+    }
+
+    /** 只有确认尚未调用点击时才可退回；已尝试但结果未知时保留占位，等待本人核实。 */
+    public synchronized void cancelBeforeClick(DeliveryReservation reservation) {
+        requirePending(reservation.id());
+        saveUsage(reservation.before());
+    }
+
+    public synchronized void finishDelivery(String expectedId) {
+        requirePending(expectedId);
+        saveUsage(Map.of(KEY_PENDING, ""));
+    }
+
+    private void requirePending(String id) {
+        var current = pendingDelivery();
+        if (current == null || !current.id().equals(id)) {
+            throw new OptimisticLockingFailureException("待核实操作已变化，请刷新后核对");
+        }
     }
 
     public int countPendingMatchedCandidates() {
@@ -498,7 +624,12 @@ public class ResumeMatchService {
         res.put("suppressFirstImgResume", pace.suppressFirstImgResume);
         res.put("autoRouteResume", isAutoRouteResume());
         res.put("crossPlatformDedup", isCrossPlatformDedup());
-        res.put("todayDeliveredCount", getTodayDeliveredCount());
+        try {
+            res.put("todayDeliveredCount", getTodayDeliveredCount());
+        } catch (IllegalStateException invalid) {
+            log.warn("每日操作记录异常，当前已用次数不展示");
+            res.put("todayDeliveredCount", null);
+        }
         res.put("pendingHighScoreCount", countPendingMatchedCandidates());
         res.put("aiFailClosed", aiService != null ? aiService.isAiFailClosed() : true);
         res.put("versions", versions);
@@ -1377,7 +1508,10 @@ public class ResumeMatchService {
     }
 
     @org.springframework.transaction.annotation.Transactional
-    public int clearCandidates(String platform) {
+    public synchronized int clearCandidates(String platform) {
+        if (pendingDelivery() != null) {
+            throw new IllegalStateException("有岗位正在操作或待核实，请先核对再清空候选记录");
+        }
         LambdaQueryWrapper<JobMatchCandidateEntity> q = new LambdaQueryWrapper<>();
         if (platform != null && !platform.isBlank() && !"all".equalsIgnoreCase(platform)) {
             q.eq(JobMatchCandidateEntity::getPlatform, platform.trim().toLowerCase(Locale.ROOT));

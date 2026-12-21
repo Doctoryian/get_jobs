@@ -53,8 +53,13 @@ class CandidatePoolTest {
     void dailyContactCounterMustNotReportSuccessWhenStorageRejectsAWrittenValue() {
         var settings = mock(ConfigService.class);
         var pool = new ResumeMatchService(mapper, settings, null, null, null, null, null, new ObjectMapper());
-        when(settings.updateConfig(anyString(), anyString())).thenReturn(true, false);
-        assertThrows(IllegalStateException.class, () -> pool.incrementTodayDeliveredCount(1));
+        ReflectionTestUtils.setField(pool, "accountRiskService", mock(AccountRiskService.class));
+        var row = job("boss", "苏州", "https://www.zhipin.com/job_detail/fixture.html");
+        row.setId(1L);
+        when(settings.batchUpdateConfigs(anyMap())).thenReturn(3);
+        assertThrows(IllegalStateException.class, () -> pool.reserveDelivery("boss", List.of(row)));
+        verify(settings).batchUpdateConfigs(argThat(values -> values.size() == 4
+                && "1".equals(values.get(ResumeMatchService.KEY_TODAY_COUNT))));
     }
 
     private void connect(DriverManagerDataSource db) {
@@ -427,10 +432,13 @@ class CandidatePoolTest {
         var browser = mock(com.getjobs.worker.manager.PlaywrightManager.class);
         when(browser.isLoggedIn(anyString())).thenReturn(true);
         var boss = mock(com.getjobs.worker.service.BossJobService.class);
-        when(boss.startAsync(eq(false), isNull(), anyList(), any())).thenReturn(true);
+        ReflectionTestUtils.setField(service, "accountRiskService", mock(AccountRiskService.class));
         var liepin = mock(com.getjobs.worker.service.LiepinJobService.class);
         var zhilian = mock(com.getjobs.worker.service.ZhilianJobService.class);
         var jobs = mock(com.getjobs.worker.service.Job51JobService.class);
+        for (var worker : List.of(boss, liepin, jobs, zhilian)) {
+            when(worker.startAsync(eq(false), isNull(), anyList(), any())).thenReturn(true);
+        }
         var scheduler = new ScheduledDeliveryService(mock(ConfigService.class), service, null, null, browser,
                 boss, liepin, jobs, zhilian, new com.getjobs.worker.service.JobStartGate());
         var jobsApi = new com.getjobs.application.controller.JobController(null, jobs, browser, null);
@@ -480,8 +488,10 @@ class CandidatePoolTest {
                 http.perform(post(path).contentType("application/json").content(serialized))
                         .andExpect(status().isOk()).andExpect(jsonPath("$.success").value(true));
             }
-            async.verify(() -> java.util.concurrent.CompletableFuture.runAsync(any(Runnable.class)), times(4));
-            verify(boss, times(1)).startAsync(eq(false), isNull(), anyList(), any());
+            async.verify(() -> java.util.concurrent.CompletableFuture.runAsync(any(Runnable.class)), times(1));
+            for (var worker : List.of(boss, liepin, jobs, zhilian)) {
+                verify(worker, times(1)).startAsync(eq(false), isNull(), anyList(), any());
+            }
             verify(jobs, never()).executeSelectedDelivery(anyList(), any());
             verify(liepin, never()).executeSelectedDelivery(anyList(), any());
             verify(zhilian, never()).executeSelectedDelivery(anyList(), any());

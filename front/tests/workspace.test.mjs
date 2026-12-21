@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { deliveryBlock, isDeliveryStatus, scheduleIssue, sameSchedule, taskReply } from '../lib/delivery-status.ts'
 import { applicationWorklist, nextApplicationWorklistGroup } from '../lib/application-worklist.ts'
 import {
   candidateLink, canReviewCandidate, canSelectCandidate, deliveryRequest, jdLabel, matchIssue, sameSelection, scoreLabel, transferCandidate,
@@ -24,6 +25,60 @@ import { exampleWorkspace } from '../lib/workspace-demo.ts'
 import { parseInterviewInvite } from '../lib/interview-parser.ts'
 import { evaluateOffer, parseOfferSalaryHint } from '../lib/offer-calc.ts'
 import { captureWorkspaceCheckpoint, clearWorkspace, replaceWorkspace, WorkspaceChangedError } from '../lib/workspace-store.ts'
+
+test('四平台共享可操作余量，预览不占投递额度，缺少状态、人工接管和待核实不误放行', () => {
+  const status = { busy: false, running: false, deliverySlots: 2, previewBlockedReason: null, deliveryBlockedReason: null }
+  assert.equal(deliveryBlock(status, 2), '')
+  assert.match(deliveryBlock(status, 3), /最多.*2.*减少勾选/)
+  assert.match(deliveryBlock({ ...status, busy: true }), /退出/)
+  assert.match(deliveryBlock({ ...status, previewBlockedReason: '人工接管' }, 0), /人工接管/)
+  assert.match(deliveryBlock({ ...status, previewBlockedReason: '人工接管' }, 1), /人工接管/)
+  assert.equal(deliveryBlock({ ...status, deliverySlots: 0, deliveryBlockedReason: '上限' }, 0), '')
+  assert.match(deliveryBlock({ ...status, deliverySlots: 0, pendingDelivery: { id: 'one' } }), /核实/)
+  for (const invalid of [undefined, {}, { ...status, deliverySlots: -1 }, { ...status, deliverySlots: 2.5 },
+    { ...status, deliverySlots: '6' }, { ...status, busy: undefined }]) {
+    assert.notEqual(deliveryBlock(invalid), '')
+  }
+})
+
+test('缺失或矛盾的额度、待核实岗位及状态字段不能冒充可执行快照', () => {
+  const status = { busy: false, running: false, deliverySlots: 2, dailyLimit: 4, todayDeliveredCount: 2,
+    deliveryBlockedReason: null, previewBlockedReason: null }
+  assert.equal(isDeliveryStatus(status), true)
+  assert.equal(isDeliveryStatus({ ...status, todayDeliveredCount: null, deliverySlots: 0, deliveryBlockedReason: '记录异常' }), true)
+  const pending = { id: 'one', startedAt: '2026-12-20T10:02', platform: '51job', candidateIds: [1, 2] }
+  const held = { ...status, pendingDelivery: pending, deliverySlots: 0 }
+  assert.equal(isDeliveryStatus(held), true)
+  for (const patch of [{ todayDeliveredCount: undefined }, { todayDeliveredCount: -1 }, { todayDeliveredCount: null },
+    { deliverySlots: 3 }, { previewBlockedReason: undefined }, { deliveryBlockedReason: undefined },
+    { pendingDelivery: pending }, { lastRunAt: {} }, { ...held, pendingDelivery: { ...pending, candidateIds: [1, 1] } }]) {
+    assert.equal(isDeliveryStatus({ ...status, ...patch }), false, JSON.stringify(patch))
+  }
+})
+
+test('请求只有明确回执才算受理，断线和未知响应不报告未启动或发出成功', () => {
+  assert.equal(taskReply(200, { success: true, message: '任务已受理' }, '提交').kind, 'accepted')
+  assert.equal(taskReply(409, { success: false, message: '规则已变化' }, '提交').kind, 'rejected')
+  for (const [code, data] of [[500, { success: false, message: '内部信息' }], [200, {}], [0], [400, null],
+    [200, { success: 'true' }], [200, { success: true, status: false }], [200, { success: true, status: 'running' }]]) {
+    const reply = taskReply(code, data, '提交')
+    assert.equal(reply.kind, 'unknown')
+    assert.match(reply.text, /核实/)
+    assert.doesNotMatch(reply.text, /未启动|已发出|内部信息/)
+  }
+})
+
+test('定时规则保留空值，校验整组时间和上限，草稿有一项变化就不能直接运行', () => {
+  const saved = { enabled: false, mode: 'deliver', timesText: '09:30, 15:10', weekdaysOnly: true, dailyLimit: 6, platforms: ['boss'] }
+  assert.equal(scheduleIssue(saved), '')
+  assert.equal(sameSchedule(saved, { ...saved, dailyLimit: '6' }), true)
+  for (const change of [{ dailyLimit: '' }, { dailyLimit: '1.2' }, { dailyLimit: '1e1' }, { dailyLimit: 81 },
+    { timesText: '09:30,25:01' }, { timesText: '09:30,' }, { platforms: [] }, { platforms: ['boss', 'other'] }]) {
+    assert.notEqual(scheduleIssue({ ...saved, ...change }), '')
+  }
+  for (const change of [{ enabled: true }, { mode: 'scan' }, { weekdaysOnly: false }, { timesText: '10:10' },
+    { dailyLimit: '7' }, { platforms: ['51job'] }]) assert.equal(sameSchedule(saved, { ...saved, ...change }), false)
+})
 
 const NOW = '2026-11-28T12:00:00.000Z'
 const trace = {

@@ -52,17 +52,19 @@ class WorkerServiceLifecycleAuditTest {
                 pending.add(invocation.getArgument(0));
                 return new CompletableFuture<Void>();
             });
-            for (var action : List.of("auto", "scan", "selected", "execute")) {
+            Map<String, Object> confirmed = Map.of("confirmed", true);
+            assertTrue(api.startBoss(null).getStatusCode().is4xxClientError());
+            assertFalse(service.isRunning());
+            for (var action : List.of("auto", "scan", "selected")) {
                 var response = switch (action) {
                     case "scan" -> api.scanBossCandidates(null);
                     case "selected" -> api.deliverSelectedBoss(Map.of("candidateIds", List.of(23L),
                             "expectedGreetings", Map.of("23", "已审核"), "expectedReviews", Map.of("23", "a".repeat(64))));
-                    case "execute" -> api.executeBoss();
-                    default -> api.startBoss();
+                    default -> api.startBoss(confirmed);
                 };
                 assertTrue(response.getStatusCode().is2xxSuccessful());
                 assertTrue(service.isRunning(), action);
-                assertTrue(api.startBoss().getStatusCode().is4xxClientError());
+                assertTrue(api.startBoss(confirmed).getStatusCode().is4xxClientError());
                 assertTrue(api.stopBoss().getStatusCode().is2xxSuccessful());
                 assertEquals(1, pending.size());
                 pending.removeFirst().run();
@@ -71,7 +73,7 @@ class WorkerServiceLifecycleAuditTest {
                 assertTrue(service.lastRun().stopReason().contains("停止"));
             }
             async.when(() -> CompletableFuture.runAsync(any(Runnable.class))).thenThrow(new RejectedExecutionException());
-            assertTrue(api.startBoss().getStatusCode().is5xxServerError());
+            assertTrue(api.startBoss(confirmed).getStatusCode().is5xxServerError());
             assertFalse(service.isRunning(), "派发失败也应释放占位");
         }
         verify(browser, never()).ensureReady();
@@ -188,18 +190,20 @@ class WorkerServiceLifecycleAuditTest {
         int sent = svc.executeDeliveryWithLimit(5, progress::add);
         assertEquals(2, sent);
         verify(notify, times(1)).onTaskStart("liepin");
-        verify(rms, times(1)).incrementTodayDeliveredCount(2);
+        verify(rms).deliveryBlock(1);
+        verify(rms, never()).reserveDelivery(anyString(), anyList());
         verify(notify, times(1)).onTaskFinish(eq("liepin"), eq(2), anyString());
 
         reset(notify, rms);
         int scanned = svc.executeScan(10, progress::add);
         assertEquals(2, scanned);
         verifyNoInteractions(notify);
-        verify(rms, never()).incrementTodayDeliveredCount(anyInt());
+        verify(rms, never()).reserveDelivery(anyString(), anyList());
+        verify(rms, never()).markCandidateAction(any());
     }
 
     @Test
-    void job51AndZhilianSelectedDeliveriesEmitNotificationsAndDailyCounts() {
+    void job51AndZhilianEmitNotificationsWithoutChargingASecondTime() {
         Page p51 = mock(Page.class);
         PlaywrightManager pm51 = readyManager("51job", p51);
         ConfigService cfg51 = mock(ConfigService.class);
@@ -214,7 +218,7 @@ class WorkerServiceLifecycleAuditTest {
         c51.setId(1L);
         assertEquals(1, s51.executeSelectedDelivery(List.of(c51), m -> {}));
         verify(notify51).onTaskStart("51job");
-        verify(rms51).incrementTodayDeliveredCount(1);
+        verify(rms51).deliveryBlock(1);
         verify(notify51).onTaskFinish(eq("51job"), eq(1), anyString());
 
         Page pz = mock(Page.class);
@@ -231,8 +235,9 @@ class WorkerServiceLifecycleAuditTest {
         cz.setId(2L);
         assertEquals(1, sz.executeSelectedDelivery(List.of(cz), m -> {}));
         verify(notifyz).onTaskStart("zhilian");
-        verify(rms51, never()).incrementTodayDeliveredCount(2);
-        verify(rmsz).incrementTodayDeliveredCount(1);
+        verify(rmsz).deliveryBlock(1);
+        verify(rms51, never()).reserveDelivery(anyString(), anyList());
+        verify(rmsz, never()).reserveDelivery(anyString(), anyList());
         verify(notifyz).onTaskFinish(eq("zhilian"), eq(1), anyString());
     }
 
@@ -243,7 +248,7 @@ class WorkerServiceLifecycleAuditTest {
             "zhilian,https://www.zhaopin.com/jobdetail/abc123.htm"
     })
     void selectedWorkerRechecksQueueRedirectStopAndLastMomentChanges(String platform, String url) {
-        for (String scenario : List.of("stale", "redirect", "changed", "stop", "valid", "stale-second")) {
+        for (String scenario : List.of("stale", "redirect", "changed", "stop", "valid", "stale-second", "timeout", "write-failed", "quota-failed", "stop-after-reserve")) {
             var job = new JobMatchCandidateEntity();
             job.setId(32L);
             job.setPlatform(platform);
@@ -263,7 +268,14 @@ class WorkerServiceLifecycleAuditTest {
             when(pool.findCandidatesByIds(List.of(32L, 33L))).thenReturn(List.of(job));
             when(pool.createSafetyGuard(batch.size())).thenReturn(guard);
             when(pool.isSelectionCurrent(job)).thenReturn(!scenario.equals("stale"), !scenario.equals("changed"));
-            when(pool.markCandidateAction(job)).thenReturn(true);
+            when(pool.markCandidateAction(job)).thenReturn(!"write-failed".equals(scenario));
+            var cancelled = new AtomicBoolean();
+            var reservation = new ResumeMatchService.DeliveryReservation("fixture", Map.of());
+            when(pool.reserveDelivery(platform, batch)).thenAnswer(inv -> {
+                if ("quota-failed".equals(scenario)) throw new IllegalStateException("synthetic storage failure");
+                if ("stop-after-reserve".equals(scenario)) cancelled.set(true);
+                return reservation;
+            });
             var listing = mock(Page.class);
             var context = mock(com.microsoft.playwright.BrowserContext.class);
             var detail = mock(Page.class);
@@ -274,7 +286,7 @@ class WorkerServiceLifecycleAuditTest {
             when(detail.locator(anyString())).thenReturn(action);
             when(action.first()).thenReturn(action);
             when(action.count()).thenReturn(1);
-            var cancelled = new AtomicBoolean();
+            if ("timeout".equals(scenario)) doThrow(new IllegalStateException("lost response")).when(action).click();
             when(action.isVisible()).thenAnswer(call -> {
                 cancelled.set(scenario.equals("stop"));
                 return true;
@@ -288,7 +300,8 @@ class WorkerServiceLifecycleAuditTest {
             org.springframework.test.util.ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
             org.springframework.test.util.ReflectionTestUtils.setField(worker, "shouldStopCallback",
                     (java.util.function.Supplier<Boolean>) cancelled::get);
-            int expected = "valid".equals(scenario) ? 1 : 0;
+            int expected = "valid".equals(scenario) || "write-failed".equals(scenario) ? 1 : 0;
+            boolean attempted = expected == 1 || "timeout".equals(scenario);
             try (var pacer = mockStatic(com.getjobs.worker.common.HumanBehaviorPacer.class);
                  var wait = mockStatic(com.getjobs.worker.utils.PlaywrightUtil.class)) {
                 int actual = switch (worker) {
@@ -298,14 +311,23 @@ class WorkerServiceLifecycleAuditTest {
                     default -> throw new AssertionError(platform);
                 };
                 assertEquals(expected, actual, scenario);
-                if (expected == 1) {
+                if ("valid".equals(scenario)) {
                     pacer.verify(() -> com.getjobs.worker.common.HumanBehaviorPacer.dwellOnJobCard(
                             eq(detail), anyString(), anyInt(), any(), any()));
                     wait.verify(() -> com.getjobs.worker.utils.PlaywrightUtil.sleep(2));
                 }
             }
-            verify(action, times(expected)).click();
+            verify(action, times(attempted ? 1 : 0)).click();
             verify(pool, times(expected)).markCandidateAction(job);
+            verify(pool, times("valid".equals(scenario) ? 1 : 0)).finishDelivery("fixture");
+            verify(pool, times("stop-after-reserve".equals(scenario) ? 1 : 0)).cancelBeforeClick(reservation);
+            if (attempted) {
+                var order = inOrder(pool, action);
+                order.verify(pool).reserveDelivery(platform, batch);
+                order.verify(action).click();
+                if (expected == 1) order.verify(pool).markCandidateAction(job);
+                if (!"valid".equals(scenario)) assertTrue(guard.isTripped());
+            }
             verify(context, times(scenario.startsWith("stale") ? 0 : 1)).newPage();
         }
     }

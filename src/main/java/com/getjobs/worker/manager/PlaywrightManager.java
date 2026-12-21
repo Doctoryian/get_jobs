@@ -216,6 +216,11 @@ public class PlaywrightManager {
         return PW_THREAD_NAME.equals(Thread.currentThread().getName());
     }
 
+    /** 等待者中断只请求停止；浏览器任务实际退出前不能归还投递席位。 */
+    public record JobTask<T>(Callable<T> action, Runnable stop) implements Callable<T> {
+        @Override public T call() throws Exception { return action.call(); }
+    }
+
     /**
      * 在 Playwright 专用线程上执行并等待结果。已经在该线程上时就地执行。
      */
@@ -228,19 +233,34 @@ public class PlaywrightManager {
             }
         }
         playwrightQueueDepth.incrementAndGet();
+        java.util.concurrent.Future<T> future;
         try {
-            return playwrightExecutor.submit(() -> {
+            future = playwrightExecutor.submit(() -> {
                 try {
                     return task.call();
                 } finally {
                     playwrightQueueDepth.decrementAndGet();
                 }
-            }).get();
+            });
+        } catch (RuntimeException rejected) {
+            playwrightQueueDepth.decrementAndGet();
+            throw rejected;
+        }
+        boolean interrupted = false;
+        try {
+            while (true) {
+                try {
+                    return future.get();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                    if (!(task instanceof JobTask<?> job)) throw new RuntimeException("等待Playwright任务被中断", e);
+                    job.stop().run();
+                }
+            }
         } catch (ExecutionException e) {
             throw toRuntime(e.getCause());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException("等待Playwright任务被中断", e);
+        } finally {
+            if (interrupted) Thread.currentThread().interrupt();
         }
     }
 
@@ -788,8 +808,11 @@ public class PlaywrightManager {
      */
     private boolean isVisibleQuick(Locator locator) {
         try {
-            return locator.isVisible(new Locator.IsVisibleOptions().setTimeout(LOCATOR_PROBE_TIMEOUT));
-        } catch (Exception e) {
+            // 使用真正带上限的可见性等待；缺失元素只做短探测，不阻塞排队的停止请求。
+            locator.waitFor(new Locator.WaitForOptions().setTimeout(Math.min(500, LOCATOR_PROBE_TIMEOUT)));
+            return true;
+        } catch (com.microsoft.playwright.PlaywrightException unavailable) {
+            log.debug("登录探针暂不可用：{}", unavailable.getClass().getSimpleName());
             return false;
         }
     }

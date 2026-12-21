@@ -59,9 +59,13 @@ class AccountRiskServiceTest {
         AccountRiskService risk = new AccountRiskService(store, null);
 
         long base = 1_760_000_000_000L;
-        assertEquals(1, risk.recordHourlyDeliveryAt(base));
-        assertEquals(2, risk.recordHourlyDeliveryAt(base + 10 * 60_000L));
+        store.updateConfig(AccountRiskService.KEY_HOURLY_TIMESTAMPS, Long.toString(base));
+        assertEquals(1, risk.getHourlyDeliveredCountAt(base));
+        store.updateConfig(AccountRiskService.KEY_HOURLY_TIMESTAMPS, base + "," + (base + 10 * 60_000L));
+        assertEquals(2, risk.getHourlyDeliveredCountAt(base + 10 * 60_000L));
         assertEquals(2, risk.getHourlyDeliveredCountAt(base + 50 * 60_000L));
+        assertEquals(2, risk.getHourlyDeliveredCountAt(base + 60 * 60_000L));
+        assertEquals(1, risk.getHourlyDeliveredCountAt(base + 60 * 60_000L + 1));
 
         // 65 分钟后，第一条已滑出 1 小时窗口，第二条仍在窗口内
         assertEquals(1, risk.getHourlyDeliveredCountAt(base + 65 * 60_000L));

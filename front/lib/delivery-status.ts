@@ -1,0 +1,100 @@
+export interface DeliveryStatus {
+  busy: boolean
+  running: boolean
+  deliverySlots: number
+  deliveryBlockedReason: string | null
+  previewBlockedReason: string | null
+  pendingDelivery?: { id: string; platform: string; candidateIds: number[]; startedAt: string } | null
+  activeQueueLabel?: string
+  todayDeliveredCount: number | null
+  dailyLimit: number
+  lastRunAt?: string
+  lastSummary?: string
+  scheduleError?: string | null
+  scheduleRevision?: string | null
+}
+
+export function isDeliveryStatus(data: unknown): data is DeliveryStatus {
+  const state = data as DeliveryStatus | null
+  if (!state || typeof state.busy !== 'boolean' || typeof state.running !== 'boolean' ||
+    !Number.isSafeInteger(state.deliverySlots) || state.deliverySlots < 0 ||
+    !Number.isSafeInteger(state.dailyLimit) || state.dailyLimit < 1 || state.dailyLimit > 80 ||
+    (state.todayDeliveredCount !== null && (!Number.isSafeInteger(state.todayDeliveredCount) || state.todayDeliveredCount < 0)) ||
+    state.deliverySlots > Math.max(0, state.dailyLimit - (state.todayDeliveredCount ?? state.dailyLimit)) ||
+    [state.previewBlockedReason, state.deliveryBlockedReason].some(v => v !== null && typeof v !== 'string') ||
+    [state.lastRunAt, state.lastSummary, state.scheduleError,
+      state.activeQueueLabel, state.scheduleRevision].some(v => v != null && typeof v !== 'string')) return false
+  const p = state.pendingDelivery
+  return p == null || (state.deliverySlots === 0 && typeof p.id === 'string' && !!p.id.trim() && typeof p.startedAt === 'string' &&
+    /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(p.startedAt) &&
+    ['boss', 'liepin', '51job', 'zhilian'].includes(p.platform) && Array.isArray(p.candidateIds) &&
+    p.candidateIds.length > 0 && p.candidateIds.length <= (p.platform === '51job' ? 5 : 1) &&
+    new Set(p.candidateIds).size === p.candidateIds.length && p.candidateIds.every(id => Number.isSafeInteger(id) && id > 0))
+}
+
+// 0 只预览。详情预留是 BOSS 单独的限制，不影响其他平台。
+export function deliveryBlock(status?: DeliveryStatus | null, count = 1) {
+  if (!status || typeof status.busy !== 'boolean') return '未能核实任务状态，请刷新后再操作'
+  if (status.busy || status.running) return '已有任务在运行，请等待退出'
+  if (status.previewBlockedReason) return status.previewBlockedReason
+  if (count === 0) return ''
+  if (status.pendingDelivery) return '上次操作结果待核实，请到候选岗位核对'
+  if (status.deliveryBlockedReason) return status.deliveryBlockedReason
+  if (!Number.isSafeInteger(status.deliverySlots) || status.deliverySlots < 0) return '未能核实可用额度，请刷新'
+  if (status.deliverySlots === 0) return '当前没有可用投递额度'
+  return count > status.deliverySlots ? `本次最多可操作 ${status.deliverySlots} 个岗位，请减少勾选后重新核对` : ''
+}
+
+export interface ScheduleFields {
+  enabled: boolean
+  timesText: string
+  weekdaysOnly: boolean
+  platforms: string[]
+  dailyLimit: number | string
+  mode: 'scan' | 'deliver'
+}
+
+export function scheduleIssue(draft: ScheduleFields) {
+  if (!/^(?:[1-9]|[1-7]\d|80)$/.test(String(draft.dailyLimit))) return '每日上限须为 1–80 的整数'
+  if (draft.timesText.split(/[,，;；]/).some(t => !/^([01]?\d|2[0-3]):[0-5]\d$/.test(t.trim()))) {
+    return '请核对每个时间点，例如 09:30, 14:30'
+  }
+  if (!draft.platforms.length || draft.platforms.some(p => !['boss', 'liepin', '51job', 'zhilian'].includes(p))) {
+    return '请至少选择一个有效的招聘平台'
+  }
+  return ''
+}
+
+export function sameSchedule(a: ScheduleFields, b: ScheduleFields) {
+  return a.enabled === b.enabled && a.weekdaysOnly === b.weekdaysOnly && a.mode === b.mode &&
+    a.platforms.join(',') === b.platforms.join(',') && a.timesText === b.timesText && String(a.dailyLimit) === String(b.dailyLimit)
+}
+
+export type TaskReply = { kind: 'accepted' | 'rejected' | 'unknown'; text: string; code: number }
+
+export function taskReply(code: number, data: unknown, action: string): TaskReply {
+  const body = data as { success?: unknown; message?: unknown; status?: unknown } | null
+  const message = typeof body?.message === 'string' ? body.message.trim() : ''
+  if (code >= 200 && code < 300 && body?.success === true && (body.status === undefined || body.status === 'accepted')) {
+    return { kind: 'accepted', text: message || `${action}请求已受理，请核实结果`, code }
+  }
+  if (code === 401 || code === 403) return { kind: 'rejected', text: '请重新解锁本机工作台并核实状态', code }
+  if ([400, 409, 422].includes(code) && body?.success === false) {
+    return { kind: 'rejected', text: message || `${action}请求未受理，请刷新核对`, code }
+  }
+  return { kind: 'unknown', text: `未能确认${action}结果，请先刷新并核实原平台记录，勿重复提交。`, code }
+}
+
+// 只发起一次。连接中断不代表服务端没收到请求，也不应自动补发。
+export async function postTask(url: string, action: string, body?: object): Promise<TaskReply> {
+  try {
+    const response = await fetch(url, {
+      method: 'POST', signal: AbortSignal.timeout(30_000),
+      ...(body ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}),
+    })
+    if (response.status === 401 || response.status === 403) return taskReply(response.status, null, action)
+    return taskReply(response.status, await response.json(), action)
+  } catch {
+    return taskReply(0, null, action)
+  }
+}

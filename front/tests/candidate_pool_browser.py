@@ -556,6 +556,12 @@ def check_boss_review(page, helpers, origin):
     expect(button(page, "启动自动投递")).to_be_disabled()
     expect(page.get_by_text("本批未启动：详情额度已用完，预计", exact=False)).to_be_visible()
     helpers["assert_width"](page)
+    quota.update(cardQuotaError="BOSS 详情额度记录异常，请先核实本机记录", cardRetryAt=0)
+    button(page, "刷新岗位和额度").click()
+    expect(page.get_by_text("本批未启动：BOSS 详情额度记录异常", exact=False)).to_be_visible()
+    expect(submit).to_be_disabled()
+    expect(button(page, "启动自动投递")).to_be_disabled()
+    del quota["cardQuotaError"]
     quota.update(remainingCardClicks=3, cardRetryAt=None)
     button(page, "刷新岗位和额度").click()
     expect(submit).to_be_enabled()
@@ -671,6 +677,181 @@ def check_closure(page, helpers, recorded, origin):
     expect(page.get_by_text("该岗位已关闭，已暂停准备投递附件。")).to_be_visible()
     expect(page.get_by_role("region", name="当前投递材料")).to_have_count(0)
     assert helpers["state"](page) == fixture
+
+
+def check_delivery_recovery(page, helpers, origin):
+    """Only local receipts: quota, unknown results, stop and schedule confirmation."""
+    button = helpers["button"]
+    last_safe_id = 9_007_199_254_740_991
+    pending = {"id": "pending-fixture", "candidateIds": [401, last_safe_id], "platform": "51job",
+               "startedAt": "2026-12-20T13:05:00"}
+    state = {"enabled": False, "platforms": ["liepin"], "timesText": "09:30", "dailyLimit": 5,
+             "mode": "deliver", "weekdaysOnly": True, "todayDeliveredCount": 2, "deliverySlots": 0,
+             "deliveryBlockedReason": "上次操作待核实", "previewBlockedReason": None,
+             "busy": False, "running": False, "scheduleRevision": "saved-a", "pendingDelivery": pending}
+    writes = []
+    prompts = []
+    running = False
+    page.add_init_script("""window.EventSource = class extends EventTarget {
+        constructor() {
+            super()
+            const data = JSON.stringify({bossLoggedIn:true, liepinLoggedIn:true, job51LoggedIn:true, zhilianLoggedIn:true})
+            queueMicrotask(() => this.dispatchEvent(new MessageEvent('connected', {data})))
+        }
+        close() {}
+    }""")
+
+    def reply(route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.method == "GET":
+            if path == "/api/match/schedule":
+                return route.fulfill(json={"success": True, "data": state})
+            if path in ("/api/boss/config", "/api/liepin/config", "/api/51job/config", "/api/zhilian/config"):
+                options = {k: [] for k in ("jobArea", "city", "industry", "experience", "degree", "salary",
+                                            "jobType", "scale", "stage")}
+                return route.fulfill(json={"config": {}, "options": options})
+            if path in ("/api/boss/status", "/api/liepin/status", "/api/51job/status", "/api/zhilian/status"):
+                return route.fulfill(json={"isRunning": running})
+            if path == "/api/match/profile":
+                return route.fulfill(json={"success": True, "data": {"minScore": 70, "versions": []}})
+            return route.fallback()
+        if path == "/api/cookie/save" and req.url.endswith("?platform=51job"):
+            return route.fulfill(json={"success": True})
+        if path == "/api/match/ack-delivery":
+            writes.append((path, req.post_data_json))
+            state.update(pendingDelivery=None, deliverySlots=3, deliveryBlockedReason=None)
+            return route.fulfill(json={"success": True, "message": "已解除暂停，未重试"})
+        if path == "/api/match/run-all" or path in [f"/api/{p}/start" for p in ("boss", "liepin", "51job", "zhilian")]:
+            writes.append((path, req.post_data_json))
+            return route.abort("connectionreset")
+        if path == "/api/liepin/stop":
+            writes.append((path, None))
+            return route.fulfill(json={"success": True})
+        if path == "/api/match/schedule" and req.method == "PUT":
+            writes.append((path, req.post_data_json))
+            return route.abort("connectionreset")
+        if path in ("/api/match/schedule/run-now", "/api/match/schedule/deliver-now"):
+            writes.append((path, req.post_data_json))
+            return route.fulfill(json={"success": True, "message": "合成任务已受理"})
+        return route.fallback()
+
+    def consent(allow):
+        page.once("dialog", lambda d: (prompts.append(d.message), d.accept() if allow else d.dismiss()))
+
+    page.route(origin + "/api/**", reply)
+    page.goto(origin + "/candidates")
+    release = button(page, "我已逐项核实，解除暂停")
+    auto = button(page, "启动自动投递")
+    expect(release).to_be_visible()
+    expect(auto).to_be_disabled()
+    expect(button(page, "清空当前池")).to_be_disabled()
+    expect(button(page, "全平台抓岗预览")).to_be_enabled()
+    for job_id in pending["candidateIds"]:
+        expect(page.get_by_role("link", name=f"核对岗位 #{job_id}")).to_have_attribute(
+            "href", f"/candidates?candidateId={job_id}")
+    # 从提醒打开最大安全整数编号，列表请求和页面标题都必须定位原岗，不能变成全表或舍入相邻编号。
+    target = page.get_by_role("link", name=f"核对岗位 #{last_safe_id}").get_attribute("href")
+    with page.expect_request(lambda r: urlsplit(r.url).path == "/api/match/candidates") as search:
+        page.goto(origin + target)
+    assert parse_qs(urlsplit(search.value.url).query).get("candidateId") == [str(last_safe_id)]
+    expect(page.get_by_text(f"正在核对候选 #{last_safe_id}", exact=False)).to_be_visible()
+    with page.expect_request(lambda r: urlsplit(r.url).path == "/api/match/candidates") as search:
+        page.goto(f"{origin}/candidates?candidateId={last_safe_id + 2}")
+    assert "candidateId" not in parse_qs(urlsplit(search.value.url).query)
+    expect(release).to_be_visible()
+    consent(False)
+    release.click()
+    assert not writes
+    consent(True)
+    release.click()
+    expect(release).to_have_count(0)
+    expect(auto).to_be_enabled()
+    assert writes == [("/api/match/ack-delivery", {"id": pending["id"], "reviewed": True})]
+    consent(True)
+    auto.click()
+    expect(page.get_by_text("上次请求结果不明", exact=False)).to_be_visible()
+    expect(auto).to_be_disabled()
+    assert len(writes) == 2 and writes[-1][1]["confirmed"] is True
+    button(page, "刷新岗位和额度").click()
+    expect(auto).to_be_enabled()
+    assert len(writes) == 2
+
+    for platform in ("boss", "liepin", "51job", "zhilian"):
+        state.update(deliverySlots=0, pendingDelivery=pending)
+        page.goto(f"{origin}/{platform}")
+        start = button(page, "开始自动投递" if platform == "boss" else "开始投递")
+        expect(page.get_by_role("link", name="到候选岗位核实")).to_be_visible()
+        expect(start).to_be_disabled()
+        state.update(deliverySlots=3, pendingDelivery=None)
+        button(page, "刷新任务状态").click()
+        expect(start).to_be_enabled()
+        count = len(writes)
+        consent(False)
+        start.click()
+        assert len(writes) == count and "已保存" in prompts[-1]
+        consent(True)
+        start.click()
+        expect(page.get_by_role("alert").filter(has_text="勿重复提交")).to_be_visible()
+        expect(start).to_be_disabled()
+        with page.expect_response(origin + "/api/match/schedule"):
+            page.evaluate("window.dispatchEvent(new Event('focus'))")
+        expect(start).to_be_disabled()
+        button(page, "刷新任务状态").click()
+        expect(start).to_be_enabled()
+        assert writes[count:] == [(f"/api/{platform}/start", {"confirmed": True})]
+    running = True
+    state.update(busy=True)
+    page.goto(origin + "/liepin")
+    stop = button(page, "停止投递")
+    stop.click()
+    expect(page.get_by_text("已请求停止", exact=False)).to_be_visible()
+    expect(button(page, "开始投递")).to_have_count(0)
+    running = False
+    state.update(busy=False)
+    button(page, "刷新任务状态").click()
+    expect(button(page, "开始投递")).to_be_enabled()
+
+    page.goto(origin + "/#channels")
+    panel = page.get_by_role("region", name="定时任务", exact=True)
+    preview = button(panel, "立即试跑（只预览）")
+    deliver = button(panel, "立即自动投递一次")
+    save = button(panel, "保存定时定量配置")
+    preview.click()
+    expect(panel.get_by_text("合成任务已受理")).to_be_visible()
+    assert writes[-1] == ("/api/match/schedule/run-now", {"scheduleRevision": "saved-a", "confirmed": False})
+    count = len(writes)
+    consent(False)
+    deliver.click()
+    assert len(writes) == count
+    consent(True)
+    with page.expect_response(origin + "/api/match/schedule/deliver-now"):
+        deliver.click()
+    assert writes[-1] == ("/api/match/schedule/deliver-now", {"scheduleRevision": "saved-a", "confirmed": True})
+    times = panel.get_by_label("每天执行时间点", exact=False)
+    times.fill("09:30, 24:00")
+    expect(save).to_be_disabled()
+    expect(preview).to_be_disabled()
+    expect(deliver).to_be_disabled()
+    times.fill("10:30")
+    state.update(scheduleRevision="saved-b", timesText="08:15")
+    button(panel, "刷新规则").click()
+    expect(panel.get_by_text("已保存的规则已变化", exact=False)).to_be_visible()
+    expect(times).to_have_value("10:30")
+    expect(save).to_be_disabled()
+    button(panel, "放弃草稿").click()
+    expect(times).to_have_value("08:15")
+    panel.get_by_label("启用每日定时定量自动任务").check()
+    consent(True)
+    save.click()
+    expect(panel.get_by_text("未能确认保存结果", exact=False)).to_be_visible()
+    expect(save).to_be_disabled()
+    expect(preview).to_be_disabled()
+    expect(deliver).to_be_disabled()
+    assert len(writes) == count + 2 and writes[-1][1]["confirmed"] is True
+    assert writes[-1][1]["scheduleRevision"] == "saved-b" and writes[-1][1]["enabled"] is True
+    page.set_viewport_size({"width": 390, "height": 844})
+    helpers["assert_width"](page)
 
 
 def check_platform_status(page, helpers, origin):
@@ -986,6 +1167,13 @@ def main():
             route.abort()
         elif parts.path == "/api/local-access/session":
             route.fulfill(json={"configured": True, "authorized": True})
+        elif parts.path == "/api/match/schedule":
+            route.fulfill(json={"success": True, "data": {
+                "enabled": False, "platforms": ["boss", "liepin", "51job", "zhilian"],
+                "timesText": "09:30", "dailyLimit": 20, "mode": "scan", "weekdaysOnly": True,
+                "todayDeliveredCount": 0, "remainingToday": 20, "deliverySlots": 20,
+                "deliveryBlockedReason": None, "previewBlockedReason": None,
+                "busy": False, "running": False, "scheduleRevision": "fixture-revision"}})
         elif parts.path == "/api/match/candidates":
             query = parse_qs(parts.query)
             searches.append(query)
@@ -1097,6 +1285,10 @@ def main():
             upgrades.on("pageerror", lambda error: errors.append(str(error)))
             check_upgrades(upgrades, helpers, origin, args.screenshots)
             upgrades.close()
+            delivery = context.new_page()
+            delivery.on("pageerror", lambda error: errors.append(str(error)))
+            check_delivery_recovery(delivery, helpers, origin)
+            delivery.close()
             check_platform_status(page, helpers, origin)
             assert not blocked and not errors, (blocked, errors)
             browser.close()
@@ -1108,6 +1300,7 @@ def main():
     print("Copilot: actual reply count, per-question drafts, stale results, missing score and partial STAR passed")
     print("Candidate pool: drafts, traces, skills, pagination, exports, filters, widths, daily total and sibling follow-up passed")
     print("Platform settings: focus, retry, poll cleanup, unsaved filters and BOSS keyboard selection passed")
+    print("Delivery: pending jobs, four platform confirmations, disconnects, stop, schedule preview and stale rules passed")
     print("BOSS: HR, employer signals, quotas, Jev consent, score comparison and read-only closure refresh passed")
     print("Upgrades: radar filters, reserve, blind pairing, explicit local opt-in, exact action handoff and feedback passed")
 

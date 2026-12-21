@@ -2,6 +2,8 @@ package com.getjobs.worker.job51;
 
 import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.service.DeliverySelection;
+import com.getjobs.worker.common.DeliveryAttempt;
+import com.getjobs.worker.service.StandardJobService;
 import com.getjobs.application.service.Job51Service;
 import com.getjobs.worker.utils.JobUtils;
 import com.getjobs.worker.utils.PlaywrightUtil;
@@ -28,7 +30,7 @@ import java.util.function.Supplier;
 @Component
 @Scope("prototype")
 @RequiredArgsConstructor
-public class Job51 {
+public class Job51 implements StandardJobService.Worker {
 
     // 显式setter，避免对 Lombok 的依赖导致编译问题
     @Setter
@@ -147,14 +149,16 @@ public class Job51 {
                         sendProgress("岗位或材料已变化、按钮不可用或任务已停止，未点击，暂停本批", idx + 1, candidates.size());
                         break;
                     }
-                    applyBtn.click();
-                    sent++;
-                    if (!resumeMatchService.markCandidateAction(item)) {
-                        sendProgress("已点击但未能记录，请在原平台核实，暂停本批", idx + 1, candidates.size());
+                    Page target = detailPage;
+                    boolean clicked = DeliveryAttempt.click(resumeMatchService, safetyGuard, "51job", List.of(item),
+                            this::shouldStop, () -> DeliverySelection.matchesTarget(item, target.url())
+                                    && !applyBtn.isDisabled() && resumeMatchService.isSelectionCurrent(item), applyBtn::click);
+                    if (clicked) sent++;
+                    if (!clicked || safetyGuard.isTripped()) {
+                        if (safetyGuard.isTripped()) sendProgress(safetyGuard.getTrippedReason(), idx + 1, candidates.size());
                         break;
                     }
                     PlaywrightUtil.sleep(2);
-                    safetyGuard.recordDeliverySuccess();
                     final int stepNum = idx + 1;
                     safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, stepNum, candidates.size()));
                 } else {
@@ -183,6 +187,7 @@ public class Job51 {
      * @return 投递数量
      */
     public int execute() {
+        prepare();
         long startTime = System.currentTimeMillis();
 
         try {
@@ -548,21 +553,7 @@ public class Job51 {
             com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(
                     com.getjobs.worker.common.HumanBehaviorPacer.sampleHumanDelayMillis(800L, 1600L), this::shouldStop);
 
-            // 点击批量投递按钮
-            if (!clickBatchDeliverButton(checkedBatch.size())) return;
-
-            // 只记录本次有明确 ID 的勾选项；点击不是逐岗成功回执。
-            boolean allRecorded = true;
-            for (var candidate : checkedBatch) {
-                resultList.add(candidate.getCompanyName() + " | " + candidate.getJobName());
-                safetyGuard.recordDeliverySuccess();
-                if (!resumeMatchService.markCandidateAction(candidate)) allRecorded = false;
-            }
-
-            PlaywrightUtil.sleep(3);
-
-            // 处理投递成功弹窗
-            handleDeliverySuccessDialog(allRecorded ? checkedBatch : List.of());
+            if (!clickBatchDeliverButton(checkedBatch)) return;
 
             // 处理单独投递申请弹窗
             handleSeparateDeliveryDialog();
@@ -618,7 +609,7 @@ public class Job51 {
     }
 
     private int batchCapacity() {
-        return Math.min(MAX_BATCH_SIZE, safetyGuard.remainingDeliverySlots());
+        return Math.min(Math.min(MAX_BATCH_SIZE, safetyGuard.remainingDeliverySlots()), resumeMatchService.deliverySlots());
     }
 
     private void pauseBatch(String reason) {
@@ -626,41 +617,95 @@ public class Job51 {
         sendProgress(reason, resultList.size(), null);
     }
 
-    // 提交是不可安全重试的操作。异常可能发生在平台已经接收请求之后。
-    boolean clickBatchDeliverButton(int selected) {
-        if (selected <= 0 || selected > batchCapacity() || shouldStop() || reachedDailyLimit) return false;
+    // 同一帧核对实际勾选与岗位链接。缺少选中语义、附加勾选或同一 ID 重复均不提交。
+    boolean matchesCheckedJobs(List<JobMatchCandidateEntity> expected) {
+        if (expected.isEmpty() || confirmedJobIds(expected, expected.size(), 0).size() != expected.size()) return false;
+        Object snapshot = page.locator("div.joblist-item").evaluateAll("""
+                cards => {
+                    const selected = [];
+                    for (const card of cards) {
+                        const controls = card.querySelectorAll('div.ick');
+                        if (controls.length !== 1) return null;
+                        const box = controls[0];
+                        const inputs = box.querySelectorAll('input[type=checkbox]');
+                        const aria = box.getAttribute('aria-checked');
+                        if (inputs.length > 1 || (aria !== null && aria !== 'true' && aria !== 'false')) return null;
+                        const input = inputs[0];
+                        if (input?.indeterminate || (input && aria !== null && input.checked !== (aria === 'true'))) return null;
+                        const checked = input ? input.checked : aria !== null ? aria === 'true'
+                            : box.matches('.checked, .is-checked, .selected, .on') ? true
+                            : box.matches('.unchecked, .is-unchecked, .off') ? false : null;
+                        if (checked === null) return null;
+                        if (!checked) continue;
+                        const link = card.querySelector("a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href]");
+                        if (!link) return null;
+                        selected.push(link.getAttribute('href'));
+                    }
+                    return selected;
+                }
+                """);
+        if (!(snapshot instanceof List<?> urls) || urls.size() != expected.size()) return false;
+        for (int i = 0; i < urls.size(); i++) {
+            if (!(urls.get(i) instanceof String url) || !DeliverySelection.matchesTarget(expected.get(i), normalize51Url(url))) return false;
+        }
+        return true;
+    }
+
+    boolean clickBatchDeliverButton(List<JobMatchCandidateEntity> selected) {
+        if (selected.isEmpty() || shouldStop() || reachedDailyLimit || safetyGuard.isTripped()) return false;
         try {
+            if (selected.size() > batchCapacity()) return false;
             Locator buttons = page.locator("div.tabs_in").locator("button.p_but");
             if (buttons.count() != 2) {
                 pauseBatch("批量操作按钮不明确，未提交本批岗位，请在原页面核实");
                 return false;
             }
+            Locator submit = buttons.nth(1);
             PlaywrightUtil.sleep(1);
-            if (shouldStop() || selected > batchCapacity() || Thread.currentThread().isInterrupted()) return false;
-            buttons.nth(1).click();
+            if (shouldStop() || Thread.currentThread().isInterrupted()) return false;
+            if (!matchesCheckedJobs(selected)) {
+                pauseBatch("实际勾选与待投岗位不一致或无法识别，未提交，请核实原页面");
+                return false;
+            }
+            boolean clicked = DeliveryAttempt.click(resumeMatchService, safetyGuard, "51job", selected,
+                    this::shouldStop, () -> !submit.isDisabled() && submit.isVisible()
+                            && submit.innerText().matches("(?s).*(申请|投递).*") && matchesCheckedJobs(selected),
+                    submit::click, () -> checkBatchResult(selected));
+            if (clicked) {
+                for (var row : selected) resultList.add(row.getCompanyName() + " | " + row.getJobName());
+            }
+            if (safetyGuard.isTripped()) sendProgress(safetyGuard.getTrippedReason(), resultList.size(), null);
+            return clicked && !safetyGuard.isTripped();
+        } catch (RuntimeException problem) {
+            log.warn("[51job] 批量操作中断：{}", problem.getClass().getSimpleName());
+            pauseBatch("批量操作中断，不会重复提交，请核对平台记录");
+            return false;
+        }
+    }
+
+    private void checkBatchResult(List<JobMatchCandidateEntity> selected) {
+        try {
             for (int i = 0; i < 10; i++) {
                 Thread.sleep(200);
                 if (detectDailyLimitToast51job()) {
                     reachedDailyLimit = true;
-                    sendProgress("检测到日投递上限，任务已停止", null, null);
-                    return false;
+                    pauseBatch("平台提示投递上限，本批结果待核实，已保留额度");
+                    return;
                 }
             }
-            return true;
+            PlaywrightUtil.sleep(3);
+            if (!handleDeliverySuccessDialog(selected)) pauseBatch("未取得完整的本批回执，已保留额度，请在原平台核实");
         } catch (InterruptedException interrupted) {
             Thread.currentThread().interrupt();
-            pauseBatch("提交检查中断，不会重复提交，请核对平台记录");
-        } catch (RuntimeException problem) {
-            log.warn("[51job] 批量操作状态不明：{}", problem.getClass().getSimpleName());
-            pauseBatch("批量操作状态不明，不会重复提交，请核对平台记录");
+            pauseBatch("提交检查中断，已保留额度，请核对平台记录");
         }
-        return false;
     }
 
     /**
      * 处理投递成功弹窗
      */
-    private void handleDeliverySuccessDialog(List<JobMatchCandidateEntity> checkedBatch) {
+    private boolean handleDeliverySuccessDialog(List<JobMatchCandidateEntity> checkedBatch) {
+        boolean complete = false;
         try {
             PlaywrightUtil.sleep(2);
 
@@ -694,9 +739,11 @@ public class Job51 {
                         for (var row : checkedBatch) {
                             if (!resumeMatchService.confirm51JobReceipt(row)) {
                                 log.warn("[51job] 首次操作记录不一致，未替换岗位 {} 的材料", row.getId());
+                                return false;
                             }
                         }
                         job51Service.markDeliveredBatch(confirmed);
+                        complete = true;
                     } else {
                         log.warn("[51job] 无法逐岗核实批次回执，保留待核实记录");
                     }
@@ -754,8 +801,10 @@ public class Job51 {
                 }
             } catch (Exception ignored) {}
         } catch (Exception e) {
-            log.debug("未找到投递成功弹窗或处理失败: {}", e.getMessage());
+            log.warn("批量回执核实中断：{}", e.getClass().getSimpleName());
+            return false;
         }
+        return complete;
     }
 
     /**
@@ -1073,4 +1122,6 @@ public class Job51 {
         }
         return result.size() == checked.size() ? List.copyOf(result) : List.of();
     }
+
+    @Override public String pauseReason() { return safetyGuard.getTrippedReason(); }
 }

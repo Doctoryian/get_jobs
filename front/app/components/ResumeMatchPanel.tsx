@@ -21,6 +21,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { API_BASE } from '@/lib/api'
+import { deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
 import { BossCapacity, BossLastRun, BossSignals, bossBlock, type BossQuota, type BossReport } from './BossStatus'
 import DeliveryReviewDialog from './DeliveryReviewDialog'
 import {
@@ -48,22 +49,14 @@ interface MatchProfile {
 }
 
 
-interface ScheduleState {
-  enabled: boolean
-  timesText: string
-  dailyLimit: number
-  todayDeliveredCount: number
-}
-
 interface ResumeMatchPanelProps {
   platform: PlatformKey
   isLoggedIn?: boolean
   isDelivering?: boolean
-  onConfigUpdated?: () => void
-  onDeliveryStateChange?: () => void
+  lastSummary?: string
+  onDeliveryStateChange: () => Promise<void>
   boss?: {
     quota: BossQuota | null; lastRun?: BossReport; dirty: boolean; debugging: boolean
-    start: () => void; stop: () => void; refresh: () => void
   }
 }
 
@@ -95,6 +88,7 @@ export default function ResumeMatchPanel({
   platform,
   isLoggedIn = false,
   isDelivering = false,
+  lastSummary,
   boss,
   onDeliveryStateChange,
 }: ResumeMatchPanelProps) {
@@ -105,12 +99,8 @@ export default function ResumeMatchPanel({
     paceLabel: '标准均衡',
     versions: [],
   })
-  const [schedule, setSchedule] = useState<ScheduleState>({
-    enabled: false,
-    timesText: '09:30',
-    dailyLimit: 15,
-    todayDeliveredCount: 0,
-  })
+  const [schedule, setSchedule] = useState<(DeliveryStatus & { enabled: boolean; timesText: string }) | null>(null)
+  const summaryRequest = useRef<AbortController | null>(null)
   const [candidates, setCandidates] = useState<CandidateItem[]>([])
   const [total, setTotal] = useState(0)
   const request = useRef<AbortController | null>(null)
@@ -120,31 +110,36 @@ export default function ResumeMatchPanel({
   const [minimum, setMinimum] = useState<number | null>(null)
   const [selected, setSelected] = useState(new Map<number, CandidateItem>())
   const [reviewing, setReviewing] = useState<CandidateItem[] | null>(null)
-  const [scanning, setScanning] = useState(false)
-  const [deliveringSelected, setDeliveringSelected] = useState(false)
+  const [submitting, setSubmitting] = useState<'start' | 'scan' | 'deliver-selected' | 'stop' | 'clear' | null>(null)
+  const [unknown, setUnknown] = useState('')
+  const deliveringSelected = submitting === 'deliver-selected'
   const [notice, setNotice] = useState<{ text: string; error?: boolean; startedAfter?: number } | null>(null)
   const finishedAt = boss?.lastRun?.finishedAt ?? 0
 
-  const loadGlobalSummary = useCallback(async () => {
+  const loadGlobalSummary = useCallback(async (manual = false) => {
+    summaryRequest.current?.abort()
+    const controller = new AbortController()
+    summaryRequest.current = controller
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
     try {
       const [profRes, schedRes] = await Promise.all([
-        fetch(`${API_BASE}/api/match/profile`, { cache: 'no-store' }),
-        fetch(`${API_BASE}/api/match/schedule`, { cache: 'no-store' }),
+        fetch(`${API_BASE}/api/match/profile`, { cache: 'no-store', signal }),
+        fetch(`${API_BASE}/api/match/schedule`, { cache: 'no-store', signal }),
       ])
-      if (profRes.ok) {
-        const pj = await profRes.json()
-        if (pj?.success && pj.data) {
-          setProfile({ ...pj.data, versions: Array.isArray(pj.data.versions) ? pj.data.versions : [] })
-        }
+      const [pj, sj] = await Promise.all([profRes.ok ? profRes.json() : null, schedRes.ok ? schedRes.json() : null])
+      if (controller.signal.aborted) return
+      if (pj?.success === true && pj.data) {
+        setProfile({ ...pj.data, versions: Array.isArray(pj.data.versions) ? pj.data.versions : [] })
       }
-      if (schedRes.ok) {
-        const sj = await schedRes.json()
-        if (sj?.success && sj.data) {
-          setSchedule(sj.data)
-        }
+      if (sj?.success !== true || typeof sj.data?.enabled !== 'boolean' || typeof sj.data?.timesText !== 'string' ||
+        !isDeliveryStatus(sj.data)) throw new Error('任务状态不完整')
+      setSchedule(sj.data)
+      if (manual) {
+        setUnknown('')
+        setNotice(null)
       }
     } catch {
-      setNotice({ text: '未能读取全局策略摘要，请刷新核实。', error: true })
+      if (!controller.signal.aborted) setSchedule(null)
     }
   }, [])
 
@@ -184,79 +179,55 @@ export default function ResumeMatchPanel({
   }, [platform, candidateFilter, finishedAt])
 
   useEffect(() => {
-    void loadGlobalSummary()
-  }, [loadGlobalSummary])
-
-  useEffect(() => {
-    void loadCandidates()
-    const refresh = () => void loadCandidates()
+    const refresh = () => { void loadCandidates(); void loadGlobalSummary() }
+    refresh()
     window.addEventListener('focus', refresh)
     return () => {
       request.current?.abort()
+      summaryRequest.current?.abort()
       window.removeEventListener('focus', refresh)
     }
-  }, [loadCandidates])
+  }, [isDelivering, loadCandidates, loadGlobalSummary])
 
   useEffect(() => {
-    if (!isDelivering && !scanning) return
+    if (!isDelivering && !schedule?.busy) return
     const timer = window.setInterval(() => {
       void loadCandidates()
       void loadGlobalSummary()
     }, 5000)
     return () => window.clearInterval(timer)
-  }, [isDelivering, scanning, loadCandidates, loadGlobalSummary])
+  }, [isDelivering, schedule?.busy, loadCandidates, loadGlobalSummary])
 
-  const handleStartPlatformScan = async () => {
-    setScanning(true)
+  const submit = async (action: 'start' | 'scan' | 'deliver-selected' | 'stop') => {
+    if (submitting || (action !== 'stop' && busy)) return
+    if (action === 'scan' && previewBlock) return
+    if (action === 'start' && (autoBlock || !window.confirm(
+      `确认在${PLATFORM_LABELS[platform]}自动投递？\n将按已保存的条件重新找岗并联系招聘方，本轮当前最多可操作 ${schedule?.deliverySlots} 个岗位。\n不会按预览列表、勾选项或未保存的编辑执行。`
+    ))) return
+    if (action === 'deliver-selected' && (!canConfirm || !reviewing)) return
+    const payload = action === 'start' ? { confirmed: true } : action === 'scan' ? { maxPerKeyword: 20 }
+      : action === 'deliver-selected' && reviewing ? deliveryRequest(reviewing) : undefined
+    const label = { start: '自动投递', scan: '抓岗预览', 'deliver-selected': '定向投递', stop: '停止' }[action]
+    setSubmitting(action)
+    if (action === 'deliver-selected') setReviewing(null)
     setNotice(null)
     try {
-      const res = await fetch(`${API_BASE}/api/${platform}/scan`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ maxPerKeyword: 20 }),
-      })
-      const json = await res.json()
-      if (res.ok && json?.success) {
-        setShowPreview(true)
-        setNotice({
-          startedAfter: finishedAt,
-          text: json.message || `已开始 ${PLATFORM_LABELS[platform]} 抓岗与 AI 打分（仅预览不投递），下方列表每 5 秒自动刷新。`,
-        })
-        onDeliveryStateChange?.()
+      const reply = await postTask(`${API_BASE}/api/${platform}/${action}`, label, payload)
+      if (reply.kind === 'unknown') {
+        setUnknown(reply.text)
+      } else if (reply.kind === 'accepted') {
+        setNotice({ text: action === 'stop' ? '已请求停止，请等待当前任务退出。' : reply.text, startedAfter: finishedAt })
+        if (action === 'scan') setShowPreview(true)
       } else {
-        setNotice({ text: json?.message || '无法启动抓岗打分', error: true })
+        setNotice({ text: reply.text, error: true })
       }
-    } catch {
-      setNotice({ text: '启动抓岗打分失败，请检查本地服务。', error: true })
-    } finally {
-      setScanning(false)
-    }
-  }
-
-  const handleDeliverSelected = async () => {
-    if (!canConfirm || !reviewing) return
-    setReviewing(null)
-    setDeliveringSelected(true)
-    setNotice(null)
-    try {
-      const res = await fetch(`${API_BASE}/api/${platform}/deliver-selected`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(deliveryRequest(reviewing)),
-      })
-      const json = await res.json()
-      if (res.ok && json?.success) {
-        setNotice({ text: json.message || `已受理 ${reviewing.length} 个岗位，请在原平台核实结果。`, startedAfter: finishedAt })
+      if (action === 'deliver-selected' && (reply.kind !== 'rejected' || reply.code === 409)) {
         setSelected(new Map())
-        onDeliveryStateChange?.()
-      } else {
-        setNotice({ text: json?.message || '精准投递启动失败', error: true })
-        if (res.status === 409) { setSelected(new Map()); void loadCandidates() }
+        void loadCandidates()
       }
-    } catch {
-      setNotice({ text: '精准投递启动失败，请检查服务。', error: true })
+      await Promise.all([onDeliveryStateChange(), loadGlobalSummary()])
     } finally {
-      setDeliveringSelected(false)
+      setSubmitting(null)
     }
   }
 
@@ -283,19 +254,27 @@ export default function ResumeMatchPanel({
   }
 
   const handleClearCandidates = async () => {
-    if (!window.confirm(`清空 ${PLATFORM_LABELS[platform]} 的全部候选及操作快照？此操作不限于预览列表，不能撤销。`)) return
+    if (cannotClear || !window.confirm(`清空 ${PLATFORM_LABELS[platform]} 的全部候选及操作快照？此操作不限于预览列表，不能撤销。`)) return
+    setSubmitting('clear')
     try {
-      const res = await fetch(`${API_BASE}/api/match/candidates?platform=${platform}`, { method: 'DELETE' })
-      if (res.ok) {
+      const res = await fetch(`${API_BASE}/api/match/candidates?platform=${platform}`, { method: 'DELETE', signal: AbortSignal.timeout(30_000) })
+      const data = await res.json()
+      if (res.ok && data?.success === true) {
         request.current?.abort()
         setLoadingCandidates(false)
         setCandidates([])
         setTotal(0)
         setSelected(new Map())
         setNotice({ text: `已清空 ${PLATFORM_LABELS[platform]} 候选预览记录。` })
+      } else if (res.status === 409 && data?.success === false) {
+        setNotice({ text: '未清空，请等待任务退出并核实操作记录。', error: true })
+      } else {
+        throw new Error('未收到清空回执')
       }
     } catch {
-      setNotice({ text: '清空候选记录失败', error: true })
+      setUnknown('未能确认清空结果，请刷新任务状态并核对候选列表，勿重复提交。')
+    } finally {
+      setSubmitting(null)
     }
   }
 
@@ -322,16 +301,20 @@ export default function ResumeMatchPanel({
     (profile.versions.length > 0 ? profile.versions[0].label : 'AI 简历简介')
 
   const isRecovery = profile.pacePreset === 'recovery'
-  const busy = !isLoggedIn || isDelivering || scanning || deliveringSelected || !!boss?.dirty
-  const paused = !!boss?.debugging || !!bossBlock(boss?.quota)
-  const canDeliver = !busy && !paused && !loadingCandidates && !stale && selected.size > 0
+  const busy = !isLoggedIn || isDelivering || !!submitting || !!unknown || !!boss?.dirty
+  const previewBlock = deliveryBlock(schedule, 0) || bossBlock(boss?.quota, true, profile.previewReserve)
+  const sharedBlock = deliveryBlock(schedule)
+  const autoBlock = sharedBlock || !!boss?.debugging || bossBlock(boss?.quota)
+  const selectionBlock = selected.size ? deliveryBlock(schedule, selected.size) : ''
+  const cannotClear = !!submitting || !!unknown || isDelivering || !schedule || schedule.busy || schedule.running || !!schedule.pendingDelivery
+  const canDeliver = !busy && !autoBlock && !selectionBlock && !loadingCandidates && !stale && selected.size > 0
   const canConfirm = canDeliver && reviewing?.length === selection.length &&
     reviewing.every(item => sameSelection(item, selected.get(item.id)))
 
   return (
     <Card className="border-primary/20 bg-card/95 shadow-sm">
       {reviewing && <DeliveryReviewDialog items={reviewing} disabled={!canConfirm}
-        onCancel={() => setReviewing(null)} onConfirm={() => void handleDeliverSelected()} />}
+        onCancel={() => setReviewing(null)} onConfirm={() => void submit('deliver-selected')} />}
       <CardContent className="space-y-3 pt-4 pb-4">
         {boss && <>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -340,7 +323,6 @@ export default function ResumeMatchPanel({
               <span className={isLoggedIn ? 'text-primary' : 'text-amber-800 dark:text-amber-300'}>
                 {isDelivering ? '任务运行中' : isLoggedIn ? 'BOSS 已登录' : '等待登录'}
               </span>
-              <Button size="sm" variant="ghost" type="button" onClick={boss.refresh}><RefreshCw aria-hidden className="mr-1 size-3.5" />刷新余量</Button>
             </div>
           </div>
           <BossCapacity quota={boss.quota} reserve={profile.previewReserve} />
@@ -384,8 +366,9 @@ export default function ResumeMatchPanel({
             </span>
             <span className="inline-flex items-center gap-1 rounded-full border bg-background px-2 py-0.5 text-[11px] text-muted-foreground">
               <Clock className="h-3 w-3" />
-              定时：{schedule.enabled ? `${schedule.timesText} · 今日 ${schedule.todayDeliveredCount}/${schedule.dailyLimit}` : '未开启'}
+              定时：{!schedule || schedule.scheduleError ? '待核实' : schedule.enabled ? schedule.timesText : '未开启'}
             </span>
+            {schedule && <span>今日额度已用 {schedule.todayDeliveredCount ?? '—'}/{schedule.dailyLimit} · 本轮可操作 {schedule.deliverySlots} 个岗位</span>}
           </div>
           <Link
             href="/#channels"
@@ -396,6 +379,13 @@ export default function ResumeMatchPanel({
             修改全局策略与护号 ↗
           </Link>
         </div>
+
+        {unknown && <p role="alert" className="text-sm text-destructive">{unknown}</p>}
+        {!isDelivering && !schedule?.busy && schedule?.pendingDelivery
+          ? <p role="alert" className="text-sm text-amber-800 dark:text-amber-300">
+              上次操作结果待核实，已保留额度并暂停投递。<Link href="/candidates" prefetch={false} className="font-medium underline">到候选岗位核实</Link>
+            </p>
+          : !isDelivering && sharedBlock && <p role="status" className="text-sm text-amber-800 dark:text-amber-300">投递暂停：{sharedBlock}</p>}
 
         {isRecovery && (
           <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
@@ -409,18 +399,23 @@ export default function ResumeMatchPanel({
             <Button
               type="button"
               size="sm"
-              disabled={busy || !!bossBlock(boss?.quota, true, profile.previewReserve)}
-              variant={boss ? 'outline' : 'default'}
-              onClick={handleStartPlatformScan}
+              disabled={busy || !!previewBlock}
+              variant="outline"
+              onClick={() => void submit('scan')}
             >
               <Filter className="mr-1.5 h-3.5 w-3.5" />
-              {scanning ? '正在启动抓岗打分…' : boss ? '抓岗预览（不投递）' : `先抓 ${PLATFORM_LABELS[platform]} JD 并 AI 打分（不投递）`}
+              {submitting === 'scan' ? '正在提交预览…' : boss ? '抓岗预览（不投递）' : `先抓 ${PLATFORM_LABELS[platform]} JD 并 AI 打分（不投递）`}
             </Button>
-            {boss && (isDelivering
-              ? <Button type="button" size="sm" variant="destructive" onClick={boss.stop}>停止投递</Button>
-              : <Button type="button" size="sm" onClick={boss.start} disabled={busy || paused}>
-                  <Send className="mr-1.5 size-3.5" aria-hidden />开始自动投递
-                </Button>)}
+            {isDelivering
+              ? <Button type="button" size="sm" variant="destructive" disabled={!!submitting} onClick={() => void submit('stop')}>停止投递</Button>
+              : <Button type="button" size="sm" onClick={() => void submit('start')} disabled={busy || !!autoBlock}>
+                  <Send className="mr-1.5 size-3.5" aria-hidden />{boss ? '开始自动投递' : '开始投递'}
+                </Button>}
+            <Button size="sm" variant="ghost" type="button" disabled={!!submitting} onClick={() => {
+              void onDeliveryStateChange()
+              void loadGlobalSummary(true)
+              void loadCandidates()
+            }}><RefreshCw aria-hidden className="mr-1 size-3.5" />刷新任务状态</Button>
             <Link
               href={`/candidates?platform=${platform}`}
               prefetch={false}
@@ -447,6 +442,7 @@ export default function ResumeMatchPanel({
         </div>
 
         {boss && <BossLastRun report={boss.lastRun} />}
+        {!isDelivering && lastSummary && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">最近一次任务：{lastSummary}</p>}
         {notice && (
           <div
             role={notice.error ? 'alert' : 'status'}
@@ -483,7 +479,7 @@ export default function ResumeMatchPanel({
                   <RefreshCw className={`mr-1 h-3.5 w-3.5 ${loadingCandidates ? 'animate-spin' : ''}`} />
                   刷新
                 </Button>
-                <Button type="button" size="sm" variant="ghost" onClick={() => void handleClearCandidates()}>
+                <Button type="button" size="sm" variant="ghost" disabled={cannotClear} onClick={() => void handleClearCandidates()}>
                   <Trash2 className="mr-1 h-3.5 w-3.5" />
                   清空
                 </Button>
@@ -509,6 +505,7 @@ export default function ResumeMatchPanel({
             </div>
 
             {!loadingCandidates && minimum === null && <p role="status" className="text-xs">未能核实当前门槛，定向操作已暂停，请刷新。</p>}
+            {!sharedBlock && selectionBlock && <p role="status" className="text-xs text-amber-800 dark:text-amber-300">{selectionBlock}</p>}
             {!loadingCandidates && stale && <p role="status" className="text-xs text-amber-800 dark:text-amber-300">
               所选岗位、门槛或材料已变化。本批未启动，请取消勾选后重新核对。
             </p>}

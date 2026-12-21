@@ -98,24 +98,16 @@ public class LiepinService {
         }
     }
 
-    /**
-     * 标记岗位为已投递（delivered=1），如存在该记录
-     */
+    /** 不吞掉写回错误：点击后的历史不完整时，调用方必须保留待核实记录。 */
     public void markDelivered(Long jobId) {
-        if (jobId == null) return;
-        try {
-            LiepinEntity existing = liepinMapper.selectById(jobId);
-            if (existing != null) {
-                LiepinEntity update = new LiepinEntity();
-                update.setJobId(jobId);
-                update.setDelivered(1);
-                update.setCreateTime(existing.getCreateTime());
-                update.setUpdateTime(LocalDateTime.now());
-                liepinMapper.updateById(update);
-            }
-        } catch (Exception e) {
-            log.warn("更新投递状态失败 job_id={}: {}", jobId, e.getMessage());
-        }
+        var existing = jobId == null ? null : liepinMapper.selectById(jobId);
+        if (existing == null) throw new IllegalStateException("未找到对应的猎聘岗位历史");
+        LiepinEntity update = new LiepinEntity();
+        update.setJobId(jobId);
+        update.setDelivered(1);
+        update.setCreateTime(existing.getCreateTime());
+        update.setUpdateTime(LocalDateTime.now());
+        if (liepinMapper.updateById(update) != 1) throw new IllegalStateException("猎聘岗位历史未完整写入");
     }
 
     /**

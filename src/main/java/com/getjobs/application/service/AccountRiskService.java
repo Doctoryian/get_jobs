@@ -30,6 +30,7 @@ public class AccountRiskService {
     public static final String KEY_ACTIVE_END = "RISK_ACTIVE_END";
     public static final String KEY_HOURLY_TIMESTAMPS = "RISK_HOURLY_TIMESTAMPS";
     public static final String KEY_HOURLY_CARD_TIMESTAMPS = "RISK_HOURLY_CARD_TIMESTAMPS";
+    static final String CARD_QUOTA_ERROR = "BOSS 详情额度记录异常，请先核实本机记录";
     public static final String KEY_AI_FAIL_CLOSED = "MATCH_AI_FAIL_CLOSED";
 
     public static final String DEFAULT_ACTIVE_START = "08:30";
@@ -80,20 +81,7 @@ public class AccountRiskService {
         return !now.isBefore(start) || !now.isAfter(end);
     }
 
-    /** 记录一次成功投递（跨重启持久化 1 小时滑动窗口）。 */
-    public int recordHourlyDelivery() {
-        return recordHourlyDeliveryAt(System.currentTimeMillis());
-    }
-
-    public int recordHourlyDeliveryAt(long nowMillis) {
-        synchronized (hourlyLock) {
-            List<Long> valid = loadValidTimestamps(KEY_HOURLY_TIMESTAMPS, nowMillis);
-            valid.add(nowMillis);
-            persistTimestamps(KEY_HOURLY_TIMESTAMPS, valid);
-            return valid.size();
-        }
-    }
-
+    /** 投递只在 ResumeMatchService 预扣/取消时与每日额度和待核实记录一起写入。 */
     public int getHourlyDeliveredCount() {
         return getHourlyDeliveredCountAt(System.currentTimeMillis());
     }
@@ -209,6 +197,25 @@ public class AccountRiskService {
         }
     }
 
+    public Map<String, Object> buildStatusSnapshot(Map<String, Object> schedule, int pendingHighScoreCount, String pacePreset) {
+        int today = schedule.get("todayDeliveredCount") instanceof Number n ? n.intValue() : -1;
+        int daily = ((Number) schedule.get("dailyLimit")).intValue();
+        var preset = com.getjobs.worker.common.DeliverySafetyGuard.PacePreset.parse(pacePreset);
+        var result = buildStatusSnapshot(today, daily, preset.maxPerHour, pendingHighScoreCount, pacePreset);
+        int slots = schedule.get("deliverySlots") instanceof Number count ? count.intValue() : 0;
+        result.put("remainingDeliveries", Math.min(slots, ((Number) result.get("remainingDeliveries")).intValue()));
+        if (schedule.get("pendingDelivery") != null && Boolean.TRUE.equals(schedule.get("busy")) && !hasActiveAlert()) {
+            result.put("healthLevel", "caution");
+            result.put("healthLabel", "操作进行中");
+            result.put("healthSummary", "当前岗位已预留额度，正在核对结果，请勿重复提交");
+        } else if (schedule.get("deliveryBlockedReason") instanceof String blocked && !hasActiveAlert()) {
+            result.put("healthLevel", "caution");
+            result.put("healthLabel", schedule.get("pendingDelivery") == null ? "投递暂停" : "操作待核实");
+            result.put("healthSummary", blocked);
+        }
+        return result;
+    }
+
     public Map<String, Object> buildStatusSnapshot(
             int todayDelivered,
             int dailyLimit,
@@ -224,11 +231,21 @@ public class AccountRiskService {
         List<Long> deliveries;
         List<Long> cards;
         synchronized (hourlyLock) {
-            deliveries = loadValidTimestamps(KEY_HOURLY_TIMESTAMPS, now);
-            cards = loadValidTimestamps(KEY_HOURLY_CARD_TIMESTAMPS, now);
+            try {
+                deliveries = loadValidTimestamps(KEY_HOURLY_TIMESTAMPS, now);
+            } catch (IllegalStateException invalid) {
+                log.warn("小时投递记录异常，暂不提供可用次数");
+                deliveries = null;
+            }
+            try {
+                cards = loadValidTimestamps(KEY_HOURLY_CARD_TIMESTAMPS, now);
+            } catch (IllegalStateException invalid) {
+                log.warn(CARD_QUOTA_ERROR);
+                cards = null;
+            }
         }
-        int hourlyCount = deliveries.size();
-        int hourlyCardClicks = cards.size();
+        int hourlyCount = deliveries == null ? -1 : deliveries.size();
+        int hourlyCardClicks = cards == null ? -1 : cards.size();
         com.getjobs.worker.common.DeliverySafetyGuard.PacePreset preset =
                 com.getjobs.worker.common.DeliverySafetyGuard.PacePreset.parse(pacePreset);
         int safeHourlyLimit = Math.max(1, hourlyLimit);
@@ -244,6 +261,14 @@ public class AccountRiskService {
             healthLevel = "alert";
             healthLabel = "需人工接管";
             healthSummary = activeAlertPlatform + "：" + activeAlertReason;
+        } else if (hourlyCount < 0 || todayDelivered < 0) {
+            healthLevel = "caution";
+            healthLabel = "额度待核实";
+            healthSummary = "本机操作记录异常，真实投递已暂停";
+        } else if (cards == null) {
+            healthLevel = "caution";
+            healthLabel = "详情额度待核实";
+            healthSummary = CARD_QUOTA_ERROR;
         } else if (hourlyCount >= safeHourlyLimit || todayDelivered >= safeDailyLimit || hourlyCardClicks >= safeHourlyCardClickLimit) {
             healthLevel = "caution";
             healthLabel = "额度已满";
@@ -274,22 +299,24 @@ public class AccountRiskService {
         out.put("activeStart", activeStart);
         out.put("activeEnd", activeEnd);
         out.put("withinActiveHours", withinActiveHours);
-        out.put("hourlyCount", hourlyCount);
+        out.put("hourlyCount", hourlyCount < 0 ? null : hourlyCount);
         out.put("hourlyLimit", safeHourlyLimit);
-        out.put("hourlyCardClicks", hourlyCardClicks);
+        out.put("hourlyCardClicks", cards == null ? null : hourlyCardClicks);
+        if (cards == null) out.put("cardQuotaError", CARD_QUOTA_ERROR);
         out.put("hourlyCardClickLimit", safeHourlyCardClickLimit);
-        out.put("remainingCardClicks", Math.max(0, safeHourlyCardClickLimit - hourlyCardClicks));
-        out.put("cardRetryAt", nextSlot(cards, safeHourlyCardClickLimit));
-        out.put("remainingDeliveries", Math.max(0, Math.min(safeDailyLimit - todayDelivered, safeHourlyLimit - hourlyCount)));
+        out.put("remainingCardClicks", cards == null ? 0 : Math.max(0, safeHourlyCardClickLimit - hourlyCardClicks));
+        out.put("cardRetryAt", cards == null ? 0L : nextSlot(cards, safeHourlyCardClickLimit));
+        boolean known = todayDelivered >= 0 && hourlyCount >= 0;
+        out.put("remainingDeliveries", !known || hasAlert ? 0 : Math.max(0, Math.min(safeDailyLimit - todayDelivered, safeHourlyLimit - hourlyCount)));
         long midnight = java.time.LocalDate.now().plusDays(1).atStartOfDay(java.time.ZoneId.systemDefault())
                 .toInstant().toEpochMilli();
-        out.put("deliveryRetryAt", Math.max(todayDelivered >= safeDailyLimit ? midnight : 0L,
+        out.put("deliveryRetryAt", !known ? 0L : Math.max(todayDelivered >= safeDailyLimit ? midnight : 0L,
                 nextSlot(deliveries, safeHourlyLimit)));
         out.put("maxSessionMinutes", guard.getMaxSessionMinutes());
         out.put("maxCardsPerKeyword", guard.getMaxCardsPerKeyword());
         out.put("maxCardClicksPerRun", guard.getMaxCardClicksPerRun());
         out.put("maxDeliveriesPerRun", guard.getMaxPerRun());
-        out.put("todayDelivered", Math.max(0, todayDelivered));
+        out.put("todayDelivered", todayDelivered < 0 ? null : todayDelivered);
         out.put("dailyLimit", safeDailyLimit);
         out.put("pendingHighScoreCount", Math.max(0, pendingHighScoreCount));
         out.put("pacePreset", preset.code);
@@ -311,19 +338,22 @@ public class AccountRiskService {
     }
 
     private List<Long> loadValidTimestamps(String configKey, long nowMillis) {
-        String raw = getConfigOrDefault(configKey, "");
+        return timestamps(configService.getConfigValue(configKey), nowMillis);
+    }
+
+    static List<Long> timestamps(String raw, long nowMillis) {
         List<Long> valid = new ArrayList<>();
+        if (raw == null) return valid;
         if (raw.isEmpty()) return valid;
         long cutoff = nowMillis - ONE_HOUR_MILLIS;
-        for (String part : raw.split(",")) {
-            String t = part.trim();
-            if (t.isEmpty()) continue;
+        for (String part : raw.split(",", -1)) {
             try {
-                long ts = Long.parseLong(t);
-                if (ts >= cutoff && ts <= nowMillis + 60_000L) {
-                    valid.add(ts);
-                }
-            } catch (NumberFormatException ignored) {}
+                long ts = Long.parseLong(part.trim());
+                if (ts < 0 || ts > nowMillis + 60_000L) throw new NumberFormatException();
+                if (ts >= cutoff) valid.add(ts);
+            } catch (NumberFormatException invalid) {
+                throw new IllegalStateException("本机小时记录异常，请先核实额度");
+            }
         }
         return valid;
     }

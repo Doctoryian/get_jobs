@@ -33,15 +33,20 @@ final class BossChatNavigator implements AutoCloseable {
         origin.onPopup(popupListener);
     }
 
+    private static boolean stopped(Supplier<Boolean> stop) {
+        return Thread.currentThread().isInterrupted() || (stop != null && Boolean.TRUE.equals(stop.get()));
+    }
+
     Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
-        if (stop != null && Boolean.TRUE.equals(stop.get())) return null;
-        if (repeat && !allowRepeat) return null;
+        if (timeoutMs <= 0 || (repeat && !allowRepeat) || stopped(stop)) return null;
         long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
         String entryUrl = origin.url();
         try {
+            if (stopped(stop)) return null;
             button.click(new Locator.ClickOptions().setTimeout(Math.min(timeoutMs, 5_000)));
         } catch (PlaywrightException navigationError) {
-            log.debug("点击岗位按钮时发生页面切换，继续检查聊天入口：{}", navigationError.getMessage());
+            log.warn("沟通入口点击结果不明，暂停后续操作：{}", navigationError.getClass().getSimpleName());
+            return null;
         }
         // 弹框只在点击后的1秒内检测；聊天页面加载仍使用独立的总超时。
         long confirmationDeadline = Math.min(deadline, System.nanoTime() + 1_000_000_000L);
@@ -49,7 +54,7 @@ final class BossChatNavigator implements AutoCloseable {
         String confirmationUrl = null;
         boolean confirmed = false;
         while (System.nanoTime() < deadline) {
-            if (stop != null && Boolean.TRUE.equals(stop.get())) return null;
+            if (stopped(stop)) return null;
             List<Page> candidates = new ArrayList<>(popups);
             if (candidates.stream().allMatch(Page::isClosed)) candidates.add(origin);
             for (Page candidate : candidates) {
@@ -65,7 +70,7 @@ final class BossChatNavigator implements AutoCloseable {
                             // 每次只点击一次；弹框仍在或跳转未完成时继续等待，不能发送。
                             confirmed = true;
                             long remainingMs = (confirmationDeadline - System.nanoTime()) / 1_000_000L;
-                            if (remainingMs <= 0) continue;
+                            if (remainingMs <= 0 || stopped(stop)) return null;
                             try {
                                 confirmation.click(new Locator.ClickOptions().setTimeout(remainingMs));
                             } catch (PlaywrightException clickError) {
@@ -97,7 +102,7 @@ final class BossChatNavigator implements AutoCloseable {
                 log.debug("等待聊天页时页面已切换：{}", navigationError.getMessage());
             }
         }
-        log.warn("等待聊天页超时，未发送消息；请检查是否存在未识别的弹框");
+        log.warn("等待聊天页超时，未点击文字发送；请核实平台是否已打招呼");
         return null;
     }
 

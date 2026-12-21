@@ -57,9 +57,42 @@ class FullDesktopLauncherLogTailTest {
         assertFalse(full.deliver());
         assertEquals("余量：详情 0 · 沟通 4", full.caption());
         assertTrue(full.explanation().contains("预计"));
+        risk.put("cardQuotaError", "BOSS 详情额度记录异常，请先核实本机记录");
+        var damaged = FullDesktopLauncher.bossAvailability(risk);
+        assertFalse(damaged.preview());
+        assertFalse(damaged.deliver());
+        assertEquals(risk.remove("cardQuotaError"), damaged.explanation());
         risk.put("activeAlert", true);
         risk.put("remainingCardClicks", 3);
         assertFalse(FullDesktopLauncher.bossAvailability(risk).preview());
+    }
+
+    @Test void allDesktopCardsRespectTheSharedGateButOnlyBossConsumesDetails() {
+        var status = new java.util.HashMap<String, Object>();
+        var risk = new java.util.HashMap<String, Object>();
+        risk.put("remainingCardClicks", 0);
+        risk.put("remainingDeliveries", 2);
+        risk.put("deliveryRetryAt", 0L);
+        risk.put("cardRetryAt", 0L);
+        assertFalse(FullDesktopLauncher.platformAvailability(status, risk, false).deliver());
+        status.put("deliverySlots", 2);
+        assertFalse(FullDesktopLauncher.platformAvailability(status, risk, true).deliver());
+        assertTrue(FullDesktopLauncher.platformAvailability(status, risk, false).deliver());
+        status.put("deliveryBlockedReason", "上次操作结果待核实");
+        risk.put("remainingCardClicks", 5);
+        for (boolean boss : new boolean[]{false, true}) {
+            var pending = FullDesktopLauncher.platformAvailability(status, risk, boss);
+            assertTrue(pending.preview());
+            assertFalse(pending.deliver());
+            assertTrue(pending.explanation().contains("待核实"));
+        }
+        status.remove("deliveryBlockedReason");
+        risk.put("activeAlert", true);
+        for (boolean boss : new boolean[]{false, true}) {
+            var disabled = FullDesktopLauncher.platformAvailability(status, risk, boss);
+            assertFalse(disabled.preview());
+            assertFalse(disabled.deliver());
+        }
     }
 
     @Test

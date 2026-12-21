@@ -7,15 +7,17 @@ import com.getjobs.application.service.AiService;
 import com.getjobs.application.service.BossResumeImageService;
 import com.getjobs.application.service.BossService;
 import com.getjobs.application.service.DeliverySelection;
+import com.getjobs.worker.common.DeliveryAttempt;
 import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.JobUtils;
 import com.getjobs.worker.utils.PlaywrightUtil;
-import com.microsoft.playwright.Frame;
+import com.microsoft.playwright.JSHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
+import com.microsoft.playwright.PlaywrightException;
 import com.microsoft.playwright.Response;
-import com.microsoft.playwright.options.WaitForSelectorState;
+import com.microsoft.playwright.options.FilePayload;
 import lombok.RequiredArgsConstructor;
 import lombok.Setter;
 import lombok.SneakyThrows;
@@ -118,7 +120,7 @@ public class Boss {
 
     public RunReport report(String mode, String interrupted) {
         String stop = interrupted != null ? interrupted : isStopRequested() ? "用户已停止"
-                : safetyGuard.isTripped() ? "需人工核实平台登录或验证状态" : stopReason;
+                : safetyGuard.isTripped() ? safetyGuard.getTrippedReason() : stopReason;
         return new RunReport(mode, System.currentTimeMillis(), inspected, details, filtered, eligible,
                 resultList.size(), imageConfirmed, new LinkedHashMap<>(reasons), stop);
     }
@@ -146,27 +148,19 @@ public class Boss {
         return true;
     }
 
-    private void recordContact(JobMatchCandidateEntity candidate, String message) {
-        safetyGuard.recordDeliverySuccess();
-        if (resumeMatchService != null) {
-            // 只保存首次材料，重复沟通也消耗额度。即使快照写入失败，也要尝试记录本次点击。
-            try {
-                if (candidate != null && !Integer.valueOf(1).equals(candidate.getDelivered())) {
-                    candidate.setGreetingDraft(message);
-                    if (!resumeMatchService.markCandidateAction(candidate)) {
-                        throw new IllegalStateException("未能记录本次沟通");
-                    }
-                }
-            } finally {
-                resumeMatchService.incrementTodayDeliveredCount(1);
-            }
-        }
-    }
-
     private boolean recordDetailAttempt() {
-        details++;
+        if (isStopRequested() || safetyGuard.isTripped() || limitReached) return false;
         try {
+            String block = resumeMatchService == null ? null : resumeMatchService.bossStartBlock(scanOnlyMode);
+            if (block != null) {
+                stopRun(block);
+                return false;
+            }
+            // 列表滚动或材料核对可能耗时。详情点击前先持久化，避免等待响应或进程退出导致漏记。
+            if (isStopRequested() || safetyGuard.isTripped()) return false;
             safetyGuard.recordCardClick();
+            if (isStopRequested() || safetyGuard.isTripped()) return false;
+            details++;
             return true;
         } catch (RuntimeException failure) {
             log.warn("本机详情额度写入失败：{}", failure.getClass().getSimpleName());
@@ -242,17 +236,15 @@ public class Boss {
             return 0;
         }
         for (String cityCode : cities) {
-            if ((shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))
-                    || safetyGuard.isTripped() || limitReached) {
-                if (progressCallback != null && shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+            if (isStopRequested() || safetyGuard.isTripped() || limitReached) {
+                if (progressCallback != null && isStopRequested()) {
                     progressCallback.accept("用户取消投递", 0, 0);
                 }
                 break;
             }
             postJobByCity(cityCode);
-            if ((shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()))
-                    || safetyGuard.isTripped() || limitReached) {
-                if (progressCallback != null && shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+            if (isStopRequested() || safetyGuard.isTripped() || limitReached) {
+                if (progressCallback != null && isStopRequested()) {
                     progressCallback.accept("用户取消投递", 0, 0);
                 }
                 break;
@@ -271,7 +263,7 @@ public class Boss {
         int delivered = 0;
         int total = candidates.size();
         for (int i = 0; i < total; i++) {
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+            if (isStopRequested()) {
                 if (progressCallback != null) progressCallback.accept("用户取消投递", i, total);
                 break;
             }
@@ -351,7 +343,8 @@ public class Boss {
     }
 
     private boolean isStopRequested() {
-        return shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get());
+        return Thread.currentThread().isInterrupted()
+                || (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get()));
     }
 
     private void emitStatus(String msg) {
@@ -636,15 +629,16 @@ public class Boss {
                 }
                 Response detailResp = null;
                 Page.WaitForResponseOptions detailWaitOpts = new Page.WaitForResponseOptions().setTimeout(12_000);
+                if (!recordDetailAttempt()) return;
                 try {
                     detailResp = page.waitForResponse(r -> r.url() != null
                             && r.url().startsWith(BOSS_HOME_URL + "/wapi/zpgeek/job/detail.json")
                             && "GET".equalsIgnoreCase(r.request().method()), detailWaitOpts, currentCard::click);
-                } catch (Throwable clickEx) {
-                    log.debug("等待岗位详情响应异常 (index={}): {}", i, clickEx.getMessage());
+                } catch (PlaywrightException clickEx) {
+                    log.debug("等待岗位详情响应异常 (index={}): {}", i, clickEx.getClass().getSimpleName());
                 }
                 detailClicksInKeyword++;
-                if (!recordDetailAttempt()) return;
+                if (isStopRequested() || safetyGuard.isTripped()) return;
                 com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(750L, this::isStopRequested);
 
                 // 统一从请求返回的 JSON 中获取数据并做过滤
@@ -1440,14 +1434,9 @@ public class Boss {
      * 备注：目前Boss无法通过新标签页打开立即沟通按钮，所以只能点击更多详情，然后从更多详情里打开聊天按钮
      */
     @SneakyThrows
-    private boolean resumeSubmission(String keyword, Job job) {
-        return resumeSubmission(keyword, job, null, null);
-    }
-
-    @SneakyThrows
     private boolean resumeSubmission(String keyword, Job job, String preGeneratedAiMessage, JobMatchCandidateEntity candidate) {
         // 若收到停止指令，直接短路返回
-        if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+        if (isStopRequested()) {
             log.info("停止指令已触发，跳过投递 | 公司：{} | 岗位：{}", job.getCompanyName(), job.getJobName());
             return false;
         }
@@ -1461,20 +1450,24 @@ public class Boss {
         if (moreInfoBtn.count() == 0) {
             return note("缺少详情入口，待核实");
         }
-        String href = moreInfoBtn.first().getAttribute("href");
+        Locator more = moreInfoBtn.first();
+        String href = more.getAttribute("href");
         String detailUrl = href != null && href.startsWith("/") ? BOSS_HOME_URL + href : href;
         String id = extractEncryptId(detailUrl);
         if (id == null || (job.getHref() != null && !id.equals(extractEncryptId(job.getHref())))) {
             return note("详情链接与评分岗位不一致");
         }
+        if (chatBlocked()) return false;
         Page naturalPopup = null;
         try {
             naturalPopup = page.waitForPopup(
                     new Page.WaitForPopupOptions().setTimeout(8_000),
-                    () -> moreInfoBtn.first().click(new Locator.ClickOptions().setTimeout(5_000))
+                    () -> {
+                        if (!chatBlocked()) more.click(new Locator.ClickOptions().setTimeout(5_000));
+                    }
             );
-        } catch (Throwable popupEx) {
-            log.debug("真实点击详情按钮未触发新标签页，回退到直开详情链接：{}", popupEx.getMessage());
+        } catch (PlaywrightException popupEx) {
+            log.debug("未取得详情弹窗：{}", popupEx.getClass().getSimpleName());
         }
         return deliverOnDetailPage(keyword, job, detailUrl, preGeneratedAiMessage, naturalPopup, candidate);
     }
@@ -1524,8 +1517,11 @@ public class Boss {
         boolean allowRepeat = review == null ? Boolean.TRUE.equals(config.getAllowRepeatChat())
                 : review.repeatMessage() != null && Boolean.TRUE.equals(config.getAllowRepeatChat());
         // 2. 优先使用真实点击弹出的详情标签页；仅在定向投递或未弹出时新建标签页访问
+        if (existingPopup == null && chatBlocked()) return false;
         Page detailPage = existingPopup != null ? existingPopup : page.context().newPage();
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
+            // 已产生的弹窗仍归本轮清理；停止或接管后不再发起导航，也不等待页面加载。
+            if (chatBlocked()) return false;
             if (existingPopup == null) {
                 Response response = detailPage.navigate(detailUrl, new Page.NavigateOptions().setTimeout(20_000));
                 if (response != null && !response.ok()) {
@@ -1559,7 +1555,7 @@ public class Boss {
             boolean repeatChat = false;
             String repeatMessage = null;
             for (int i = 0; i < 5; i++) {
-                if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+                if (isStopRequested()) {
                     return false;
                 }
                 if (checkDetailPageRiskAndTrip(detailPage) || !id.equals(extractEncryptId(detailPage.url()))) {
@@ -1591,6 +1587,10 @@ public class Boss {
                 }
             }
             if (deliveryBlocked() || isStopRequested()) return false;
+            if (candidate == null || candidate.getId() == null || !DeliverySelection.matchesTarget(candidate, detailPage.url())) {
+                stopRun("未能核实本机岗位记录，未发起沟通");
+                return false;
+            }
             if (bossService.isPostingClosed(id)) {
                 filter("岗位已关闭");
                 return false;
@@ -1600,28 +1600,7 @@ public class Boss {
                 stopRun("沟通前岗位或材料已变化，请重新核对");
                 return false;
             }
-            eligible++;
-            BossChatNavigator.Chat chat = navigator.open(chatBtn.first(), repeatChat, allowRepeat, shouldStopCallback, 20_000);
-            if (chat == null) return note("聊天页未就绪，请核实平台是否已打招呼");
-            detailPage = chat.page();
-            String chatUrl = detailPage.url();
-            if (review != null && (!ResumeMatchService.isAllowedPlatformJobUrl("boss", chatUrl)
-                    || (chatUrl.contains("/job_detail/") && !DeliverySelection.matchesTarget(candidate, chatUrl)))) {
-                stopRun("沟通页面与已选岗位不符，请重新核对");
-                return false;
-            }
-            repeatChat = chat.repeat();
-            // 重复沟通状态由岗位按钮决定，通知框本身不代表旧会话。
-            if (repeatChat && repeatMessage == null) {
-                repeatMessage = review == null ? config.randomRepeatChatMessage() : review.repeatMessage();
-                if (repeatMessage == null) {
-                    log.info("重复沟通消息列表为空，跳过岗位：{}", job.getJobName());
-                    return false;
-                }
-            }
-            Locator inputLocator = chat.input();
-
-            // 5. AI智能生成打招呼语（已在前置判定中生成时直接复用，避免重复请求）
+            // 先完成匹配与文案决策，避免点开“立即沟通”后才决定跳过。
             String aiMessage = null;
             if (review == null && !repeatChat && (isValidString(preGeneratedAiMessage) || Boolean.TRUE.equals(config.getEnableAI()))) {
                 if (isValidString(preGeneratedAiMessage)) {
@@ -1646,61 +1625,85 @@ public class Boss {
                     : (isValidString(aiMessage) ? aiMessage : config.getSayHi());
             if (message == null || message.isBlank()) return note("缺少开场白，未发送");
 
-            // 6. 自然分段输入打招呼语 + 发送前 1.5–3.4s 人眼复核停顿（告别 1ms 瞬填秒发）
-            Locator input = inputLocator.first();
-            com.getjobs.worker.common.HumanBehaviorPacer.typeGreetingNaturally(detailPage, input, message, this::isStopRequested);
-            if (isStopRequested()) return false;
-
-            // 7. 点击发送按钮（div.send-message 或 button.btn-send）
-            Locator sendText = detailPage.locator("div.send-message, button[type='send'].btn-send, button.btn-send");
-            if (sendText.count() == 0 || sendText.first().isDisabled()) return note("发送按钮不可用，待核实");
-            if (isStopRequested() || deliveryBlocked()) return false;
-            if (review != null) {
-                Object actual = input.evaluate("el => typeof el.value === 'string' ? el.value : el.innerText");
-                if (!(actual instanceof String text) || !message.replace("\r\n", "\n").equals(text.replace("\r\n", "\n"))
-                        || !resumeMatchService.isSelectionCurrent(candidate) || !chatUrl.equals(detailPage.url())
-                        || bossService.isPostingClosed(id) || isStopRequested()) {
-                    stopRun("发送前岗位、输入内容或材料已变化，未点击发送，请重新核对");
-                    return false;
-                }
+            eligible++;
+            boolean repeat = repeatChat;
+            initiated = DeliveryAttempt.perform(resumeMatchService, safetyGuard, "boss", List.of(candidate),
+                    this::isStopRequested, () -> DeliverySelection.matchesTarget(candidate, detailPage.url())
+                            && !chatBtn.first().isDisabled() && !bossService.isPostingClosed(id)
+                            && (review == null || resumeMatchService.isSelectionCurrent(candidate)),
+                    () -> sendGreeting(navigator, chatBtn.first(), repeat, allowRepeat, candidate, id, message),
+                    repeat && allowRepeat, target -> {
+                        String hrId = encryptIdToUserId.get(id);
+                        if (hrId != null) bossService.updateDeliveryStatus(id, hrId, "已投递");
+                        sendAttachmentIfRequested(target, candidate);
+                    });
+            if (initiated) {
+                resultList.add(job);
+                PlaywrightUtil.sleep(1);
             }
-            sendText.first().click();
-            initiated = true;
-            resultList.add(job);
-            try {
-                recordContact(candidate, message);
-                String hrId = encryptIdToUserId.get(id);
-                if (hrId != null) bossService.updateDeliveryStatus(id, hrId, "已投递");
-            } catch (RuntimeException error) {
-                log.warn("发起沟通后本机记录失败：{}", error.getClass().getSimpleName());
-                stopRun("已点击发送但记录失败，请先核实平台，勿重复投递");
-                return true;
-            }
-            PlaywrightUtil.sleep(1);
-
-            // 8. 发送图片简历（可选；养号恢复期自动暂停首句发图，常规模式增加 4–8.5 秒自然间隔）
-            boolean imgResume = false;
-            if (review != null ? review.imageDigest() != null : Boolean.TRUE.equals(config.getSendImgResume())) {
-                if (safetyGuard.shouldSuppressFirstImgResume()) {
-                    note("当前节奏暂不发图片简历");
-                } else {
-                    com.getjobs.worker.common.HumanBehaviorPacer.preImageUploadPause(
-                            safetyGuard.getPreset(), this::isStopRequested);
-                    if (!isStopRequested()) {
-                        imgResume = sendImageResume(detailPage, review == null ? null : candidate, chatUrl);
-                        if (imgResume) imageConfirmed++;
-                        else note("图片简历未获确认");
-                    }
-                }
-            }
-
-            log.info("已点击发送，送达待核实；图片简历确认：{}", imgResume);
-            return true;
+            if (safetyGuard.isTripped()) stopRun(safetyGuard.getTrippedReason());
+            return initiated;
         } catch (com.microsoft.playwright.PlaywrightException failure) {
             log.warn("详情或沟通页面不可用：{}", failure.getClass().getSimpleName());
             note("页面操作中断，需核实");
             return initiated;
         }
+    }
+
+    private record ChatTarget(Page page, String url, JSHandle thread) {}
+
+    private boolean wantsAttachment(JobMatchCandidateEntity candidate) {
+        var review = candidate.getDeliveryReview();
+        return review == null ? Boolean.TRUE.equals(config.getSendImgResume()) : review.imageDigest() != null;
+    }
+
+    private boolean chatBlocked() {
+        return isStopRequested() || safetyGuard.isTripped()
+                || resumeMatchService == null || resumeMatchService.takeoverBlock() != null;
+    }
+
+    private ChatTarget sendGreeting(BossChatNavigator navigator, Locator button, boolean repeat, boolean allowRepeat,
+                                    JobMatchCandidateEntity candidate, String id, String message) {
+        var chat = navigator.open(button, repeat, allowRepeat, this::chatBlocked, 20_000);
+        if (chat == null || chat.repeat() != repeat || chatBlocked()) return null;
+        Page target = chat.page();
+        String chatUrl = target.url();
+        if (!ResumeMatchService.isAllowedPlatformJobUrl("boss", chatUrl)
+                || (chatUrl.contains("/job_detail/") && !DeliverySelection.matchesTarget(candidate, chatUrl))) return null;
+        Locator input = chat.input().first();
+        com.getjobs.worker.common.HumanBehaviorPacer.typeGreetingNaturally(target, input, message, this::isStopRequested);
+        if (isStopRequested()) return null;
+        Locator send = target.locator("div.send-message, button[type='send'].btn-send, button.btn-send");
+        if (send.count() != 1 || send.first().isDisabled()) return null;
+        // 在文字点击前固定输入框、消息列表和已有消息。页面关闭时释放，不能换窗口或换会话补发。
+        JSHandle thread = wantsAttachment(candidate) && !safetyGuard.shouldSuppressFirstImgResume()
+                ? captureChatThread(input, message) : null;
+        Object actual = input.evaluate("el => typeof el.value === 'string' ? el.value : el.innerText");
+        if (!(actual instanceof String text) || !message.replace("\r\n", "\n").equals(text.replace("\r\n", "\n"))
+                || (candidate.getDeliveryReview() != null && !resumeMatchService.isSelectionCurrent(candidate))
+                || !chatUrl.equals(target.url()) || bossService.isPostingClosed(id)
+                || chatBlocked()) {
+            note("发送前岗位、输入内容或材料已变化，未点击文字发送");
+            return null;
+        }
+        send.first().click();
+        if (!Integer.valueOf(1).equals(candidate.getDelivered())) candidate.setGreetingDraft(message);
+        return new ChatTarget(target, chatUrl, thread);
+    }
+
+    private void sendAttachmentIfRequested(ChatTarget target, JobMatchCandidateEntity candidate) {
+        if (!wantsAttachment(candidate)) return;
+        if (safetyGuard.shouldSuppressFirstImgResume()) {
+            note("当前节奏暂不发图片简历");
+            return;
+        }
+        com.getjobs.worker.common.HumanBehaviorPacer.preImageUploadPause(safetyGuard.getPreset(), this::isStopRequested);
+        if (!sendImageResume(target, candidate)) {
+            note("图片简历未获确认");
+            safetyGuard.tripForHumanTakeover("boss", "文字已点击，图片未获确认，额度已保留，请在原平台核实", null);
+            return;
+        }
+        imageConfirmed++;
     }
 
     static String closedStatus(Page detail) {
@@ -1805,301 +1808,104 @@ public class Boss {
         return str != null && !str.isEmpty();
     }
 
-    private boolean sendImageResume(Page page, JobMatchCandidateEntity selected, String chatUrl) {
+    /** 只观察发送文字的同一文档。旧消息、重新加载的同名列表都不是本次回执。 */
+    private static JSHandle captureChatThread(Locator input, String message) {
+        return input.evaluateHandle("""
+                (input, message) => {
+                  const record = () => {
+                    const lists = document.querySelectorAll('.chat-message .im-list');
+                    const roots = lists.length ? lists : document.querySelectorAll('.chat-record');
+                    return roots.length === 1 ? roots[0] : null;
+                  };
+                  const root = record();
+                  if (!root) return null;
+                  const mine = () => Array.from(root.querySelectorAll('li.message-item.item-myself'));
+                  return { input, message, record, root, mine, previous: new Set(mine()) };
+                }
+                """, message);
+    }
+
+    /** 先看见本次发出的文字，再确认紧随其后的本人图片；不能按历史图片总数的变化猜测。 */
+    private static String attachmentState(ChatTarget target) {
+        return (String) target.thread().evaluate("""
+                chat => {
+                  if (!chat || !chat.input.isConnected || chat.record() !== chat.root) return 'lost';
+                  const messages = chat.mine();
+                  const last = messages.at(-1);
+                  if (!last || chat.previous.has(last)) return chat.greeting ? 'lost' : 'waiting';
+                  const failed = el => el.matches('[class*="fail"], [class*="error"]')
+                    || el.querySelector('[class*="upload-fail"], [class*="upload-error"], [class*="send-fail"], [class*="send-error"], [class*="message-fail"]')
+                    || /上传失败|发送失败|重新发送|点击重试/.test(el.textContent);
+                  const sending = el => /uploading|sending|upload-progress|send-progress/i.test(
+                    [el, ...el.querySelectorAll('*')].map(node => node.className).join(' '))
+                    || /上传中|发送中/.test(el.textContent);
+                  if (!chat.greeting) chat.greeting = last;
+                  const greeting = chat.greeting;
+                  const text = greeting.querySelector('.message-content')?.innerText;
+                  if (!chat.root.contains(greeting) || failed(greeting)
+                      || text?.trim() !== chat.message.replaceAll('\\r\\n', '\\n').trim()) return 'lost';
+                  if (sending(greeting)) return 'sending';
+                  if (last === greeting) return chat.picture ? 'lost' : 'ready';
+                  if (messages.at(-2) !== greeting || failed(last)) return 'lost';
+                  const picture = last.querySelector('.message-content');
+                  if (!picture?.querySelector('img, [class*="image-content"], [class*="message-image"], [class*="message-img"], [class*="picture"], [style*="background-image"]')) return 'lost';
+                  if (chat.picture && chat.picture !== last) return 'lost';
+                  chat.picture = last;
+                  return sending(last) ? 'sending' : 'image';
+                }
+                """);
+    }
+
+    private boolean chatStillActive(ChatTarget target) {
+        return !target.page().isClosed() && target.url().equals(target.page().url()) && !chatBlocked();
+    }
+
+    private boolean sendImageResume(ChatTarget target, JobMatchCandidateEntity candidate) {
         try {
-            // 定向任务只接受当前已核对的聊天窗口，不能重新打开另一个会话补发。
-            Locator imageInput = selected == null ? prepareImageUploadInput(page) : waitForImageUploadInput(page, 2);
-            if (imageInput == null) {
-                log.warn("当前会话没有可用的图片上传控件，未发送图片");
+            if (target.thread() == null || !chatStillActive(target)) return false;
+            var inputs = target.page().locator(IMAGE_UPLOAD);
+            for (int second = 0; second < 2; second++) {
+                String state = attachmentState(target);
+                if ("lost".equals(state) || inputs.count() > 1) return false;
+                if ("ready".equals(state) && inputs.count() == 1) break;
+                PlaywrightUtil.sleep(1);
+                if (!chatStillActive(target)) return false;
+            }
+            // 固定唯一的实际控件，避免 Locator 在等待或文件读取后自动命中新会话。
+            var controls = inputs.elementHandles();
+            if (controls.size() != 1 || !"ready".equals(attachmentState(target))) return false;
+            var upload = controls.getFirst();
+            var image = bossResumeImageService.snapshot().orElse(null);
+            var review = candidate.getDeliveryReview();
+            if (image == null || (review != null && (!image.digest().equals(review.imageDigest())
+                    || !image.name().equals(review.imageName()) || !resumeMatchService.isAttachmentCurrent(candidate)))) {
                 return false;
             }
-
-            // 必须在完整聊天页就绪后再记录基线；否则重新进入聊天时加载出的历史图片会被误判为本次发送。
-            JSONObject beforeState = readOwnImageMessageState(page);
-            int imageMessageCountBefore = beforeState.optInt("imageCount", 0);
-
-            String name;
-            if (selected != null) {
-                var expected = selected.getDeliveryReview();
-                var image = bossResumeImageService.snapshot().orElse(null);
-                if (image == null || !image.digest().equals(expected.imageDigest()) || !image.name().equals(expected.imageName())
-                        || !resumeMatchService.isAttachmentCurrent(selected) || !chatUrl.equals(page.url()) || isStopRequested()) {
-                    stopRun("已点击文字发送，但岗位、会话或图片已变化，未上传图片");
-                    return false;
-                }
-                name = image.name();
-                imageInput.setInputFiles(new com.microsoft.playwright.options.FilePayload(name, image.contentType(), image.bytes()));
-            } else {
-                var path = bossResumeImageService.getCurrentImagePath();
-                if (path.isEmpty()) {
-                    log.warn("未上传图片简历，跳过图片发送；请先在 Boss 管理页面上传");
-                    return false;
-                }
-                name = path.get().getFileName().toString();
-                imageInput.setInputFiles(path.get());
-            }
-            log.info("已选择图片简历，等待 Boss 确认发送：{}", name);
-            return waitForImageMessageSent(page, imageMessageCountBefore, name);
-        } catch (Exception e) {
-            if (selected != null) stopRun("图片简历未获确认，请先核实原平台");
-            log.error("发送图片简历失败：{}", e.getClass().getSimpleName());
+            String id = extractEncryptId(candidate.getJobUrl());
+            if (id == null || bossService.isPostingClosed(id) || closedStatus(target.page()) != null
+                    || checkDetailPageRiskAndTrip(target.page()) || inputs.count() != 1
+                    || !Boolean.TRUE.equals(upload.evaluate("el => el.isConnected && !el.disabled"))
+                    || !"ready".equals(attachmentState(target)) || !chatStillActive(target)) return false;
+            upload.setInputFiles(new FilePayload(image.name(), image.contentType(), image.bytes()));
+            return waitForImageMessageSent(target);
+        } catch (java.io.IOException | RuntimeException error) {
+            log.warn("图片简历未获确认：{}", error.getClass().getSimpleName());
             return false;
         }
     }
 
-    /**
-     * 获取可用的图片上传控件。
-     * <p>
-     * Boss 第一次“立即沟通”有时只打开简化打招呼层，发完文字后该层不会提供图片按钮。
-     * 此时关闭简化层并重新点击“继续沟通”，等待完整聊天 DOM；不等待 URL，避免导航期间
-     * Patchright 持有旧 frame 而出现 Object doesn't exist: frame@...。
-     */
-    private Locator prepareImageUploadInput(Page page) {
-        Locator currentInput = waitForImageUploadInput(page, 2);
-        if (currentInput != null) {
-            log.info("当前聊天层已找到图片上传控件");
-            return currentInput;
-        }
-
-        log.info("当前打招呼层没有图片上传控件，尝试重新进入完整聊天页面");
-        closeLightweightChatPanel(page);
-
-        Locator chatButton = findVisibleChatButton(page);
-        if (chatButton == null) {
-            log.warn("重新进入完整聊天失败：未找到【继续沟通/立即沟通】按钮，页面：{}", safePageUrl(page));
-            return null;
-        }
-
-        try {
-            String buttonText = Optional.ofNullable(chatButton.textContent()).orElse("").trim();
-            chatButton.click(new Locator.ClickOptions().setTimeout(10_000));
-            log.info("已点击【{}】，等待完整聊天页面的图片控件", buttonText.isEmpty() ? "继续沟通" : buttonText);
-        } catch (Throwable clickError) {
-            // 点击可能已经触发导航，只是旧 frame 在回包时被销毁；继续通过新 Locator 探测 DOM。
-            log.debug("点击沟通按钮时页面发生切换，将继续检查新聊天页面：{}", clickError.getMessage());
-        }
-
-        Locator reopenedInput = waitForImageUploadInput(page, 15);
-        if (reopenedInput != null) {
-            log.info("重新进入完整聊天页面后已找到图片上传控件");
-        }
-        return reopenedInput;
-    }
-
-    private void closeLightweightChatPanel(Page page) {
-        try {
-            Locator closeButtons = page.locator("i.icon-close");
-            int count = closeButtons.count();
-            for (int i = 0; i < count; i++) {
-                Locator closeButton = closeButtons.nth(i);
-                if (closeButton.isVisible()) {
-                    closeButton.click(new Locator.ClickOptions().setTimeout(5_000));
-                    PlaywrightUtil.sleep(1);
-                    log.debug("已关闭不含图片控件的简化打招呼层");
-                    return;
-                }
-            }
-        } catch (Throwable closeError) {
-            log.debug("关闭简化打招呼层失败，将直接尝试重新进入聊天：{}", closeError.getMessage());
-        }
-    }
-
-    private Locator findVisibleChatButton(Page page) {
-        try {
-            Locator buttons = page.locator("a.btn-startchat, a.op-btn-chat");
-            int count = buttons.count();
-            for (int i = 0; i < count; i++) {
-                Locator button = buttons.nth(i);
-                if (button.isVisible()) {
-                    return button;
-                }
-            }
-        } catch (Throwable findError) {
-            log.debug("查找沟通按钮失败：{}", findError.getMessage());
-        }
-        return null;
-    }
-
-    /** 每轮都重新创建 Locator，以适应点击沟通按钮后发生的主 frame 替换。 */
-    private Locator waitForImageUploadInput(Page page, int timeoutSeconds) {
-        for (int second = 0; second < timeoutSeconds; second++) {
-            if (page.isClosed()) {
-                return null;
-            }
-            Locator input = findAttachedImageUploadInput(page);
-            if (input != null) {
-                return input;
-            }
-            PlaywrightUtil.sleep(1);
-        }
-        return null;
-    }
-
-    private Locator findAttachedImageUploadInput(Page page) {
-        List<String> selectors = List.of(
-                "div.btn-sendimg[aria-label='发送图片'] input[type='file']",
-                "div[aria-label='发送图片'].btn-sendimg input[type='file']",
-                "[aria-label='发送图片'] input[type='file']",
-                "input[type='file'][accept*='image/gif'][accept*='image/jpeg']"
-        );
-
-        try {
-            // 完整聊天页在不同版本中可能位于主 frame 或子 frame，因此逐个检查。
-            for (Frame frame : page.frames()) {
-                if (frame.isDetached()) {
-                    continue;
-                }
-                for (String selector : selectors) {
-                    try {
-                        Locator candidate = frame.locator(selector).first();
-                        if (candidate.count() > 0) {
-                            // 文件输入框通常隐藏，只需确认已挂载，不能要求 visible。
-                            candidate.waitFor(new Locator.WaitForOptions()
-                                    .setState(WaitForSelectorState.ATTACHED)
-                                    .setTimeout(1_000));
-                            return candidate;
-                        }
-                    } catch (Throwable staleFrame) {
-                        // 页面切换中的旧 frame 会失效，下一轮会重新获取 page.frames()。
-                    }
-                }
-            }
-        } catch (Throwable frameListError) {
-            log.debug("检查图片上传控件时页面正在切换：{}", frameListError.getMessage());
-        }
-        return null;
-    }
-
-    private String safePageUrl(Page page) {
-        try {
-            return page.url();
-        } catch (Throwable ignore) {
-            return "无法读取";
-        }
-    }
-
-    /**
-     * 等待图片真正进入本人消息列表，而不是仅确认文件已选择。
-     */
-    private boolean waitForImageMessageSent(Page page, int imageMessageCountBefore, String filename) {
-        JSONObject lastState = null;
+    private boolean waitForImageMessageSent(ChatTarget target) {
         int stableSeconds = 0;
-        for (int second = 1; second <= IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS; second++) {
-            if (page.isClosed()) {
-                log.error("图片简历发送确认失败：聊天页面已关闭，文件：{}", filename);
-                return false;
-            }
-
-            try {
-                lastState = readOwnImageMessageState(page);
-                int currentCount = lastState.optInt("imageCount", 0);
-                boolean failed = lastState.optBoolean("failed", false);
-                boolean sending = lastState.optBoolean("sending", false);
-                String status = lastState.optString("status", "");
-
-                if (currentCount > imageMessageCountBefore && failed) {
-                    log.error("图片简历发送失败，聊天消息显示失败状态，文件：{}，状态：{}", filename, status);
-                    return false;
-                }
-                if (currentCount > imageMessageCountBefore && !sending) {
-                    stableSeconds++;
-                    // 新图片消息连续稳定三秒后再关闭页面，避免刚插入的临时消息仍在后台上传。
-                    if (stableSeconds >= 3) {
-                        log.info("图片简历已出现在本人聊天记录中，确认发送完成，文件：{}，状态：{}",
-                                filename, status);
-                        return true;
-                    }
-                } else {
-                    stableSeconds = 0;
-                }
-            } catch (Throwable probeError) {
-                stableSeconds = 0;
-                log.debug("等待图片简历发送确认时读取聊天状态失败（第{}秒）：{}", second, probeError.getMessage());
-            }
+        for (int second = 0; second < IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS; second++) {
+            if (!chatStillActive(target)) return false;
+            String state = attachmentState(target);
+            if ("lost".equals(state)) return false;
+            // 连续三次读到同一会话的新图片，避免把刚插入的临时消息当成完成。
+            stableSeconds = "image".equals(state) ? stableSeconds + 1 : 0;
+            if (stableSeconds >= 3) return chatStillActive(target);
             PlaywrightUtil.sleep(1);
         }
-
-        log.error("图片简历已选择，但{}秒内没有确认出现在本人聊天记录中，按发送失败处理。文件：{}，最后状态：{}",
-                IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS,
-                filename,
-                lastState != null ? lastState.toString() : "无法读取");
         return false;
-    }
-
-    /**
-     * 读取 Boss 聊天区本人图片消息的数量及最后一条图片消息状态。
-     * item-myself 是本人消息，item-friend 是招聘者消息；只检查 message-content，避免把头像误判为图片消息。
-     */
-    private JSONObject readOwnImageMessageState(Page page) {
-        String probeScript = """
-                () => {
-                  const root = document.querySelector('.chat-message .im-list')
-                    || document.querySelector('.chat-record');
-                  if (!root) {
-                    return JSON.stringify({ imageCount: 0, sending: false, failed: false, status: '', rootFound: false });
-                  }
-
-                  const ownMessages = Array.from(root.querySelectorAll('li.message-item.item-myself'));
-                  const imageMessages = ownMessages.filter(item => {
-                    const content = item.querySelector('.message-content');
-                    if (!content) return false;
-                    return Boolean(content.querySelector(
-                      'img, [class*="image-content"], [class*="message-image"], [class*="message-img"], ' +
-                      '[class*="picture"], [style*="background-image"]'
-                    ));
-                  });
-
-                  const last = imageMessages.length > 0 ? imageMessages[imageMessages.length - 1] : null;
-                  if (!last) {
-                    return JSON.stringify({ imageCount: 0, sending: false, failed: false, status: '', rootFound: true });
-                  }
-
-                  const statusEl = last.querySelector('.message-status');
-                  const status = statusEl ? (statusEl.textContent || '').trim() : '';
-                  const classText = [last, ...last.querySelectorAll('*')]
-                    .map(el => typeof el.className === 'string' ? el.className : '')
-                    .join(' ')
-                    .toLowerCase();
-                  const messageText = (last.textContent || '').trim();
-                  const sending = /uploading|sending|upload-progress|send-progress/.test(classText)
-                    || /上传中|发送中/.test(messageText + status);
-                  const failed = /upload-fail|upload-error|send-fail|send-error|message-fail/.test(classText)
-                    || /上传失败|发送失败|重新发送|点击重试/.test(messageText + status);
-
-                  return JSON.stringify({
-                    imageCount: imageMessages.length,
-                    sending,
-                    failed,
-                    status,
-                    rootFound: true
-                  });
-                }
-                """;
-
-        try {
-            for (Frame frame : page.frames()) {
-                if (frame.isDetached()) {
-                    continue;
-                }
-                try {
-                    Object stateJson = frame.evaluate(probeScript);
-                    JSONObject state = new JSONObject(String.valueOf(stateJson));
-                    if (state.optBoolean("rootFound", false)) {
-                        return state;
-                    }
-                } catch (Throwable staleFrame) {
-                    // frame 正在替换时忽略，本轮按未找到聊天记录处理。
-                }
-            }
-        } catch (Throwable frameListError) {
-            log.debug("读取聊天图片状态时页面正在切换：{}", frameListError.getMessage());
-        }
-        return new JSONObject()
-                .put("imageCount", 0)
-                .put("sending", false)
-                .put("failed", false)
-                .put("status", "")
-                .put("rootFound", false);
     }
 
     /**
@@ -2576,7 +2382,7 @@ public class Boss {
         long start = System.currentTimeMillis();
         boolean notified = false;
         while (true) {
-            if (shouldStopCallback != null && Boolean.TRUE.equals(shouldStopCallback.get())) {
+            if (isStopRequested()) {
                 log.info("等待滑块验证期间收到停止指令，结束等待");
                 return;
             }

@@ -26,7 +26,8 @@ class AntiRiskV250GuardTest {
         var config = org.mockito.Mockito.mock(AppConfigStore.class);
         var risk = new AccountRiskService(config, null);
         assertThrows(IllegalStateException.class, risk::recordHourlyCardClick);
-        assertThrows(IllegalStateException.class, risk::recordHourlyDelivery);
+        org.mockito.Mockito.when(config.getConfigValue(AccountRiskService.KEY_HOURLY_TIMESTAMPS)).thenReturn("broken");
+        assertThrows(IllegalStateException.class, risk::getHourlyDeliveredCount);
     }
 
     @Test

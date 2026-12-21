@@ -3,13 +3,11 @@ package com.getjobs.application.controller;
 import com.getjobs.application.service.AccountRiskService;
 import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.application.service.ScheduledDeliveryService;
-import com.getjobs.worker.common.DeliverySafetyGuard;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.time.LocalDate;
 import java.util.Map;
 
 /**
@@ -52,17 +50,12 @@ public class RiskController {
                 "success", true,
                 "cleared", cleared,
                 "data", buildCurrentStatus(),
-                "message", cleared ? "已解除人工接管告警，可恢复任务" : "当前无活跃告警"
+                "message", cleared ? "已解除人工接管告警；仍须核对投递额度和待核实记录" : "当前无活跃告警"
         ));
     }
 
     private Map<String, Object> buildCurrentStatus() {
-        String today = LocalDate.now().toString();
-        int todayCount = resumeMatchService.getTodayDeliveredCount(today);
-        int dailyLimit = scheduledDeliveryService.loadConfig().dailyLimit();
-        String pace = resumeMatchService.getPacePreset();
-        int hourlyLimit = DeliverySafetyGuard.PacePreset.parse(pace).maxPerHour;
-        int pendingHigh = resumeMatchService.countPendingMatchedCandidates();
-        return accountRiskService.buildStatusSnapshot(todayCount, dailyLimit, hourlyLimit, pendingHigh, pace);
+        return accountRiskService.buildStatusSnapshot(scheduledDeliveryService.getStatusMap(),
+                resumeMatchService.countPendingMatchedCandidates(), resumeMatchService.getPacePreset());
     }
 }

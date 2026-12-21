@@ -4,7 +4,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.application.entity.Job51ConfigEntity;
 import com.getjobs.application.entity.Job51OptionEntity;
 import com.getjobs.application.service.CookieService;
-import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.Job51Service;
 import com.getjobs.worker.manager.PlaywrightManager;
 // Boss 控制器已独立，移除 Boss 依赖
@@ -25,7 +24,6 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -375,40 +373,14 @@ public class JobController {
         }
     }
 
+    private PlatformTaskRequest tasks() {
+        return new PlatformTaskRequest("51job", job51JobService, playwrightManager, resumeMatchService, this::sendJob51Progress);
+    }
+
     /** 启动51job自动投递任务 */
     @PostMapping("/51job/start")
-    public ResponseEntity<Map<String, Object>> start51jobJob() {
-        Map<String, Object> response = new HashMap<>();
-        try {
-            if (!playwrightManager.isLoggedIn("51job")) {
-                response.put("success", false);
-                response.put("message", "请先登录51job");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-            if (job51JobService.isRunning()) {
-                response.put("success", false);
-                response.put("message", "51job任务已在运行中，请等待当前任务完成");
-                response.put("status", "running");
-                return ResponseEntity.badRequest().body(response);
-            }
-            CompletableFuture.runAsync(() -> job51JobService.executeDelivery(pm -> {
-                // 推送到 SSE 并保留日志输出
-                sendJob51Progress(pm);
-                log.info("[{}] {}", pm.getPlatform(), pm.getMessage());
-            }));
-            response.put("success", true);
-            response.put("message", "51job任务启动成功");
-            response.put("status", "started");
-            log.info("通过API启动51job任务成功");
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            log.error("启动51job任务失败", e);
-            response.put("success", false);
-            response.put("message", "启动51job任务失败: " + e.getMessage());
-            response.put("error", e.getClass().getSimpleName());
-            return ResponseEntity.internalServerError().body(response);
-        }
+    public ResponseEntity<Map<String, Object>> start51jobJob(@RequestBody(required = false) Map<String, Object> body) {
+        return tasks().auto(body);
     }
 
     @org.springframework.beans.factory.annotation.Autowired
@@ -417,47 +389,13 @@ public class JobController {
     /** 仅抓岗并 AI 打分预览（不投递） */
     @PostMapping("/51job/scan")
     public ResponseEntity<Map<String, Object>> scan51jobJobs(@RequestBody(required = false) Map<String, Object> body) {
-        if (!playwrightManager.isLoggedIn("51job")) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录51job"));
-        }
-        if (job51JobService.isRunning()) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "51job任务已在运行中，请稍候"));
-        }
-        int maxPerKeyword = 20;
-        if (body != null && body.get("maxPerKeyword") instanceof Number n) {
-            maxPerKeyword = Math.max(5, Math.min(50, n.intValue()));
-        }
-        final int cap = maxPerKeyword;
-        CompletableFuture.runAsync(() -> job51JobService.executeScan(cap, pm -> {
-            sendJob51Progress(pm);
-            log.info("[{}][scan] {}", pm.getPlatform(), pm.getMessage());
-        }));
-        return ResponseEntity.ok(Map.of("success", true,
-                "message", "已启动 51job 抓岗与 AI 评分预览（每词最多 " + cap + " 条，绝不投递）"));
+        return tasks().scan(body);
     }
 
     /** 精准投递勾选的高分 51job 岗位 */
     @PostMapping("/51job/deliver-selected")
     public ResponseEntity<Map<String, Object>> deliverSelected51job(@RequestBody Map<String, Object> body) {
-        if (!playwrightManager.isLoggedIn("51job")) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录51job"));
-        }
-        if (job51JobService.isRunning()) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "51job任务已在运行中，请稍候"));
-        }
-        final java.util.List<com.getjobs.application.entity.JobMatchCandidateEntity> candidates;
-        try {
-            candidates = DeliverySelection.parse(body).resolve(resumeMatchService, "51job");
-        } catch (IllegalArgumentException | org.springframework.dao.OptimisticLockingFailureException stale) {
-            return ResponseEntity.status(409).body(Map.of("success", false, "message",
-                    "所选岗位、门槛或投递材料已变化，请刷新核对后重新勾选"));
-        }
-        CompletableFuture.runAsync(() -> job51JobService.executeSelectedDelivery(candidates, pm -> {
-            sendJob51Progress(pm);
-            log.info("[{}][selected] {}", pm.getPlatform(), pm.getMessage());
-        }));
-        return ResponseEntity.ok(Map.of("success", true, "accepted", candidates.size(),
-                "message", "已启动 51job 定向投递（共 " + candidates.size() + " 个岗位）"));
+        return tasks().selected(body);
     }
 
     /** 停止51job任务 */
@@ -476,9 +414,9 @@ public class JobController {
             log.info("通过API停止51job任务");
             return ResponseEntity.ok(response);
         } catch (Exception e) {
-            log.error("停止51job任务失败", e);
+            log.error("停止51job任务失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "停止51job任务失败: " + e.getMessage());
+            response.put("message", "停止51job任务失败，请刷新核实");
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -494,9 +432,9 @@ public class JobController {
             response.put("timestamp", System.currentTimeMillis());
             return ResponseEntity.ok(response);
         } catch (Exception e) {
-            log.error("获取当前状态失败", e);
+            log.error("获取当前状态失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "获取状态失败: " + e.getMessage());
+            response.put("message", "获取状态失败，请刷新核实");
             return ResponseEntity.internalServerError().body(response);
         }
     }

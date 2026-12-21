@@ -1,7 +1,12 @@
 package com.getjobs.worker.job51;
 
 import com.getjobs.application.entity.JobMatchCandidateEntity;
+import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.worker.common.DeliverySafetyGuard;
+import com.microsoft.playwright.BrowserType;
+import com.microsoft.playwright.Playwright;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.test.util.ReflectionTestUtils;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 import org.junit.jupiter.api.Test;
@@ -73,8 +78,16 @@ class Job51ReceiptTest {
         worker.setPage(page);
         worker.setMaxPerRunOverride(1);
         worker.prepare();
-        assertFalse(worker.clickBatchDeliverButton(0));
-        assertFalse(worker.clickBatchDeliverButton(2));
+        var pool = mock(ResumeMatchService.class);
+        ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
+        var row = posting("id:124");
+        row.setId(33L);
+        row.setJobUrl("https://we.51job.com/pc/jobdetail?jobId=124");
+        var batch = List.of(row);
+        when(pool.deliverySlots()).thenReturn(1);
+        when(pool.reserveDelivery("51job", batch)).thenReturn(new ResumeMatchService.DeliveryReservation("r1", java.util.Map.of()));
+        assertFalse(worker.clickBatchDeliverButton(List.of()));
+        assertFalse(worker.clickBatchDeliverButton(List.of(row, posting("id:111"))));
         verifyNoInteractions(page);
 
         var bar = mock(Locator.class);
@@ -84,9 +97,56 @@ class Job51ReceiptTest {
         when(bar.locator("button.p_but")).thenReturn(buttons);
         when(buttons.count()).thenReturn(2);
         when(buttons.nth(1)).thenReturn(submit);
+        when(submit.isVisible()).thenReturn(true);
+        when(submit.innerText()).thenReturn("批量申请");
+        var cards = mock(Locator.class);
+        when(page.locator("div.joblist-item")).thenReturn(cards);
+        when(cards.evaluateAll(anyString())).thenReturn(List.of(row.getJobUrl()));
         doThrow(new IllegalStateException("synthetic response lost")).when(submit).click();
-        assertFalse(worker.clickBatchDeliverButton(1));
-        assertFalse(worker.clickBatchDeliverButton(1));
+        assertFalse(worker.clickBatchDeliverButton(batch));
+        assertFalse(worker.clickBatchDeliverButton(batch));
         verify(submit, times(1)).click();
+        verify(pool).reserveDelivery("51job", batch);
+        verify(pool, never()).cancelBeforeClick(any());
+        verify(pool, never()).finishDelivery(anyString());
+        verify(pool, never()).markCandidateAction(any());
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "BOSS_CHAT_DOM_TEST", matches = "true")
+    void actualDomSelectionMustMatchEveryPlannedIdBeforeSubmission() {
+        var options = new BrowserType.LaunchOptions().setHeadless(true);
+        String chrome = System.getenv("BOSS_TEST_CHROME");
+        if (chrome != null) options.setExecutablePath(java.nio.file.Path.of(chrome));
+        try (var driver = Playwright.create(); var browser = driver.chromium().launch(options); var page = browser.newPage()) {
+            page.context().setOffline(true);
+            var worker = new Job51(null);
+            worker.setPage(page);
+            var first = posting("id:124");
+            var second = posting("id:125");
+            first.setJobUrl("https://jobs.51job.com/shanghai/124.html");
+            second.setJobUrl("https://we.51job.com/pc/jobdetail?jobId=125");
+            page.setContent("""
+                    <div class="joblist-item"><div class="ick"><input type="checkbox" checked></div>
+                      <a href="https://jobs.51job.com/shanghai/124.html"></a></div>
+                    <div class="joblist-item"><div class="ick" aria-checked="false"></div>
+                      <a href="/pc/jobdetail?jobId=125"></a></div>
+                    """);
+            assertTrue(worker.matchesCheckedJobs(List.of(first)));
+            assertFalse(worker.matchesCheckedJobs(List.of(second)));
+            assertFalse(worker.matchesCheckedJobs(List.of(first, second)));
+            var check = page.locator(".ick").last();
+            check.evaluate("el => el.setAttribute('aria-checked', 'true')");
+            assertTrue(worker.matchesCheckedJobs(List.of(first, second)));
+            assertFalse(worker.matchesCheckedJobs(List.of(first)));
+            assertFalse(worker.matchesCheckedJobs(List.of(second, first)));
+            assertFalse(worker.matchesCheckedJobs(List.of(first, first)));
+            check.evaluate("el => el.removeAttribute('aria-checked')");
+            assertFalse(worker.matchesCheckedJobs(List.of(first)));
+            check.evaluate("el => el.classList.add('checked')");
+            assertTrue(worker.matchesCheckedJobs(List.of(first, second)));
+            page.locator("input").evaluate("el => el.indeterminate = true");
+            assertFalse(worker.matchesCheckedJobs(List.of(first, second)));
+        }
     }
 }

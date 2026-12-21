@@ -6,11 +6,11 @@ import com.getjobs.application.service.ScheduledDeliveryService;
 import com.getjobs.desktop.DesktopIcon;
 import com.getjobs.desktop.FullUpdateChecks;
 import com.getjobspreview.DesktopReleaseCheck;
-import com.getjobs.worker.common.DeliverySafetyGuard;
 import com.getjobs.worker.dto.JobProgressMessage;
 import com.getjobs.worker.manager.PlaywrightManager;
 import com.getjobs.worker.service.BossJobService;
 import com.getjobs.worker.service.Job51JobService;
+import com.getjobs.worker.service.JobPlatformService;
 import com.getjobs.worker.service.LiepinJobService;
 import com.getjobs.worker.service.ZhilianJobService;
 import org.springframework.boot.SpringApplication;
@@ -490,9 +490,24 @@ public final class FullDesktopLauncher {
         return shortcuts;
     }
 
-    record BossAvailability(boolean preview, boolean deliver, String caption, String explanation) {}
+    record PlatformAvailability(boolean preview, boolean deliver, String caption, String explanation) {}
 
-    static BossAvailability bossAvailability(Map<String, Object> risk) {
+    static PlatformAvailability platformAvailability(Map<String, Object> schedule, Map<String, Object> risk, boolean boss) {
+        boolean preview = schedule.get("previewBlockedReason") == null && !Boolean.TRUE.equals(risk.get("activeAlert"));
+        int slots = schedule.get("deliverySlots") instanceof Number n ? n.intValue() : 0;
+        String reason = schedule.get("deliveryBlockedReason") instanceof String text ? text : null;
+        if (boss) {
+            var available = bossAvailability(risk);
+            if (reason == null && slots > 0 && preview) return available;
+            return new PlatformAvailability(preview && available.preview(), false, available.caption(),
+                    reason != null ? reason : available.explanation());
+        }
+        boolean deliver = preview && reason == null && slots > 0;
+        return new PlatformAvailability(preview, deliver, "共享投递余量 " + slots,
+                deliver ? "预览不发消息；投递前请核对已保存的条件" : reason != null ? reason : "请先核实当前额度和人工接管状态");
+    }
+
+    static PlatformAvailability bossAvailability(Map<String, Object> risk) {
         int cards = ((Number) risk.get("remainingCardClicks")).intValue();
         int deliveries = ((Number) risk.get("remainingDeliveries")).intValue();
         boolean alert = Boolean.TRUE.equals(risk.get("activeAlert"));
@@ -500,10 +515,13 @@ public final class FullDesktopLauncher {
         boolean preview = !alert && cards > reserve;
         boolean deliver = !alert && cards > 0 && deliveries > 0;
         String caption = "余量：详情 " + cards + " · 沟通 " + deliveries;
-        if (alert) return new BossAvailability(false, false, "需人工核实", "请先处理人工接管提醒");
-        if (!preview && cards > 0) return new BossAvailability(false, deliver, caption,
+        if (alert) return new PlatformAvailability(false, false, "需人工核实", "请先处理人工接管提醒");
+        if (risk.get("cardQuotaError") instanceof String reason) {
+            return new PlatformAvailability(false, false, "详情额度待核实", reason);
+        }
+        if (!preview && cards > 0) return new PlatformAvailability(false, deliver, caption,
                 "预览与投递共用详情额度，已预留 " + reserve + " 次复核；可在候选岗位调整");
-        if (deliver) return new BossAvailability(true, true, caption, "预览不发消息；自动投递会按已保存的条件发起沟通");
+        if (deliver) return new PlatformAvailability(true, true, caption, "预览不发消息；自动投递会按已保存的条件发起沟通");
         long cardTime = ((Number) risk.get("cardRetryAt")).longValue();
         long deliveryTime = ((Number) risk.get("deliveryRetryAt")).longValue();
         String message = cards == 0 ? "详情额度已用完" : "投递额度已用完，仍可预览";
@@ -512,7 +530,7 @@ public final class FullDesktopLauncher {
         if (cards == 0 && cardTime > 0) message += " · 预计 " + format.format(java.time.Instant.ofEpochMilli(cardTime)) + " 可看详情";
         if (deliveries == 0 && deliveryTime > 0) message += " · 预计 "
                 + format.format(java.time.Instant.ofEpochMilli(Math.max(cardTime, deliveryTime))) + " 可联系";
-        return new BossAvailability(preview, false, caption, message);
+        return new PlatformAvailability(preview, false, caption, message);
     }
 
     static String readLogTail(Path logFile, int maxLines) {
@@ -1474,6 +1492,8 @@ public final class FullDesktopLauncher {
         private volatile String closePref;
         private volatile String pendingActionPlatform = null;
         private volatile String pendingActionLabel = null;
+        private Map<String, Object> visibleSchedule;
+        private boolean savingSchedule;
         private volatile long lastAlertIdShown = 0L;
         private boolean alertDialogShowing = false;
         private volatile String lastTrayTone = "";
@@ -2653,7 +2673,7 @@ public final class FullDesktopLauncher {
                 scanBtn = new FlatButton("抓岗预览", ButtonStyle.SECONDARY, 8);
                 scanBtn.setEnabled(false);
                 scanBtn.setToolTipText("仅抓取 " + title + " 岗位并 AI 评分（不投递），完成后在候选总池勾选投递");
-                scanBtn.addActionListener(e -> startPlatformScan(key, title));
+                scanBtn.addActionListener(e -> startPlatform(key, title, true));
                 actions.add(scanBtn);
                 actions.add(Box.createHorizontalStrut(8));
 
@@ -2730,7 +2750,7 @@ public final class FullDesktopLauncher {
                 selectBtn.setEnabled(enabled);
             }
 
-            void applyBossCapacity(BossAvailability state) {
+            void applyCapacity(PlatformAvailability state) {
                 capacity.setText(state.caption());
                 capacity.setToolTipText(state.explanation());
                 (state.deliver() ? MUTED : WARNING_INK).foreground(capacity);
@@ -2818,7 +2838,7 @@ public final class FullDesktopLauncher {
                             new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.PRIMARY});
                     if (answer.buttonIndex() == 1 && !shuttingDownUi && loggedIn && !running
                             && !anyRunningNow && actionBtn.isEnabled() && actionBtn.getText().equals("自动投递")) {
-                        startPlatform(key, title);
+                        startPlatform(key, title, false);
                     }
                 } else {
                     openRoute(route, true);
@@ -2878,20 +2898,10 @@ public final class FullDesktopLauncher {
                         case "liepin" -> lRun;
                         case "51job" -> jRun;
                         case "zhilian" -> zRun;
-                        case "ALL_SCAN" -> anyRun;
+                        case "ALL_STOP" -> anyRun;
                         default -> false;
                     };
-                    if ("ALL_STOP".equals(pendingKey) && !anyRun) {
-                        this.pendingActionPlatform = null;
-                        this.pendingActionLabel = null;
-                        pendingKey = null;
-                        pendingLbl = null;
-                    } else if (pendingLbl != null && pendingLbl.contains("停止") && !keyRunning) {
-                        this.pendingActionPlatform = null;
-                        this.pendingActionLabel = null;
-                        pendingKey = null;
-                        pendingLbl = null;
-                    } else if (pendingLbl != null && (pendingLbl.contains("启动") || pendingLbl.contains("打分")) && keyRunning) {
+                    if (!keyRunning) {
                         this.pendingActionPlatform = null;
                         this.pendingActionLabel = null;
                         pendingKey = null;
@@ -2931,14 +2941,17 @@ public final class FullDesktopLauncher {
                 int todayCount = (sched.get("todayDeliveredCount") instanceof Number n) ? n.intValue() : 0;
                 int dailyLimit = (sched.get("dailyLimit") instanceof Number n) ? n.intValue() : 15;
                 int pendingHigh = (prof.get("pendingHighScoreCount") instanceof Number n) ? n.intValue() : 0;
-                String schedText = enabled ? (timesText + " · " + modeStr) : "未开启 · " + modeStr;
+                String schedText = sched.get("scheduleError") != null ? "配置待核实"
+                        : enabled ? (timesText + " · " + modeStr) : "未开启 · " + modeStr;
 
                 AccountRiskService riskSvc = ctx.getBean(AccountRiskService.class);
-                int hourlyLimit = DeliverySafetyGuard.PacePreset.parse(pace).maxPerHour;
-                Map<String, Object> risk = riskSvc.buildStatusSnapshot(todayCount, dailyLimit, hourlyLimit, pendingHigh, pace);
+                Map<String, Object> risk = riskSvc.buildStatusSnapshot(sched, pendingHigh, pace);
+                int hourlyLimit = ((Number) risk.get("hourlyLimit")).intValue();
                 String healthLevel = String.valueOf(risk.getOrDefault("healthLevel", "healthy"));
                 risk.put("previewReserve", prof.getOrDefault("previewReserve", 0));
-                BossAvailability availability = bossAvailability(risk);
+                var availability = platformAvailability(sched, risk, true);
+                var shared = platformAvailability(sched, risk, false);
+                boolean pendingReview = sched.get("pendingDelivery") != null && !Boolean.TRUE.equals(sched.get("busy"));
                 var lastBossRun = bossSvc.lastRun();
                 int hourlyCount = (risk.get("hourlyCount") instanceof Number n) ? n.intValue() : 0;
                 boolean hasAlert = Boolean.TRUE.equals(risk.get("activeAlert"));
@@ -2947,7 +2960,9 @@ public final class FullDesktopLauncher {
                 String alertReason = String.valueOf(risk.getOrDefault("alertReason", ""));
                 String alertAt = String.valueOf(risk.getOrDefault("alertAt", ""));
 
-                String quotaText = hourlyCount + " / " + hourlyLimit + "     ·     " + todayCount + " / " + dailyLimit;
+                boolean knownQuota = sched.get("todayDeliveredCount") != null && risk.get("hourlyCount") != null;
+                String quotaText = knownQuota ? hourlyCount + " / " + hourlyLimit + "     ·     " + todayCount + " / " + dailyLimit
+                        : "额度待核实";
 
                 final String finalPendingKey = pendingKey;
                 final String finalPendingLbl = pendingLbl;
@@ -2958,10 +2973,11 @@ public final class FullDesktopLauncher {
 
                 SwingUtilities.invokeLater(() -> {
                     if (shuttingDownUi) return;
-                    boolean busyLock = anyRun || finalPendingKey != null;
+                    visibleSchedule = sched;
+                    boolean busyLock = anyRun || Boolean.TRUE.equals(sched.get("busy")) || finalPendingKey != null;
                     bossCard.updateState(bReady, warming, bLogin, bRun, busyLock && !bRun,
                             "boss".equals(finalPendingKey) ? finalPendingLbl : null);
-                    bossCard.applyBossCapacity(availability);
+                    bossCard.applyCapacity(availability);
                     liepinCard.updateState(lReady, warming, lLogin, lRun, busyLock && !lRun,
                             "liepin".equals(finalPendingKey) ? finalPendingLbl : null);
                     job51Card.updateState(jReady, warming, jLogin, jRun, busyLock && !jRun,
@@ -2969,8 +2985,11 @@ public final class FullDesktopLauncher {
                     zhilianCard.updateState(zReady, warming, zLogin, zRun, busyLock && !zRun,
                             "zhilian".equals(finalPendingKey) ? finalPendingLbl : null);
 
-                    scanAllHeaderBtn.setEnabled(!busyLock && !warming && anyLoggedIn
-                            && (availability.preview() || lLogin || jLogin || zLogin));
+                    liepinCard.applyCapacity(shared);
+                    job51Card.applyCapacity(shared);
+                    zhilianCard.applyCapacity(shared);
+                    scanAllHeaderBtn.setEnabled(!busyLock && !warming && shared.preview()
+                            && ((bLogin && availability.preview()) || lLogin || jLogin || zLogin));
                     stopAllBtn.setVisible(anyRun || "ALL_STOP".equals(finalPendingKey));
                     stopAllBtn.setEnabled(anyRun && !"ALL_STOP".equals(finalPendingKey));
                     stopAllBtn.setText("ALL_STOP".equals(finalPendingKey) ? "停止中…" : "全部停止");
@@ -2984,15 +3003,17 @@ public final class FullDesktopLauncher {
                     scheduleMetricValue.setToolTipText(schedText);
                     quotaMetricValue.setText(quotaText);
                     quotaRing.updateQuota(todayCount, dailyLimit, healthLevel);
-                    quotaRing.setToolTipText("今日配额：" + todayCount + " / " + dailyLimit + " · 本小时：" + hourlyCount + " / " + hourlyLimit);
+                    quotaRing.setVisible(knownQuota);
+                    quotaRing.setToolTipText(knownQuota ? "今日配额：" + todayCount + " / " + dailyLimit
+                            + " · 本小时：" + hourlyCount + " / " + hourlyLimit : "额度暂不可用");
                     ("alert".equals(healthLevel) ? DANGER_INK
                             : ("caution".equals(healthLevel) ? WARNING_INK : SUCCESS_INK)).foreground(quotaMetricValue);
                     quotaMetricValue.setToolTipText(String.valueOf(risk.getOrDefault("healthSummary", "")));
                     poolBtn.setText(pendingHigh > 0 ? ("候选岗位 (" + pendingHigh + ") ↗") : "候选岗位 ↗");
 
-                    toggleScheduleBtn.setText(enabled ? "暂停定时" : "开启定时");
+                    toggleScheduleBtn.setText(savingSchedule ? "保存中…" : enabled ? "暂停定时" : "开启定时");
                     toggleScheduleBtn.setButtonStyle(enabled ? ButtonStyle.SECONDARY : ButtonStyle.TINT);
-                    toggleScheduleBtn.setEnabled(true);
+                    toggleScheduleBtn.setEnabled(!savingSchedule && sched.get("scheduleRevision") != null);
 
                     scoreValuePill.setText(minScore + " 分");
                     paceRecoveryBtn.setButtonStyle("recovery".equals(pace) ? ButtonStyle.PILL_ACTIVE : ButtonStyle.PILL_IDLE);
@@ -3002,7 +3023,7 @@ public final class FullDesktopLauncher {
                     dedupToggleBtn.setText(dedup ? "跨平台去重: 开" : "跨平台去重: 关");
                     dedupToggleBtn.setButtonStyle(dedup ? ButtonStyle.PILL_ACTIVE : ButtonStyle.PILL_IDLE);
 
-                    updateTrayIconTone(hasAlert ? "alert" : (anyRun ? "running" : "idle"));
+                    updateTrayIconTone(hasAlert || pendingReview ? "alert" : (anyRun ? "running" : "idle"));
 
                     if (hasAlert) {
                         setBannerState(Banner.WARNING,
@@ -3012,9 +3033,11 @@ public final class FullDesktopLauncher {
                             lastAlertIdShown = alertId;
                             showHumanTakeoverAlertDialog(alertPlatform, alertReason, alertAt);
                         }
+                    } else if (pendingReview) {
+                        setBannerState(Banner.WARNING, "上次操作待核实，已暂停投递并保留额度。请打开「候选岗位」逐项核实。", false, 0);
                     } else if (finalPendingKey != null) {
                         setBannerState(Banner.ACTIVE,
-                                "正在处理操作（" + (finalPendingLbl == null ? "请稍候" : finalPendingLbl) + "），通常 1–3 秒完成，请勿重复点击…",
+                                "正在处理操作（" + (finalPendingLbl == null ? "请稍候" : finalPendingLbl) + "），请等待当前步骤退出，勿重复点击…",
                                 true, -1);
                     } else if (anyRun) {
                         setBannerState(Banner.ACTIVE,
@@ -3032,7 +3055,9 @@ public final class FullDesktopLauncher {
                     } else {
                         String readyMsg = pendingHigh > 0 ? "有 " + pendingHigh + " 个达标候选，打开「候选岗位」核对后勾选投递。"
                                 : anyLoggedIn ? "前往「平台与任务」预览岗位，不会发出消息。" : "在「平台与任务」登录招聘平台，再预览匹配岗位。";
-                        if (!availability.deliver()) {
+                        if (!shared.deliver()) {
+                            setBannerState(Banner.WARNING, shared.explanation(), false, 0);
+                        } else if (!availability.deliver()) {
                             setBannerState(Banner.ACTIVE,
                                     "BOSS · " + availability.explanation(), false, 0);
                         } else if (lastBossRun != null) {
@@ -3053,7 +3078,15 @@ public final class FullDesktopLauncher {
                 });
             } catch (Exception failure) {
                 SwingUtilities.invokeLater(() -> {
-                    if (!shuttingDownUi) setFeedback("状态刷新失败，显示上一次结果。请检查本机服务后重试。");
+                    if (shuttingDownUi) return;
+                    visibleSchedule = null;
+                    toggleScheduleBtn.setEnabled(false);
+                    var unknown = new PlatformAvailability(false, false, "状态待核实", "无法核实任务或额度，请稍后重试");
+                    for (var card : List.of(bossCard, liepinCard, job51Card, zhilianCard)) card.applyCapacity(unknown);
+                    scanAllHeaderBtn.setEnabled(false);
+                    stopAllBtn.setVisible(true);
+                    stopAllBtn.setEnabled(true);
+                    setFeedback("状态刷新失败，暂不能启动新任务。请核实本机服务，勿重复提交。");
                 });
             } finally {
                 refreshInFlight.set(false);
@@ -3119,166 +3152,135 @@ public final class FullDesktopLauncher {
         private void startAllPlatformsScan() {
             ConfigurableApplicationContext ctx = this.context;
             if (ctx == null || !backendReady || pendingActionPlatform != null) return;
-            pendingActionPlatform = "ALL_SCAN";
-            pendingActionLabel = "启动全平台抓岗…";
-            setBannerState(Banner.ACTIVE,
-                    "正在按顺序抓岗预览。仅评分，不向招聘方发消息。", true, -1);
-            setFeedback("在「概览」查看候选岗位，或前往「设置」查看实时日志。");
-            actionExecutor.execute(() -> {
-                boolean started = ctx.getBean(ScheduledDeliveryService.class).startQueueRun(
-                        "scan",
-                        List.of("boss", "liepin", "51job", "zhilian"),
-                        null,
-                        20,
-                        "桌面一键全平台抓岗",
-                        msg -> SwingUtilities.invokeLater(() -> setFeedback(msg))
-                );
-                if (!started) {
-                    pendingActionPlatform = null;
-                    pendingActionLabel = null;
-                    SwingUtilities.invokeLater(() -> setFeedback("当前已有任务运行中，请先停止后再启动全平台抓岗。"));
-                }
-                refreshLiveState();
-            });
-        }
-
-        private void startBossTask(ConfigurableApplicationContext ctx, boolean preview, Consumer<JobProgressMessage> callback) {
             try {
-                if (!ctx.getBean(BossJobService.class).startAsync(preview, preview ? 20 : null, null, callback)) {
-                    setFeedback("已有 BOSS 任务或工作台正在退出，本次未启动。");
-                }
+                boolean started = ctx.getBean(ScheduledDeliveryService.class).startQueueRun(
+                        "scan", List.of("boss", "liepin", "51job", "zhilian"), null, 20,
+                        "桌面一键全平台抓岗", msg -> SwingUtilities.invokeLater(() -> setFeedback(msg)));
+                setFeedback(started ? "全平台抓岗已受理。只预览，不发起沟通或投递。" : "已有任务正在运行，本次未启动。");
+                if (started) enableStopAll();
             } catch (RuntimeException failure) {
-                setFeedback("BOSS 任务未能启动，请检查本机服务后重试。");
+                setFeedback("全平台预览未启动，请检查人工接管提醒和本机服务。");
             } finally {
-                pendingActionPlatform = null;
-                pendingActionLabel = null;
                 refreshLiveState();
             }
         }
 
-        private void startPlatformScan(String key, String label) {
-            ConfigurableApplicationContext ctx = this.context;
-            if (ctx == null || !backendReady || pendingActionPlatform != null) return;
-            pendingActionPlatform = key;
-            pendingActionLabel = "打分中…";
-            setBannerState(Banner.ACTIVE,
-                    "正在启动 " + label + " 抓岗与 AI 打分（仅预览不投递），期间请勿重复点击…", true, -1);
-            setFeedback("正在启动 " + label + " 抓岗打分，完成后可在「候选岗位」或平台页勾选投递。");
-            Consumer<JobProgressMessage> cb = msg -> SwingUtilities.invokeLater(() -> setFeedback("[" + label + " 抓岗] " + msg.getMessage()));
-            if ("boss".equals(key)) {
-                startBossTask(ctx, true, cb);
-                return;
-            }
-            CompletableFuture.runAsync(() -> {
-                try {
-                    switch (key) {
-                        case "liepin" -> ctx.getBean(LiepinJobService.class).executeScan(20, cb);
-                        case "51job" -> ctx.getBean(Job51JobService.class).executeScan(20, cb);
-                        case "zhilian" -> ctx.getBean(ZhilianJobService.class).executeScan(20, cb);
-                        default -> {}
-                    }
-                } finally {
-                    if (key.equals(pendingActionPlatform)) {
-                        pendingActionPlatform = null;
-                        pendingActionLabel = null;
-                    }
-                    refreshLiveState();
-                }
-            }, actionExecutor);
-            refreshLiveState();
+        private static JobPlatformService platformService(ConfigurableApplicationContext ctx, String key) {
+            return switch (key) {
+                case "boss" -> ctx.getBean(BossJobService.class);
+                case "liepin" -> ctx.getBean(LiepinJobService.class);
+                case "51job" -> ctx.getBean(Job51JobService.class);
+                case "zhilian" -> ctx.getBean(ZhilianJobService.class);
+                default -> throw new IllegalArgumentException("未知招聘平台");
+            };
         }
 
-        private void startPlatform(String key, String label) {
+        private void enableStopAll() {
+            stopAllBtn.setVisible(true);
+            stopAllBtn.setEnabled(true);
+            stopAllBtn.setText("全部停止");
+        }
+
+        private void startPlatform(String key, String label, boolean preview) {
             ConfigurableApplicationContext ctx = this.context;
             if (ctx == null || !backendReady || pendingActionPlatform != null) return;
-            pendingActionPlatform = key;
-            pendingActionLabel = "启动中…";
-            setBannerState(Banner.ACTIVE,
-                    "正在按已保存的条件启动 " + label + " 自动投递，请稍候…", true, -1);
-            setFeedback("正在启动 " + label + " 自动投递，其他平台已自动锁定防冲突。");
-            Consumer<JobProgressMessage> cb = msg -> SwingUtilities.invokeLater(() -> setFeedback("[" + label + "] " + msg.getMessage()));
-            if ("boss".equals(key)) {
-                startBossTask(ctx, false, cb);
-                return;
-            }
-            CompletableFuture.runAsync(() -> {
-                try {
-                    switch (key) {
-                        case "liepin" -> ctx.getBean(LiepinJobService.class).executeDelivery(cb);
-                        case "51job" -> ctx.getBean(Job51JobService.class).executeDelivery(cb);
-                        case "zhilian" -> ctx.getBean(ZhilianJobService.class).executeDelivery(cb);
-                        default -> {}
-                    }
-                } finally {
-                    if (key.equals(pendingActionPlatform)) {
-                        pendingActionPlatform = null;
-                        pendingActionLabel = null;
-                    }
-                    refreshLiveState();
+            try {
+                JobPlatformService worker = platformService(ctx, key);
+                String block = worker.startBlock(preview);
+                if (block != null) {
+                    setFeedback("未启动：" + block);
+                    return;
                 }
-            }, actionExecutor);
-            refreshLiveState();
+                Consumer<JobProgressMessage> cb = msg -> SwingUtilities.invokeLater(() -> setFeedback("[" + label + "] " + msg.getMessage()));
+                if (!worker.startAsync(preview, preview ? 20 : null, null, cb)) {
+                    setFeedback("其他任务尚未退出，本次未启动。");
+                    return;
+                }
+                enableStopAll();
+                setFeedback(label + (preview ? "抓岗预览已受理，不发送消息。" : "自动投递已受理，结果请在原平台核实。"));
+            } catch (RuntimeException failure) {
+                setFeedback(label + "未能确认受理结果，请先核实当前任务，勿重复提交。");
+            } finally {
+                refreshLiveState();
+            }
         }
 
         private void stopPlatform(String key, String label) {
             ConfigurableApplicationContext ctx = this.context;
             if (ctx == null || !backendReady) return;
-            pendingActionPlatform = key;
-            pendingActionLabel = "停止中…";
-            setBannerState(Banner.ACTIVE,
-                    "正在安全停止 " + label + "（等待当前一步结束，通常 1–3 秒），请稍候勿重复点击…", true, -1);
-            setFeedback("已向 " + label + " 发送安全停止指令。");
-            actionExecutor.execute(() -> {
-                try {
-                    switch (key) {
-                        case "boss" -> ctx.getBean(BossJobService.class).stopDelivery();
-                        case "liepin" -> ctx.getBean(LiepinJobService.class).stopDelivery();
-                        case "51job" -> ctx.getBean(Job51JobService.class).stopDelivery();
-                        case "zhilian" -> ctx.getBean(ZhilianJobService.class).stopDelivery();
-                        default -> {}
-                    }
-                } catch (Exception ignored) {
-                } finally {
-                    refreshLiveState();
+            try {
+                var service = platformService(ctx, key);
+                if (!service.isRunning()) {
+                    setFeedback(label + "当前没有运行中的任务。");
+                    return;
                 }
-            });
-            refreshLiveState();
+                service.stopDelivery();
+                pendingActionPlatform = key;
+                pendingActionLabel = "停止中…";
+                setFeedback("已请求停止" + label + "，请等待当前步骤退出。");
+            } catch (RuntimeException failure) {
+                setFeedback("未能确认停止结果，请先核实任务状态。");
+            } finally {
+                refreshLiveState();
+            }
         }
 
         private void stopAllNow() {
             ConfigurableApplicationContext ctx = this.context;
             if (ctx == null || !backendReady) return;
-            pendingActionPlatform = "ALL_STOP";
-            pendingActionLabel = "停止中…";
-            stopAllBtn.setEnabled(false);
-            stopAllBtn.setText("停止中…");
-            setBannerState(Banner.ACTIVE,
-                    "正在向队列与所有运行中平台发送紧急停止指令（通常 1–3 秒），请稍候…", true, -1);
-            setFeedback("已发送全部停止指令！");
-            actionExecutor.execute(() -> {
-                stopAllRunningPlatforms(ctx);
+            try {
+                ctx.getBean(ScheduledDeliveryService.class).stopQueueAndWorkers();
+                pendingActionPlatform = "ALL_STOP";
+                pendingActionLabel = "停止中…";
+                stopAllBtn.setEnabled(false);
+                stopAllBtn.setText("停止中…");
+                setFeedback("已请求全部停止，等待当前操作退出。点击结果不明时请到候选岗位核实。");
+            } catch (RuntimeException failure) {
+                setFeedback("未能确认全部停止，请检查当前任务状态。");
+            } finally {
                 refreshLiveState();
-            });
+            }
         }
 
         private void toggleScheduleEnabled() {
             ConfigurableApplicationContext ctx = this.context;
-            if (ctx == null || !backendReady) return;
+            var saved = visibleSchedule;
+            if (ctx == null || !backendReady || savingSchedule || saved == null
+                    || !(saved.get("scheduleRevision") instanceof String revision)) return;
+            boolean enable = !Boolean.TRUE.equals(saved.get("enabled"));
+            if (enable && "deliver".equals(saved.get("mode"))) {
+                var platforms = (List<?>) saved.get("platforms");
+                String labels = String.join("、", platforms.stream().map(Object::toString)
+                        .map(ResumeMatchService::platformLabel).toList());
+                var answer = FlatDialog.show(frame, "开启定时自动投递？",
+                        "将按已保存的筛选条件向招聘方发消息或申请，不限于已勾选的岗位。\n\n"
+                                + labels + " · " + (Boolean.TRUE.equals(saved.get("weekdaysOnly")) ? "周一至周五" : "每天")
+                                + " " + saved.get("timesText") + " · 共享每日上限 " + saved.get("dailyLimit") + " 个岗位。",
+                        true, null, new String[]{"取消", "确认开启自动投递"},
+                        new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.PRIMARY});
+                if (answer.buttonIndex() != 1 || shuttingDownUi) return;
+            }
+            savingSchedule = true;
             toggleScheduleBtn.setEnabled(false);
             toggleScheduleBtn.setText("保存中…");
             actionExecutor.execute(() -> {
+                String feedback;
                 try {
-                    ScheduledDeliveryService schedSvc = ctx.getBean(ScheduledDeliveryService.class);
-                    boolean current = schedSvc.loadConfig().enabled();
-                    schedSvc.updateSchedule(!current, null, null, null, null, null);
-                    SwingUtilities.invokeLater(() -> setFeedback(!current
-                            ? "已开启每日定时定量任务！保持 Get Job 最小化在托盘即可每天按点自动运行。"
-                            : "已暂停每日定时定量任务。"));
-                } catch (Exception e) {
-                    SwingUtilities.invokeLater(() -> setFeedback("切换定时任务状态失败：" + e.getMessage()));
-                } finally {
-                    refreshLiveState();
+                    var result = ctx.getBean(ScheduledDeliveryService.class).updateIfCurrent(revision, enable, null, null, null, null, null,
+                            enable && "deliver".equals(saved.get("mode")));
+                    if (!Boolean.valueOf(enable).equals(result.get("enabled"))) throw new IllegalStateException("状态不一致");
+                    feedback = enable ? "定时规则已开启，运行时仍会核对额度和待核实记录。" : "已暂停定时任务。";
+                } catch (org.springframework.dao.OptimisticLockingFailureException stale) {
+                    feedback = "规则已变化，本次未切换。请重新核对时间、平台和模式。";
+                } catch (RuntimeException failure) {
+                    feedback = "未能核实保存结果，请刷新定时设置后再操作。";
                 }
+                String message = feedback;
+                SwingUtilities.invokeLater(() -> {
+                    savingSchedule = false;
+                    setFeedback(message);
+                    refreshLiveState();
+                });
             });
         }
 
@@ -3415,7 +3417,7 @@ public final class FullDesktopLauncher {
                         actionExecutor.execute(() -> {
                             try {
                                 ctx.getBean(AccountRiskService.class).acknowledgeAlert();
-                                SwingUtilities.invokeLater(() -> setFeedback("已解除人工接管告警，可恢复抓岗与投递任务。"));
+                                SwingUtilities.invokeLater(() -> setFeedback("已解除人工接管告警，投递前仍须核实额度和操作记录。"));
                             } finally {
                                 refreshLiveState();
                             }

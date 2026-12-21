@@ -711,7 +711,7 @@ public class BossService {
      * 更新投递状态（WHERE encrypt_id = ? AND encrypt_user_id = ?）
      */
     public void updateDeliveryStatus(String encryptId, String encryptUserId, String status) {
-        if (encryptId == null || status == null) return;
+        if (encryptId == null || status == null) throw new IllegalArgumentException("BOSS 岗位记录不完整");
         BossJobDataEntity update = new BossJobDataEntity();
         update.setDeliveryStatus(status);
         com.baomidou.mybatisplus.core.conditions.update.UpdateWrapper<BossJobDataEntity> uw =
@@ -720,7 +720,7 @@ public class BossService {
         if (encryptUserId != null) {
             uw.eq("encrypt_user_id", encryptUserId);
         }
-        bossJobDataMapper.update(update, uw);
+        if (bossJobDataMapper.update(update, uw) < 1) throw new IllegalStateException("BOSS 岗位历史未写入");
     }
 
     // ==================== 投递分析（Dashboard）相关方法 ====================

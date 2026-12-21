@@ -398,16 +398,16 @@ public class Job51Service {
     /** 批量标记为已投递 */
     @Transactional(rollbackFor = Exception.class)
     public void markDeliveredBatch(java.util.Collection<Long> jobIds) {
-        if (jobIds == null || jobIds.isEmpty()) return;
-        String nowIso = LocalDateTime.now().toString();
-        int updated = 0;
-        for (Long id : jobIds) {
-            if (id == null) continue;
-            updated += job51Mapper.markDelivered(id, nowIso);
+        if (jobIds == null || jobIds.isEmpty() || jobIds.size() != new java.util.HashSet<>(jobIds).size()) {
+            throw new IllegalArgumentException("51job 批次岗位编号无效");
         }
-        String sample = jobIds.stream().filter(java.util.Objects::nonNull).limit(5).map(String::valueOf)
-                .collect(java.util.stream.Collectors.joining(", "));
-        log.info("[51job] 批量标记已投递完成，入参 {} 条，成功更新 {} 条，示例ID: {}", jobIds.size(), updated, sample);
+        String nowIso = LocalDateTime.now().toString();
+        for (Long id : jobIds) {
+            if (id == null || job51Mapper.markDelivered(id, nowIso) != 1) {
+                throw new IllegalStateException("51job 批次岗位历史未完整写入");
+            }
+        }
+        log.info("[51job] 批量写入岗位历史 {} 条", jobIds.size());
     }
 
     // ==================== 投递分析与列表 ====================

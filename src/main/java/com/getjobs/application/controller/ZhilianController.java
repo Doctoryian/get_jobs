@@ -2,7 +2,6 @@ package com.getjobs.application.controller;
 
 import com.getjobs.application.entity.ZhilianConfigEntity;
 import com.getjobs.application.service.CookieService;
-import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.ZhilianService;
 import com.getjobs.worker.manager.PlaywrightManager;
 import com.getjobs.worker.service.ZhilianJobService;
@@ -14,7 +13,6 @@ import org.springframework.web.bind.annotation.*;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
 /**
@@ -242,52 +240,17 @@ public class ZhilianController {
 
     // ==================== 任务管理相关接口 ====================
 
+    private PlatformTaskRequest tasks() {
+        return new PlatformTaskRequest("zhilian", zhilianJobService, playwrightManager, resumeMatchService, null);
+    }
+
     /**
      * 启动智联招聘自动投递任务
      * @return 响应结果
      */
     @PostMapping("/start")
-    public ResponseEntity<Map<String, Object>> startZhilianJob() {
-        Map<String, Object> response = new HashMap<>();
-
-        try {
-            // 未登录则不允许启动
-            if (!playwrightManager.isLoggedIn("zhilian")) {
-                response.put("success", false);
-                response.put("message", "请先登录智联招聘");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            // 检查是否已有任务在运行
-            if (zhilianJobService.isRunning()) {
-                response.put("success", false);
-                response.put("message", "智联招聘任务已在运行中，请等待当前任务完成");
-                response.put("status", "running");
-                return ResponseEntity.badRequest().body(response);
-            }
-
-            // 异步启动新任务
-            CompletableFuture.runAsync(() -> {
-                zhilianJobService.executeDelivery(progressMessage -> {
-                    log.info("[{}] {}", progressMessage.getPlatform(), progressMessage.getMessage());
-                });
-            });
-
-            response.put("success", true);
-            response.put("message", "智联招聘任务启动成功");
-            response.put("status", "started");
-
-            log.info("通过API启动智联招聘任务成功");
-            return ResponseEntity.ok(response);
-
-        } catch (Exception e) {
-            log.error("启动智联招聘任务失败", e);
-            response.put("success", false);
-            response.put("message", "启动智联招聘任务失败: " + e.getMessage());
-            response.put("error", e.getClass().getSimpleName());
-            return ResponseEntity.internalServerError().body(response);
-        }
+    public ResponseEntity<Map<String, Object>> startZhilianJob(@RequestBody(required = false) Map<String, Object> body) {
+        return tasks().auto(body);
     }
 
     @Autowired
@@ -296,43 +259,13 @@ public class ZhilianController {
     /** 仅抓岗并 AI 打分预览（不投递） */
     @PostMapping("/scan")
     public ResponseEntity<Map<String, Object>> scanZhilianJobs(@RequestBody(required = false) Map<String, Object> body) {
-        if (!playwrightManager.isLoggedIn("zhilian")) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录智联招聘"));
-        }
-        if (zhilianJobService.isRunning()) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "智联招聘任务已在运行中，请稍候"));
-        }
-        int maxPerKeyword = 20;
-        if (body != null && body.get("maxPerKeyword") instanceof Number n) {
-            maxPerKeyword = Math.max(5, Math.min(50, n.intValue()));
-        }
-        final int cap = maxPerKeyword;
-        CompletableFuture.runAsync(() -> zhilianJobService.executeScan(cap, pm ->
-                log.info("[{}][scan] {}", pm.getPlatform(), pm.getMessage())));
-        return ResponseEntity.ok(Map.of("success", true,
-                "message", "已启动智联招聘抓岗与 AI 评分预览（每词最多 " + cap + " 条，绝不投递）"));
+        return tasks().scan(body);
     }
 
     /** 精准投递勾选的高分智联岗位 */
     @PostMapping("/deliver-selected")
     public ResponseEntity<Map<String, Object>> deliverSelectedZhilian(@RequestBody Map<String, Object> body) {
-        if (!playwrightManager.isLoggedIn("zhilian")) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先登录智联招聘"));
-        }
-        if (zhilianJobService.isRunning()) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "智联招聘任务已在运行中，请稍候"));
-        }
-        final java.util.List<com.getjobs.application.entity.JobMatchCandidateEntity> candidates;
-        try {
-            candidates = DeliverySelection.parse(body).resolve(resumeMatchService, "zhilian");
-        } catch (IllegalArgumentException | org.springframework.dao.OptimisticLockingFailureException stale) {
-            return ResponseEntity.status(409).body(Map.of("success", false, "message",
-                    "所选岗位、门槛或投递材料已变化，请刷新核对后重新勾选"));
-        }
-        CompletableFuture.runAsync(() -> zhilianJobService.executeSelectedDelivery(candidates, pm ->
-                log.info("[{}][selected] {}", pm.getPlatform(), pm.getMessage())));
-        return ResponseEntity.ok(Map.of("success", true, "accepted", candidates.size(),
-                "message", "已启动智联招聘定向投递（共 " + candidates.size() + " 个岗位）"));
+        return tasks().selected(body);
     }
 
     /**
@@ -359,9 +292,9 @@ public class ZhilianController {
             return ResponseEntity.ok(response);
 
         } catch (Exception e) {
-            log.error("停止智联招聘任务失败", e);
+            log.error("停止智联招聘任务失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "停止智联招聘任务失败: " + e.getMessage());
+            response.put("message", "停止智联招聘任务失败，请刷新核实");
             return ResponseEntity.internalServerError().body(response);
         }
     }
@@ -383,9 +316,9 @@ public class ZhilianController {
             return ResponseEntity.ok(response);
 
         } catch (Exception e) {
-            log.error("获取当前状态失败", e);
+            log.error("获取当前状态失败 ({})", e.getClass().getSimpleName());
             response.put("success", false);
-            response.put("message", "获取状态失败: " + e.getMessage());
+            response.put("message", "获取状态失败，请刷新核实");
             return ResponseEntity.internalServerError().body(response);
         }
     }

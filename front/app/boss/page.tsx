@@ -179,7 +179,7 @@ export default function BossPage() {
       .then(value => { if (version === statusRevision.current) setQuota(value?.data ?? null) })
       .catch(() => { if (version === statusRevision.current) setQuota(null) })
     try {
-      const response = await fetch(`${API_BASE}/api/boss/status`, { cache: 'no-store' })
+      const response = await fetch(`${API_BASE}/api/boss/status`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) })
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       const data = await response.json()
       if (version !== statusRevision.current) return
@@ -631,61 +631,6 @@ export default function BossPage() {
     }
   }
 
-  const handleStartDelivery = async () => {
-    if (dirty || saving || isDelivering) return
-    try {
-      statusRevision.current++
-      setIsDelivering(true)
-      const response = await fetch(`${API_BASE}/api/boss/start`, {
-        method: 'POST',
-      })
-      const data = await response.json()
-
-      if (data.success) {
-        setRunMessage('自动投递请求已受理，正在等待运行结果。')
-      } else if (data.status === 'running') {
-        setIsDelivering(true)
-      } else {
-        // 启动失败必须让用户看见。
-        // 之前这里只写 console.warn，后端返回"请先登录"或"任务已在运行中"时，
-        // 界面上一点反应都没有，看着就像按钮坏了。
-        console.warn('启动失败：', data.message)
-        setSaveResult({ success: false, title: '启动失败', message: data.message || '启动投递失败，请查看后端日志' })
-        setShowSaveDialog(true)
-        setIsDelivering(false)
-      }
-    } catch (error) {
-      console.error('Failed to start delivery:', error)
-      setSaveResult({
-        success: false,
-        title: '启动失败',
-        message: `无法连接后端服务（${API_BASE}），请确认服务已启动`,
-      })
-      setShowSaveDialog(true)
-      setIsDelivering(false)
-    }
-  }
-
-  const handleStopDelivery = async () => {
-    try {
-      const response = await fetch(`${API_BASE}/api/boss/stop`, {
-        method: 'POST',
-      })
-      const data = await response.json()
-
-      if (data.success) {
-        setRunMessage('已请求停止，正在等待本轮退出。')
-        void syncDeliveryStatus()
-      } else {
-        setRunMessage(data.message || '未能确认任务已停止，请刷新状态。')
-        void syncDeliveryStatus()
-      }
-    } catch (error) {
-      console.error('Failed to stop delivery:', error)
-      setRunMessage('停止请求未获确认，请刷新运行状态。')
-    }
-  }
-
   const triggerLogout = async () => {
     try {
       const response = await fetch(`${API_BASE}/api/boss/logout`, { method: 'POST' })
@@ -743,9 +688,8 @@ export default function BossPage() {
             platform="boss"
             isLoggedIn={isLoggedIn}
             isDelivering={isDelivering}
-            onDeliveryStateChange={() => { statusRevision.current++; setIsDelivering(true) }}
-            boss={{ quota, lastRun, dirty: dirty || saving, debugging: config.debugger === 1,
-              start: handleStartDelivery, stop: handleStopDelivery, refresh: syncDeliveryStatus }}
+            onDeliveryStateChange={syncDeliveryStatus}
+            boss={{ quota, lastRun, dirty: dirty || saving, debugging: config.debugger === 1 }}
           />
           {runMessage && <p role="status" className="text-sm text-muted-foreground">{runMessage}</p>}
           <fieldset disabled={saving} className="min-w-0 space-y-5" onChangeCapture={event => {

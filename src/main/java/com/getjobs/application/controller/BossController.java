@@ -2,7 +2,6 @@ package com.getjobs.application.controller;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.application.service.CookieService;
-import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.worker.dto.JobProgressMessage;
 import com.getjobs.worker.manager.PlaywrightManager;
 import com.getjobs.worker.service.BossJobService;
@@ -70,148 +69,26 @@ public class BossController {
         return emitter;
     }
 
-    /** POST - 启动Boss投递任务 */
-    @PostMapping("/execute")
-    public ResponseEntity<Map<String, Object>> executeBoss() {
-        if (!playwrightManager.isLoggedIn("boss")) {
-            return ResponseEntity.badRequest().body(Map.of(
-                    "status", "not_logged_in",
-                    "message", "请先登录Boss直聘"
-            ));
-        }
-        if (bossJobService.isRunning()) {
-            return ResponseEntity.ok(Map.of(
-                    "status", "already_running",
-                    "message", "Boss投递任务已在运行中"
-            ));
-        }
-
-        String blocked = bossJobService.startBlock(false);
-        if (blocked != null) return blockedStart(blocked);
-        if (!bossJobService.startAsync(false, null, null, this::sendBossProgress)) return busy();
-
-        return ResponseEntity.ok(Map.of(
-                "status", "started",
-                "message", "自动投递请求已受理，请查看运行结果"
-        ));
+    private PlatformTaskRequest tasks() {
+        return new PlatformTaskRequest("boss", bossJobService, playwrightManager, resumeMatchService, this::sendBossProgress);
     }
 
-    private ResponseEntity<Map<String, Object>> blockedStart(String reason) {
-        return ResponseEntity.badRequest().body(Map.of("success", false, "status", "blocked", "message", reason));
-    }
-
-    private ResponseEntity<Map<String, Object>> busy() {
-        return blockedStart("已有 BOSS 任务或工作台正在退出，本次未启动");
-    }
-
-    /** POST - 启动Boss投递任务（前端使用的接口）*/
-    @PostMapping("/start")
-    public ResponseEntity<Map<String, Object>> startBoss() {
-        Map<String, Object> response = new HashMap<>();
-        try {
-            if (!playwrightManager.isLoggedIn("boss")) {
-                response.put("success", false);
-                response.put("message", "请先登录Boss直聘");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-            if (bossJobService.isRunning()) {
-                long seconds = bossJobService.runningForMillis() / 1000;
-                response.put("success", false);
-                response.put("message", String.format(
-                        "Boss任务已在运行中（已运行 %d 分 %d 秒）。如果长时间没有进展，先点\"停止投递\"再重新开始",
-                        seconds / 60, seconds % 60));
-                response.put("status", "running");
-                response.put("runningSeconds", seconds);
-                return ResponseEntity.badRequest().body(response);
-            }
-            String blocked = bossJobService.startBlock(false);
-            if (blocked != null) return blockedStart(blocked);
-            if (!bossJobService.startAsync(false, null, null, this::sendBossProgress)) return busy();
-            response.put("success", true);
-            response.put("message", "自动投递请求已受理，实际操作请查看运行结果");
-            response.put("status", "started");
-            log.info("通过API启动Boss任务成功");
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            log.error("启动Boss任务失败 ({})", e.getClass().getSimpleName());
-            response.put("success", false);
-            response.put("message", "启动Boss任务失败，请检查登录与配置后重试");
-            return ResponseEntity.internalServerError().body(response);
-        }
+    /** 旧入口也必须经过相同的投递确认。 */
+    @PostMapping({"/start", "/execute"})
+    public ResponseEntity<Map<String, Object>> startBoss(@RequestBody(required = false) Map<String, Object> body) {
+        return tasks().auto(body);
     }
 
     /** POST - 先抓 JD 并 AI 打分预览（只评分不发送打招呼） */
     @PostMapping("/scan")
     public ResponseEntity<Map<String, Object>> scanBossCandidates(@RequestBody(required = false) Map<String, Object> body) {
-        Map<String, Object> response = new HashMap<>();
-        try {
-            if (!playwrightManager.isLoggedIn("boss")) {
-                response.put("success", false);
-                response.put("message", "请先登录Boss直聘");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-            if (bossJobService.isRunning()) {
-                response.put("success", false);
-                response.put("message", "Boss任务已在运行中，请先等待或停止后再抓取");
-                response.put("status", "running");
-                return ResponseEntity.badRequest().body(response);
-            }
-            String blocked = bossJobService.startBlock(true);
-            if (blocked != null) return blockedStart(blocked);
-            int maxPerKeyword = 20;
-            if (body != null && body.get("maxPerKeyword") instanceof Number n) {
-                maxPerKeyword = Math.max(5, Math.min(80, n.intValue()));
-            }
-            if (!bossJobService.startAsync(true, maxPerKeyword, null, this::sendBossProgress)) return busy();
-            response.put("success", true);
-            response.put("message", "抓岗预览请求已受理，按配置评分，不会发起沟通");
-            response.put("status", "started");
-            return ResponseEntity.ok(response);
-        } catch (Exception e) {
-            log.error("启动Boss抓岗打分失败 ({})", e.getClass().getSimpleName());
-            response.put("success", false);
-            response.put("message", "启动抓岗打分失败，请检查登录与配置后重试");
-            return ResponseEntity.internalServerError().body(response);
-        }
+        return tasks().scan(body);
     }
 
     /** POST - 精准投递在候选列表中人工勾选的高分 Boss 岗位 */
     @PostMapping("/deliver-selected")
     public ResponseEntity<Map<String, Object>> deliverSelectedBoss(@RequestBody Map<String, Object> body) {
-        Map<String, Object> response = new HashMap<>();
-        try {
-            if (!playwrightManager.isLoggedIn("boss")) {
-                response.put("success", false);
-                response.put("message", "请先登录Boss直聘");
-                response.put("status", "not_logged_in");
-                return ResponseEntity.badRequest().body(response);
-            }
-            if (bossJobService.isRunning()) {
-                response.put("success", false);
-                response.put("message", "Boss任务已在运行中，请稍候");
-                response.put("status", "running");
-                return ResponseEntity.badRequest().body(response);
-            }
-            var selection = DeliverySelection.parse(body);
-            String blocked = bossJobService.startBlock(false);
-            if (blocked != null) return blockedStart(blocked);
-            var candidates = selection.resolve(resumeMatchService, "boss");
-            if (!bossJobService.startAsync(false, null, candidates, this::sendBossProgress)) return busy();
-            response.put("success", true);
-            response.put("message", "已受理 " + candidates.size() + " 个岗位，实际操作请查看运行结果");
-            response.put("count", candidates.size());
-            response.put("status", "started");
-            return ResponseEntity.ok(response);
-        } catch (IllegalArgumentException | org.springframework.dao.OptimisticLockingFailureException stale) {
-            return ResponseEntity.status(409).body(Map.of("success", false, "message", "所选岗位、门槛或投递材料已变化，请刷新核对后重新勾选"));
-        } catch (Exception e) {
-            log.error("精准投递Boss岗位失败 ({})", e.getClass().getSimpleName());
-            response.put("success", false);
-            response.put("message", "精准投递启动失败");
-            return ResponseEntity.internalServerError().body(response);
-        }
+        return tasks().selected(body);
     }
 
     /** POST - 停止Boss投递任务 */

@@ -131,7 +131,7 @@ public class DeliverySafetyGuard {
     public static DeliverySafetyGuard fromPreset(String presetCode, Integer maxPerRunOverride) {
         PacePreset preset = PacePreset.parse(presetCode);
         int runCap = (maxPerRunOverride != null && maxPerRunOverride > 0)
-                ? maxPerRunOverride
+                ? Math.min(preset.maxPerRun, maxPerRunOverride)
                 : preset.maxPerRun;
         int hourCap = (maxPerRunOverride != null && maxPerRunOverride > 0)
                 ? Math.max(1, Math.min(preset.maxPerHour, maxPerRunOverride))

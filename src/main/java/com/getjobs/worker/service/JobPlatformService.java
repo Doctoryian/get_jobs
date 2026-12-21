@@ -21,6 +21,11 @@ public interface JobPlatformService {
      */
     void executeDelivery(Consumer<JobProgressMessage> progressCallback);
 
+    String startBlock(boolean scanOnly);
+
+    boolean startAsync(boolean scanOnly, Integer scanLimit, List<JobMatchCandidateEntity> selection,
+                       Consumer<JobProgressMessage> callback);
+
     default int executeDeliveryWithOptions(boolean scanOnly, Integer maxPerRun, Integer scanMaxPerKeyword,
                                            Consumer<JobProgressMessage> progressCallback) {
         return executeDeliveryWithOptions(scanOnly, maxPerRun, scanMaxPerKeyword, progressCallback, () -> false);

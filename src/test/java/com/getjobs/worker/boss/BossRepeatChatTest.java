@@ -18,6 +18,71 @@ import static org.mockito.Mockito.*;
 
 class BossRepeatChatTest {
     @ParameterizedTest
+    @CsvSource({"before-entry,false", "timeout,false", "popup,true", "new-page,true", "takeover,false"})
+    void stoppingWhileOpeningDetailDoesNotNavigateAgain(String phase, boolean mustClose) {
+        var listing = mock(Page.class);
+        var context = mock(BrowserContext.class);
+        var detail = mock(Page.class);
+        var more = mock(Locator.class);
+        var stopped = new java.util.concurrent.atomic.AtomicBoolean();
+        var pool = mock(ResumeMatchService.class);
+        var boss = new Boss(mock(BossService.class), null, null);
+        org.springframework.test.util.ReflectionTestUtils.setField(boss, "resumeMatchService", pool);
+        boss.setPage(listing);
+        boss.setConfig(new BossConfig());
+        boss.setShouldStopCallback(stopped::get);
+        when(listing.locator("a.more-job-btn")).thenReturn(more);
+        when(more.count()).thenReturn(1);
+        when(more.first()).thenReturn(more);
+        when(more.getAttribute("href")).thenAnswer(inv -> {
+            stopped.set("before-entry".equals(phase));
+            return "/job_detail/fixture.html";
+        });
+        when(listing.context()).thenReturn(context);
+        when(context.newPage()).thenAnswer(inv -> {
+            stopped.set(true);
+            return detail;
+        });
+        when(listing.waitForPopup(any(Page.WaitForPopupOptions.class), any(Runnable.class))).thenAnswer(inv -> {
+            inv.<Runnable>getArgument(1).run();
+            if ("takeover".equals(phase)) when(pool.takeoverBlock()).thenReturn("需本人接管");
+            else if (!"new-page".equals(phase)) stopped.set(true);
+            if ("popup".equals(phase)) return detail;
+            throw new PlaywrightException("合成弹窗超时");
+        });
+        Boolean sent = org.springframework.test.util.ReflectionTestUtils.invokeMethod(
+                boss, "resumeSubmission", "fixture", new Job(), null, new JobMatchCandidateEntity());
+        assertEquals(Boolean.FALSE, sent);
+        verify(more, times("before-entry".equals(phase) ? 0 : 1)).click(any(Locator.ClickOptions.class));
+        verify(context, times("new-page".equals(phase) ? 1 : 0)).newPage();
+        verify(detail, never()).navigate(anyString(), any(Page.NavigateOptions.class));
+        verify(detail, never()).waitForLoadState(any(), any(Page.WaitForLoadStateOptions.class));
+        verify(detail, times(mustClose ? 1 : 0)).close();
+        verify(pool, never()).reserveDelivery(anyString(), anyList());
+    }
+
+    @Test void stopWhileReadingTheConfirmationMustPreventTheSecondClick() {
+        var detail = mock(Page.class);
+        var entry = mock(Locator.class);
+        var confirm = mock(Locator.class);
+        var stopped = new java.util.concurrent.atomic.AtomicBoolean();
+        when(detail.url()).thenReturn("https://www.zhipin.com/job_detail/fixture.html");
+        when(detail.locator(BossChatNavigator.GREET_CONFIRM)).thenReturn(confirm);
+        when(confirm.count()).thenReturn(1);
+        when(confirm.isVisible()).thenReturn(true);
+        when(confirm.textContent()).thenAnswer(call -> {
+            stopped.set(true);
+            return "继续沟通";
+        });
+        try (var navigator = new BossChatNavigator(detail)) {
+            assertNull(navigator.open(entry, false, false, stopped::get, 2_000));
+        }
+        verify(entry).click(any(Locator.ClickOptions.class));
+        verify(confirm).textContent();
+        verify(confirm, never()).click(any(Locator.ClickOptions.class));
+    }
+
+    @ParameterizedTest
     @CsvSource({"立即沟通,false,true,false", "立即沟通,true,true,false", "继续沟通,false,false,false", "继续沟通,true,true,false", "立即沟通,,true,false", "继续沟通,,false,false", "已关闭,true,false,false", "继续沟通,true,false,true"})
     void sendsOnlyWhenButtonAndSwitchAllow(String text, Boolean enabled, boolean expected, boolean emptyMessages) throws Exception {
         BossService service = mock(BossService.class);
@@ -52,12 +117,24 @@ class BossRepeatChatTest {
         when(input.count()).thenReturn(1);
         when(input.first()).thenReturn(input);
         when(input.isVisible()).thenReturn(true);
-        when(input.evaluate(anyString())).thenReturn("textarea");
+        when(input.evaluate(anyString())).thenAnswer(inv -> inv.<String>getArgument(0).contains("tagName")
+                ? "textarea" : "继续沟通".equals(text) ? "自定义跟进消息" : config.getSayHi());
         when(detail.locator("div.send-message, button[type='send'].btn-send, button.btn-send")).thenReturn(send);
         when(send.count()).thenReturn(1);
         when(send.first()).thenReturn(send);
         boss.setPage(listing);
-        var submission = Boss.class.getDeclaredMethod("resumeSubmission", String.class, Job.class);
+        var candidate = new JobMatchCandidateEntity();
+        candidate.setPlatform("boss");
+        candidate.setId(9L);
+        candidate.setJobUrl("https://www.zhipin.com/job_detail/test.html");
+        candidate.setDelivered("继续沟通".equals(text) ? 1 : 0);
+        var pool = mock(ResumeMatchService.class);
+        org.springframework.test.util.ReflectionTestUtils.setField(boss, "resumeMatchService", pool);
+        when(pool.reserveDelivery("boss", java.util.List.of(candidate)))
+                .thenReturn(new ResumeMatchService.DeliveryReservation("fixture", java.util.Map.of()));
+        when(pool.markCandidateAction(candidate)).thenReturn(true);
+        var submission = Boss.class.getDeclaredMethod("resumeSubmission", String.class, Job.class, String.class,
+                JobMatchCandidateEntity.class);
         submission.setAccessible(true);
         Job job = new Job();
         if ("继续沟通".equals(text)) job.setJobInfo("已有会话不会调用AI重新分析此JD");
@@ -69,7 +146,10 @@ class BossRepeatChatTest {
                      return new BossChatNavigator.Chat(detail, input, "继续沟通".equals(text));
                  });
              })) {
-            assertEquals(expected, submission.invoke(boss, "Java", job));
+            assertEquals(expected, submission.invoke(boss, "Java", job, null, candidate));
+            verify(pool, times(expected ? 1 : 0)).reserveDelivery("boss", java.util.List.of(candidate));
+            verify(pool, times(expected ? 1 : 0)).finishDelivery("fixture");
+            verify(pool, times(expected && !"继续沟通".equals(text) ? 1 : 0)).markCandidateAction(candidate);
             if (expected) playwright.verify(() -> PlaywrightUtil.sleep(1), atLeastOnce());
             assertEquals(1, navigators.constructed().size());
             verify(navigators.constructed().getFirst()).close();
@@ -104,7 +184,7 @@ class BossRepeatChatTest {
 
     @ParameterizedTest
     @CsvSource({"open,true", "closed,false", "wrong-id,false", "failed,false", "write-failed,true", "duplicate,false",
-            "stale-before-chat,false", "stale-before-send,false", "edited-input,false", "repeat,true", "stale-second,false"})
+            "stale-before-chat,false", "stale-before-send,false", "edited-input,false", "repeat,true", "stale-second,false", "chat-timeout,false", "send-timeout,false", "no-quota,false"})
     void selectedDeliveryChecksTheLivePageAndUsesTheReviewedDraft(String scenario, boolean clicked) throws Exception {
         var service = mock(BossService.class);
         var pool = mock(ResumeMatchService.class);
@@ -131,7 +211,10 @@ class BossRepeatChatTest {
         job.setDecision("MATCH");
         job.setDelivered(0);
         boolean repeat = "repeat".equals(scenario);
-        boolean afterOpen = "stale-before-send".equals(scenario) || "edited-input".equals(scenario);
+        boolean afterOpen = "stale-before-send".equals(scenario) || "edited-input".equals(scenario)
+                || "send-timeout".equals(scenario);
+        boolean entered = clicked || afterOpen || "chat-timeout".equals(scenario);
+        boolean reserved = entered || "no-quota".equals(scenario);
         config.setAllowRepeatChat(repeat);
         config.setRepeatChatMessages("另一个未经确认的随机内容");
         String message = repeat ? "核对过的跟进内容" : job.getGreetingDraft();
@@ -139,7 +222,11 @@ class BossRepeatChatTest {
                 repeat ? message : null, null, 0, null, null));
         when(pool.findCandidateById(7L)).thenReturn(job);
         when(pool.isSelectionCurrent(job)).thenReturn(true, !"stale-before-chat".equals(scenario),
-                !"stale-before-send".equals(scenario));
+                true, !"stale-before-send".equals(scenario));
+        when(pool.reserveDelivery("boss", java.util.List.of(job))).thenAnswer(inv -> {
+            if ("no-quota".equals(scenario)) throw new IllegalStateException("quota");
+            return new ResumeMatchService.DeliveryReservation("fixture", java.util.Map.of());
+        });
         if ("duplicate".equals(scenario)) {
             when(pool.findDeliveredPlatformCrossPlatform("boss", "合成公司", "数据工程师")).thenReturn("猎聘");
         }
@@ -163,11 +250,12 @@ class BossRepeatChatTest {
         when(input.evaluate(anyString())).thenReturn("edited-input".equals(scenario) ? "网页改动了内容" : message);
         when(send.count()).thenReturn(1);
         when(send.first()).thenReturn(send);
+        if ("send-timeout".equals(scenario)) doThrow(new IllegalStateException("lost response")).when(send).click();
         boss.setPage(listing);
         try (var pacer = mockStatic(HumanBehaviorPacer.class);
              var navigators = mockConstruction(BossChatNavigator.class, (navigator, ignored) ->
                      when(navigator.open(any(), anyBoolean(), anyBoolean(), any(), anyLong()))
-                             .thenReturn(new BossChatNavigator.Chat(detail, input, repeat)))) {
+                             .thenReturn("chat-timeout".equals(scenario) ? null : new BossChatNavigator.Chat(detail, input, repeat)))) {
             if ("stale-second".equals(scenario)) {
                 var second = new JobMatchCandidateEntity();
                 second.setId(8L);
@@ -192,19 +280,27 @@ class BossRepeatChatTest {
             }
             var navigator = navigators.constructed().getFirst();
             verify(navigator).close();
-            verify(navigator, times(clicked || afterOpen ? 1 : 0)).open(any(), anyBoolean(), anyBoolean(), any(), anyLong());
+            verify(navigator, times(entered ? 1 : 0)).open(any(), anyBoolean(), anyBoolean(), any(), anyLong());
+            if (entered) {
+                var order = inOrder(pool, navigator);
+                order.verify(pool).reserveDelivery("boss", java.util.List.of(job));
+                order.verify(navigator).open(any(), anyBoolean(), anyBoolean(), any(), anyLong());
+            }
             pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(eq(detail), eq(input), eq(message), any()),
                     times(clicked || afterOpen ? 1 : 0));
         }
-        verify(send, times(clicked ? 1 : 0)).click();
-        verify(pool, times(clicked ? 1 : 0)).incrementTodayDeliveredCount(1);
+        verify(send, times(clicked || "send-timeout".equals(scenario) ? 1 : 0)).click();
+        verify(pool, times(reserved ? 1 : 0)).reserveDelivery("boss", java.util.List.of(job));
+        verify(pool, times(clicked && !"write-failed".equals(scenario) ? 1 : 0)).finishDelivery("fixture");
+        verify(pool, never()).cancelBeforeClick(any());
         verify(pool, times(clicked ? 1 : 0)).markCandidateAction(job);
         verify(service, times("closed".equals(scenario) ? 1 : 0)).observeBossJob(argThat(
                 observation -> "fixture".equals(observation.getEncryptId()) && "该职位已关闭".equals(observation.getRecruitmentStatus())));
         var report = boss.report("selected", null);
         assertEquals(1, report.details());
         assertEquals(clicked ? 1 : 0, report.initiated());
-        assertEquals(clicked || afterOpen ? 1 : 0, report.eligible());
+        assertEquals(reserved ? 1 : 0, report.eligible());
+        if (reserved && !clicked) assertTrue(guard.isTripped());
         if (afterOpen || "stale-before-chat".equals(scenario)) assertNotNull(report.stopReason());
         if ("closed".equals(scenario)) assertEquals(1, report.reasons().get("岗位已关闭"));
         if ("write-failed".equals(scenario)) assertTrue(report.stopReason().contains("记录失败"));

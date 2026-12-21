@@ -172,8 +172,12 @@ public class ResumeMatchController {
     public ResponseEntity<Map<String, Object>> clearCandidates(
             @RequestParam(value = "platform", required = false, defaultValue = "all") String platform
     ) {
-        int removed = resumeMatchService.clearCandidates(platform);
-        return ResponseEntity.ok(Map.of("success", true, "removed", removed));
+        try {
+            int removed = scheduledDeliveryService.clearCandidates(platform);
+            return ResponseEntity.ok(Map.of("success", true, "removed", removed));
+        } catch (IllegalStateException blocked) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message", "请等待任务退出并核实本机操作记录，再清空候选岗位"));
+        }
     }
 
     @GetMapping("/analytics")
@@ -245,35 +249,52 @@ public class ResumeMatchController {
                     "data", res,
                     "message", "定向任务已受理 " + res.get("accepted") + " 个岗位，跳过 " + res.get("skipped") + " 个。请在原平台核实结果。"
             ));
-        } catch (Exception e) {
-            return ResponseEntity.status(e instanceof OptimisticLockingFailureException ? 409 : 400).body(Map.of(
-                    "success", false,
-                    "message", e.getMessage() != null ? e.getMessage() : "启动跨平台定向投递失败"
-            ));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
         }
+    }
+
+    private static ResponseEntity<Map<String, Object>> taskError(RuntimeException failure) {
+        if (failure instanceof OptimisticLockingFailureException) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message", "核对内容已变化，请刷新后重新核对"));
+        }
+        if (failure instanceof ScheduledDeliveryService.Rejected) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", failure.getMessage()));
+        }
+        if (failure instanceof IllegalArgumentException) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请求参数无效，请重新核对岗位或定时配置"));
+        }
+        log.warn("任务请求异常：{}", failure.getClass().getSimpleName());
+        return ResponseEntity.internalServerError().body(Map.of("success", false, "message", "无法确认操作结果，请先刷新核实，勿重复提交"));
     }
 
     /** 一键全平台队列巡航（scan=只抓岗打分 / deliver=定量自动投递）。 */
     @PostMapping("/run-all")
     public ResponseEntity<Map<String, Object>> runAllPlatforms(@RequestBody(required = false) Map<String, Object> body) {
         String mode = (body != null && body.get("mode") != null) ? String.valueOf(body.get("mode")) : "scan";
+        boolean deliver = "deliver".equals(mode);
+        if (deliver && !Boolean.TRUE.equals(body.get("confirmed"))) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "未启动：请先确认自动投递范围"));
+        }
         if (body != null && body.containsKey("platforms") && !(body.get("platforms") instanceof List<?>)) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请选择有效的招聘平台"));
         }
         List<String> platforms = (body != null && body.get("platforms") instanceof List<?> l)
                 ? l.stream().map(String::valueOf).toList() : null;
         Integer maxPerKeyword = body != null ? parseNullableInt(body.get("maxPerKeyword")) : null;
-        Integer dailyLimit = body != null ? parseNullableInt(body.get("dailyLimit")) : null;
+        if (body != null && body.containsKey("dailyLimit") && !(body.get("dailyLimit") instanceof Integer)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "每日上限必须为 1–80 的整数"));
+        }
+        Integer dailyLimit = body != null ? (Integer) body.get("dailyLimit") : null;
 
         String scope = platforms == null ? "全平台" :
                 String.join("、", platforms.stream().map(ResumeMatchService::platformLabel).distinct().toList());
-        boolean deliver = "deliver".equalsIgnoreCase(mode);
         String label = scope + (deliver ? " · 自动投递" : " · 抓岗预览");
         boolean started;
         try {
             started = scheduledDeliveryService.startQueueRun(mode, platforms, dailyLimit, maxPerKeyword, label, null);
-        } catch (IllegalArgumentException invalid) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请选择有效的招聘平台"));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
         }
         if (!started) {
             return ResponseEntity.badRequest().body(Map.of(
@@ -295,38 +316,82 @@ public class ResumeMatchController {
 
     @GetMapping("/schedule")
     public ResponseEntity<Map<String, Object>> getSchedule() {
-        return ResponseEntity.ok(Map.of("success", true, "data", scheduledDeliveryService.getStatusMap()));
+        try {
+            return ResponseEntity.ok(Map.of("success", true, "data", scheduledDeliveryService.getStatusMap()));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
     }
 
     @PutMapping("/schedule")
     public ResponseEntity<Map<String, Object>> updateSchedule(@RequestBody Map<String, Object> body) {
         try {
-            Boolean enabled = body.get("enabled") instanceof Boolean b ? b : null;
-            String timesText = body.get("timesText") != null ? String.valueOf(body.get("timesText")) : null;
-            Boolean weekdaysOnly = body.get("weekdaysOnly") instanceof Boolean b ? b : null;
-            List<String> platforms = body.get("platforms") instanceof List<?> l
-                    ? l.stream().map(String::valueOf).toList() : null;
-            Integer dailyLimit = parseNullableInt(body.get("dailyLimit"));
-            String mode = body.get("mode") != null ? String.valueOf(body.get("mode")) : null;
-
-            Map<String, Object> updated = scheduledDeliveryService.updateSchedule(
-                    enabled, timesText, weekdaysOnly, platforms, dailyLimit, mode);
-            return ResponseEntity.ok(Map.of("success", true, "data", updated));
-        } catch (IllegalArgumentException e) {
-            return ResponseEntity.badRequest().body(Map.of("success", false, "message", e.getMessage()));
+            if (java.util.Set.of("scheduleRevision", "confirmed").containsAll(body.keySet())) {
+                throw new IllegalArgumentException("缺少定时设置");
+            }
+            for (var field : body.entrySet()) {
+                Object value = field.getValue();
+                boolean valid = switch (field.getKey()) {
+                    case "enabled", "weekdaysOnly", "confirmed" -> value instanceof Boolean;
+                    case "mode", "timesText", "scheduleRevision" -> value instanceof String;
+                    case "dailyLimit" -> value instanceof Integer;
+                    case "platforms" -> value instanceof List<?> items && items.stream().allMatch(String.class::isInstance);
+                    default -> false;
+                };
+                if (!valid) throw new IllegalArgumentException("定时设置格式无效，请核对开关、时间、平台和每日上限");
+            }
+            List<String> platforms = body.get("platforms") instanceof List<?> items ? items.stream().map(String.class::cast).toList() : null;
+            var saved = scheduledDeliveryService.updateIfCurrent((String) body.get("scheduleRevision"),
+                    (Boolean) body.get("enabled"), (String) body.get("timesText"), (Boolean) body.get("weekdaysOnly"),
+                    platforms, (Integer) body.get("dailyLimit"), (String) body.get("mode"),
+                    Boolean.TRUE.equals(body.get("confirmed")));
+            return ResponseEntity.ok(Map.of("success", true, "data", saved));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
         }
     }
 
     @PostMapping("/schedule/run-now")
-    public ResponseEntity<Map<String, Object>> triggerScheduleNow() {
-        boolean started = scheduledDeliveryService.triggerNow();
-        if (!started) {
-            return ResponseEntity.badRequest().body(Map.of(
-                    "success", false,
-                    "message", "定时或平台任务正在执行中，请稍候"
-            ));
+    public ResponseEntity<Map<String, Object>> triggerScheduleNow(@RequestBody(required = false) Map<String, Object> body) {
+        if (body != null && !(body.get("scheduleRevision") instanceof String)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请刷新定时规则后再试跑"));
         }
-        return ResponseEntity.ok(Map.of("success", true, "message", "已按定时定量规则启动执行"));
+        try {
+            String revision = body == null ? null : (String) body.get("scheduleRevision");
+            return scheduleResponse(scheduledDeliveryService.triggerNow(revision), "试跑已受理：只抓岗和评分，不发起沟通或投递");
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
+    }
+
+    @PostMapping("/schedule/deliver-now")
+    public ResponseEntity<Map<String, Object>> deliverScheduleNow(@RequestBody Map<String, Object> body) {
+        if (!Boolean.TRUE.equals(body.get("confirmed")) || !(body.get("scheduleRevision") instanceof String revision)) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先核对并确认已保存的真实投递规则"));
+        }
+        try {
+            return scheduleResponse(scheduledDeliveryService.deliverNow(revision), "自动投递已受理，请在原平台核实结果");
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
+    }
+
+    private static ResponseEntity<Map<String, Object>> scheduleResponse(boolean started, String message) {
+        if (!started) return ResponseEntity.badRequest().body(Map.of("success", false, "message", "已有任务仍在执行，本次未启动"));
+        return ResponseEntity.ok(Map.of("success", true, "message", message));
+    }
+
+    @PostMapping("/ack-delivery")
+    public ResponseEntity<Map<String, Object>> acknowledgeDelivery(@RequestBody Map<String, Object> body) {
+        if (!Boolean.TRUE.equals(body.get("reviewed")) || !(body.get("id") instanceof String id) || id.isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先在原平台逐项核实本次操作"));
+        }
+        try {
+            scheduledDeliveryService.acknowledgeDelivery(id);
+            return ResponseEntity.ok(Map.of("success", true, "message", "已解除本次暂停，已用额度保留，未启动或重试任务"));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
     }
 
     private static Integer parseNullableInt(Object raw) {

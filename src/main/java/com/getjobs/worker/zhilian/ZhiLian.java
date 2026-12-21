@@ -2,6 +2,8 @@ package com.getjobs.worker.zhilian;
 
 import com.getjobs.application.entity.ZhilianJobDataEntity;
 import com.getjobs.application.service.DeliverySelection;
+import com.getjobs.worker.common.DeliveryAttempt;
+import com.getjobs.worker.service.StandardJobService;
 import com.getjobs.application.service.ZhilianService;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.JobUtils;
@@ -28,7 +30,7 @@ import java.util.function.Supplier;
 @Component
 @Scope("prototype")
 @RequiredArgsConstructor
-public class ZhiLian {
+public class ZhiLian implements StandardJobService.Worker {
 
     @Setter
     private Page page;
@@ -200,14 +202,16 @@ public class ZhiLian {
                         sendProgress("岗位或材料已变化、按钮不可用或任务已停止，未点击，暂停本批", idx + 1, candidates.size());
                         break;
                     }
-                    applyBtn.click();
-                    sent++;
-                    if (!resumeMatchService.markCandidateAction(item)) {
-                        sendProgress("已点击但未能记录，请在原平台核实，暂停本批", idx + 1, candidates.size());
+                    Page target = detailPage;
+                    boolean clicked = DeliveryAttempt.click(resumeMatchService, safetyGuard, "zhilian", List.of(item),
+                            this::shouldStop, () -> DeliverySelection.matchesTarget(item, target.url())
+                                    && !applyBtn.isDisabled() && resumeMatchService.isSelectionCurrent(item), applyBtn::click);
+                    if (clicked) sent++;
+                    if (!clicked || safetyGuard.isTripped()) {
+                        if (safetyGuard.isTripped()) sendProgress(safetyGuard.getTrippedReason(), idx + 1, candidates.size());
                         break;
                     }
                     PlaywrightUtil.sleep(2);
-                    safetyGuard.recordDeliverySuccess();
                     final int stepNum = idx + 1;
                     safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, stepNum, candidates.size()));
                 } else {
@@ -236,6 +240,7 @@ public class ZhiLian {
      * @return 投递数量
      */
     public int execute() {
+        prepare();
         log.info("智联招聘投递任务开始...");
         long startTime = System.currentTimeMillis();
 
@@ -610,36 +615,27 @@ public class ZhiLian {
                         log.info("岗位【{}】未找到立即投递按钮，跳过", pj.jobTitle);
                         continue;
                     }
-                    try {
-                        applyBtn.click(); /* 点击投递按钮（关键定位注释：delivery-click-line）*/
-                        try {
-                            if (pj.jobId != null && !pj.jobId.isEmpty()) {
-                                zhilianService.markDeliveredByJobId(pj.jobId);
-                                log.info("已标记投递：jobId={}，title={}，company={}", pj.jobId, pj.jobTitle, pj.companyName);
-                            } else {
-                                log.warn("缺少精确岗位 ID，不按同公司同名批量更新历史记录");
-                            }
-                        } catch (Exception ex) {
-                            log.warn("更新投递状态失败: {}", ex.getMessage());
-                        }
-                        if (resumeMatchService != null) {
-                            resumeMatchService.markCandidateAction(candidate);
-                        }
+                    if (candidate == null || candidate.getId() == null || Integer.valueOf(1).equals(candidate.getDelivered())) continue;
+                    Locator link = card.locator("a.jobinfo__name, a.job-name, a[href*='jobdetail']").first();
+                    boolean clicked = DeliveryAttempt.click(resumeMatchService, safetyGuard, "zhilian", List.of(candidate),
+                            this::shouldStop, () -> link.count() == 1 && !applyBtn.isDisabled()
+                                    && DeliverySelection.matchesTarget(candidate, link.getAttribute("href")),
+                            applyBtn::click, () -> {
+                                if (pj.jobId != null && !pj.jobId.isEmpty()) zhilianService.markDeliveredByJobId(pj.jobId);
+                            });
+                    if (clicked) {
                         Job delivered = new Job();
                         delivered.setJobName(pj.jobTitle != null ? pj.jobTitle : "");
                         delivered.setCompanyName(pj.companyName != null ? pj.companyName : "");
                         resultList.add(delivered);
-                        safetyGuard.recordDeliverySuccess();
-                        sendProgress("已点击申请，结果待核实：" + (pj.jobTitle != null ? pj.jobTitle : ""), resultList.size(), null);
-                        safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, null, null));
-                    } catch (Exception clickEx) {
-                        log.warn("投递失败，继续下一个岗位: {}", clickEx.getMessage());
-                        if (safetyGuard.recordErrorAndCheckBreaker("智联招聘", clickEx.getMessage(), notificationService)) {
-                            sendProgress(safetyGuard.getTrippedReason(), resultList.size(), null);
-                            isLimit = true;
-                            return false;
-                        }
                     }
+                    if (!clicked || safetyGuard.isTripped()) {
+                        if (safetyGuard.isTripped()) sendProgress(safetyGuard.getTrippedReason(), resultList.size(), null);
+                        isLimit = true;
+                        return false;
+                    }
+                    sendProgress("已点击申请，结果待核实：" + pj.jobTitle, resultList.size(), null);
+                    safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, null, null));
 
                     if (checkIsLimit()) {
                         sendProgress("用户取消投递或已达上限", null, null);
@@ -654,123 +650,6 @@ public class ZhiLian {
         } catch (Exception e) {
             log.error("投递当前页面失败 ({})", e.getClass().getSimpleName());
             return false;
-        }
-    }
-
-    /**
-     * 处理投递弹窗
-     */
-    private void handleDeliveryDialog() {
-        try {
-            // 获取所有页面
-            List<Page> pages = page.context().pages();
-            if (pages.size() < 2) {
-                log.warn("未检测到投递弹窗页面");
-                return;
-            }
-
-            // 切换到最新打开的页面（投递弹窗）
-            Page dialogPage = pages.get(pages.size() - 1);
-
-            try {
-                // 检查投递结果（CSS选择器）
-                Locator deliverResult = dialogPage.locator("div.deliver-dialog");
-                if (deliverResult.count() > 0) {
-                    String text = deliverResult.textContent();
-                    if (text != null && text.contains("申请成功")) {
-                        log.info("岗位申请成功！");
-                    }
-                }
-            } catch (Exception e) {
-                log.debug("读取投递结果失败: {}", e.getMessage());
-            }
-
-            // 关闭弹窗
-            try {
-                Locator closeButton = dialogPage.locator("img[title='close-icon']");
-                if (closeButton.count() > 0) {
-                    closeButton.click();
-                    PlaywrightUtil.sleep(1);
-                }
-            } catch (Exception e) {
-                log.debug("关闭投递弹窗失败: {}", e.getMessage());
-                if (checkIsLimit()) {
-                    return;
-                }
-            }
-
-            // 投递相似职位
-            deliverSimilarJobs(dialogPage);
-
-            // 关闭弹窗页面
-            try {
-                dialogPage.close();
-            } catch (Exception e) {
-                log.debug("关闭弹窗页面失败: {}", e.getMessage());
-            }
-
-        } catch (Exception e) {
-            log.error("处理投递弹窗失败", e);
-        }
-    }
-
-    /**
-     * 投递相似职位
-     */
-    private void deliverSimilarJobs(Page dialogPage) {
-        try {
-            // 全选相似职位
-            Locator selectAllCheckbox = dialogPage.locator("div.applied-select-all input");
-            if (selectAllCheckbox.count() > 0 && !selectAllCheckbox.isChecked()) {
-                selectAllCheckbox.click();
-                PlaywrightUtil.sleep(1);
-            }
-
-            // 获取相似职位列表
-            Locator jobs = dialogPage.locator("div.recommend-job");
-            int jobCount = jobs.count();
-
-            if (jobCount == 0) {
-                log.info("没有匹配到相似职位");
-                return;
-            }
-
-            // 记录相似职位信息
-            for (int i = 0; i < jobCount; i++) {
-                try {
-                    Locator jobElement = jobs.nth(i);
-                    String jobName = safeGetText(jobElement, ".recommend-job__position");
-                    String salary = safeGetText(jobElement, "span.recommend-job__demand__salary");
-                    String years = safeGetText(jobElement, "span.recommend-job__demand__experience").replace("\n", " ");
-                    String education = safeGetText(jobElement, "span.recommend-job__demand__educational").replace("\n", " ");
-                    String companyName = safeGetText(jobElement, ".recommend-job__cname");
-                    String companyTag = safeGetText(jobElement, ".recommend-job__demand__cinfo").replace("\n", " ");
-
-                    Job job = new Job();
-                    job.setJobName(jobName);
-                    job.setSalary(salary);
-                    job.setCompanyTag(companyTag);
-                    job.setCompanyName(companyName);
-                    job.setJobInfo(years + "·" + education);
-
-                    log.info("投递【{}】公司【{}】岗位，薪资【{}】，要求【{}·{}】，规模【{}】",
-                        companyName, jobName, salary, years, education, companyTag);
-                    resultList.add(job);
-                } catch (Exception e) {
-                    log.debug("记录相似职位信息失败: {}", e.getMessage());
-                }
-            }
-
-            // 点击投递按钮
-            Locator postButton = dialogPage.locator("div.applied-select-all button");
-            if (postButton.count() > 0) {
-                postButton.click();
-                PlaywrightUtil.sleep(2);
-                log.info("相似职位投递成功！");
-            }
-
-        } catch (Exception e) {
-            log.error("投递相似职位异常: {}", e.getMessage());
         }
     }
 
@@ -962,4 +841,6 @@ public class ZhiLian {
     private boolean shouldStop() {
         return shouldStopCallback != null && shouldStopCallback.get();
     }
+
+    @Override public String pauseReason() { return safetyGuard.getTrippedReason(); }
 }

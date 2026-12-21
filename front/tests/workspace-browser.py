@@ -102,9 +102,11 @@ def local_route(context, origin, calls, blocked):
     # Only the settings view and the four platform pages use the matching service.
     strategy = {
         "/api/match/profile": {"success": True, "data": {"versions": [], "minScore": 70}},
-        "/api/match/schedule": {"success": True, "data": {"enabled": False, "platforms": [], "timesText": "09:30",
+        "/api/match/schedule": {"success": True, "data": {"enabled": False, "platforms": ["boss", "liepin", "51job", "zhilian"], "timesText": "09:30",
                                                          "dailyLimit": 15, "mode": "scan", "weekdaysOnly": True,
-                                                         "todayDeliveredCount": 0, "remainingToday": 15, "running": False}},
+                                                         "todayDeliveredCount": 0, "remainingToday": 15, "deliverySlots": 15,
+                                                         "deliveryBlockedReason": None, "previewBlockedReason": None,
+                                                         "busy": False, "running": False, "scheduleRevision": "fixture-revision"}},
     }
     fixtures = {
         "/api/health": {"status": "UP"},
