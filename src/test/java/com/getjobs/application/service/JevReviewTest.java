@@ -170,6 +170,22 @@ class JevReviewTest {
                 "candidateId", 9, "criteria", GOAL, "preview", preview, "confirmed", confirm))));
     }
 
+    @Test void focusIsVisibleBeforeReviewAndChangingItInvalidatesConsent() throws Exception {
+        String focus = "核对方向：工作经历。仅作提醒。";
+        when(pool.deliveryAdvice(job)).thenReturn(focus);
+        var state = preview();
+        assertEquals(GOAL + "\n" + focus, state.path("criteria").asText());
+        when(pool.deliveryAdvice(job)).thenReturn(null);
+        review(api, state, true).andExpect(status().isConflict());
+        assertEquals(0, calls.get());
+        when(pool.deliveryAdvice(job)).thenReturn(focus);
+        review(api, state, true).andExpect(status().isOk());
+        assertEquals(1, calls.get());
+        assertEquals(state, received.get().path("state"));
+        assertFalse(received.get().toString().contains("不应外发"));
+        assertEquals(62, job.getScore());
+    }
+
     @Test void explicitReviewUsesOnlyTheConfirmedPreviewAndNeverChangesOriginal() throws Exception {
         api.perform(get(ROOT + "/status")).andExpect(jsonPath("$.available").value(true));
         JsonNode state = preview();
@@ -191,6 +207,7 @@ class JevReviewTest {
         assertEquals(62, job.getScore());
         assertEquals("SKIP_AI", job.getDecision());
         verify(pool, times(2)).findCandidateById(9L);
+        verify(pool, times(2)).deliveryAdvice(job);
         verifyNoMoreInteractions(pool);
     }
 

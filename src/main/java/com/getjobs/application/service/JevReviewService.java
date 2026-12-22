@@ -142,7 +142,9 @@ public class JevReviewService {
         String title = redact(job.getJobName(), 120);
         String jd = redact(job.getJdSummary(), JobRelevanceFilter.MAX_JD_LENGTH);
         if (jd.isBlank()) throw new Rejected(400, "缺少可复评的岗位描述，请先获取详情");
-        return new Preview(title, jd, criteria.strip());
+        // 固定核对提示与目标一同预览。确认后只发送预览本身，不发送拒绝原文或历史岗位。
+        String focus = candidates.deliveryAdvice(job);
+        return new Preview(title, jd, criteria.strip() + (focus == null ? "" : "\n" + focus));
     }
 
     private static String redact(String source, int limit) {

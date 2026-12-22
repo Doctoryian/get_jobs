@@ -178,7 +178,12 @@ public class ScheduledDeliveryService {
         map.put("busy", jobStartGate.busy());
         map.put("previewBlockedReason", resumeMatchService.takeoverBlock());
         try {
-            var budget = resumeMatchService.deliveryBudget();
+            ResumeMatchService.DeliveryBudget budget;
+            SelectedDeliveryQueue.View batch;
+            synchronized (resumeMatchService) {
+                budget = resumeMatchService.deliveryBudget();
+                batch = resumeMatchService.selectedBatch();
+            }
             map.put("todayDeliveredCount", budget.used());
             map.put("remainingToday", Math.max(0, budget.dailyLimit() - budget.used()));
             map.put("dailyLimit", budget.dailyLimit());
@@ -188,12 +193,13 @@ public class ScheduledDeliveryService {
             map.put("actionUsage", budget.actionUsage());
             map.put("hourlyRemaining", budget.hourlyRemaining());
             map.put("perRunLimit", budget.perRunLimit());
+            map.put("selectedBatch", batch);
         } catch (RuntimeException unavailable) {
             log.warn("无法读取本机投递记录：{}", unavailable.getClass().getSimpleName());
             map.put("todayDeliveredCount", null);
             map.put("remainingToday", 0);
             map.put("deliverySlots", 0);
-            map.put("deliveryBlockedReason", "本机投递记录异常，请先核实额度");
+            map.put("deliveryBlockedReason", "本机投递记录异常，请先核实额度和上次定向任务");
         }
         String label = getActiveQueueLabel();
         map.put("running", !label.isEmpty());
@@ -264,7 +270,26 @@ public class ScheduledDeliveryService {
     public void acknowledgeDelivery(String id) {
         synchronized (jobStartGate) {
             if (jobStartGate.busy() || jobStartGate.isClosed()) throw new Rejected("任务尚未退出，暂不能解除暂停");
-            resumeMatchService.finishDelivery(id);
+            resumeMatchService.acknowledgeDelivery(id);
+        }
+    }
+
+    private void requireReviewable() {
+        if (jobStartGate.busy() || jobStartGate.isClosed()) throw new Rejected("请等待当前任务退出");
+        if (resumeMatchService.pendingDelivery() != null) throw new Rejected("请先核实上次操作，解除暂停");
+    }
+
+    public SelectedDeliveryQueue.Review reviewSelection(SelectedDeliveryQueue.Reference ref) {
+        synchronized (jobStartGate) {
+            requireReviewable();
+            return resumeMatchService.reviewSelection(ref);
+        }
+    }
+
+    public void endSelection(SelectedDeliveryQueue.Reference ref) {
+        synchronized (jobStartGate) {
+            requireReviewable();
+            resumeMatchService.endSelection(ref);
         }
     }
 
@@ -430,6 +455,15 @@ public class ScheduledDeliveryService {
 
     /** 跨平台批量勾选定向投递：自动按平台分组串行投递，杜绝单线程浏览器冲突。 */
     public Map<String, Object> startSelectedBatchDelivery(DeliverySelection selection, Consumer<String> statusListener) {
+        return dispatchSelection(selection, statusListener, null);
+    }
+
+    public Map<String, Object> resumeSelectedBatch(SelectedDeliveryQueue.Reference ref, DeliverySelection selection) {
+        return dispatchSelection(selection, null, java.util.Objects.requireNonNull(ref));
+    }
+
+    private Map<String, Object> dispatchSelection(DeliverySelection selection, Consumer<String> statusListener,
+                                                  SelectedDeliveryQueue.Reference ref) {
         QueueRun run = reserveQueue("定向投递：核对所选岗位", null);
         if (run == null) {
             throw new Rejected("当前已有投递或抓岗任务在运行，请先停止或等待完成");
@@ -437,6 +471,17 @@ public class ScheduledDeliveryService {
         Map<String, List<JobMatchCandidateEntity>> grouped;
         try {
             grouped = prepareSelection(selection);
+            var rows = grouped.values().stream().flatMap(List::stream).toList();
+            if (ref == null) {
+                resumeMatchService.beginSelection(rows);
+            } else {
+                for (String platform : grouped.keySet()) {
+                    if (!playwrightManager.isLoggedIn(platform)) {
+                        throw new Rejected(ResumeMatchService.platformLabel(platform) + "未登录，请先登录原账号再核对");
+                    }
+                }
+                resumeMatchService.resumeSelection(ref, rows);
+            }
         } catch (RuntimeException | Error failure) {
             releaseQueue(run);
             throw failure;
@@ -531,13 +576,16 @@ public class ScheduledDeliveryService {
                 var previous = "boss".equals(p) ? bossJobService.lastRun() : null;
                 int sent = worker(p).executeSelectedDelivery(batch, logCb, run.permit);
                 totalSent += sent;
-                remaining -= sent;
+                // 被明确拒绝的入口也可能占用额度；下一平台只复核尚未执行的平台总数。
+                remaining -= batch.size();
                 var report = "boss".equals(p) ? bossJobService.lastRun() : null;
                 boolean fresh = report != null && report != previous;
                 notes.add(pName + ":" + (fresh ? report.brief() : "操作" + sent + "/" + batch.size()));
                 // 最后一条文字已点击时，附件仍可能因材料变化而暂停。
                 if (run.permit.pauseReason() != null) notes.add(run.permit.pauseReason());
-                if (run.permit.getAsBoolean() || sent < batch.size() || (fresh && report.stopReason() != null)) {
+                boolean settled = sent == batch.size() || resumeMatchService.selectionSettled(batch);
+                if (settled && sent < batch.size()) notes.add(pName + "明确跳过 " + (batch.size() - sent) + " 岗");
+                if (run.permit.getAsBoolean() || !settled || (fresh && report.stopReason() != null)) {
                     notes.add(run.permit.stopped() ? "用户已手动中止后续平台" : "已暂停后续平台，请重新核对");
                     paused = true;
                     break;

@@ -142,6 +142,7 @@ class DeliveryReliabilityTest {
         when(button.first()).thenReturn(button);
         when(button.count()).thenReturn(1);
         when(button.isVisible()).thenReturn(true);
+        when(button.innerText()).thenReturn("聊一聊");
         var worker = new Liepin();
         ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
         ReflectionTestUtils.setField(worker, "accountRiskService", risk);
@@ -216,6 +217,7 @@ class DeliveryReliabilityTest {
             var http = new Local();
             String confirmed = "{\"confirmed\":true}";
             http.post("boss/start", confirmed, 401);
+            http.post("match/selected-batch/resume", "{}", 401);
             http.post("local-access/session", json.writeValueAsString(Map.of("code", code)), 200);
             http.request("boss/start", "POST", confirmed, "https://outside.invalid", 403);
             for (String endpoint : List.of("boss/start", "boss/execute", "liepin/start", "51job/start", "zhilian/start")) {
@@ -253,6 +255,27 @@ class DeliveryReliabilityTest {
             assertNull(pool.pendingDelivery());
             assertEquals(1, pool.getTodayDeliveredCount());
             verify(browser, never()).ensureReady();
+            var other = secondCandidate();
+            withQueue(() -> {
+                assertTrue(api.deliverSelectedAcrossPlatforms(twoJobs(other)).getStatusCode().is2xxSuccessful());
+                scheduler.stopQueueAndWorkers();
+                tasks.remove().run();
+            });
+            var saved = batch();
+            var ref = Map.of("batchId", saved.path("id").asText(), "version", saved.path("version").asLong());
+            var refBody = json.writeValueAsString(ref);
+            http.request("match/selected-batch/end", "POST", refBody, "https://outside.invalid", 403);
+            var preview = json.readTree(http.post("match/selected-batch/review", refBody, 200)).path("data");
+            assertEquals(2, preview.path("items").size());
+            assertFalse(gate.busy());
+            http.post("match/selected-batch/resume", refBody, 400);
+            http.post("match/selected-batch/end", refBody, 400);
+            var end = new java.util.HashMap<String, Object>(ref);
+            end.put("confirmed", true);
+            http.post("match/selected-batch/end", json.writeValueAsString(end), 200);
+            http.post("match/selected-batch/review", refBody, 409);
+            assertEquals("ENDED", batch().path("items").get(0).path("state").asText());
+            verify(button, never()).click();
         }
     }
 
@@ -307,6 +330,114 @@ class DeliveryReliabilityTest {
             verify(jobs).executeDeliveryWithOptions(eq(true), isNull(), anyInt(), any(), any());
             verify(jobs, never()).executeDeliveryWithOptions(eq(false), any(), any(), any(), any());
         });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"liepin", "51job", "zhilian"})
+    void silentClickKeepsTheHoldAndDoesNotAdvanceTheNextSelectedJob(String platform) {
+        var second = secondCandidate();
+        row.setPlatform(platform);
+        row.setJobUrl(switch (platform) {
+            case "51job" -> "https://jobs.51job.com/shanghai/123.html";
+            case "zhilian" -> "https://www.zhaopin.com/jobdetail/abc123.htm";
+            default -> "https://www.liepin.com/job/100.shtml";
+        });
+        pool.attachDeliveryReviews(List.of(row), 70);
+        pool.beginSelection(List.of(row, second));
+        pool.checkSelectedItem(row);
+        var page = mock(Page.class);
+        var empty = mock(Locator.class);
+        when(empty.count()).thenReturn(0);
+        when(page.locator(anyString())).thenAnswer(inv -> {
+            String selector = inv.getArgument(0);
+            if (selector.contains("role=alert") || selector.contains("textarea") || selector.contains("chat-input")
+                    || selector.contains("contenteditable") || selector.contains("继续沟通")) return empty;
+            return button;
+        });
+        when(page.url()).thenReturn(row.getJobUrl());
+        when(button.innerText()).thenReturn("liepin".equals(platform) ? "聊一聊" : "申请职位");
+        when(button.isVisible()).thenReturn(true);
+        when(button.isDisabled()).thenReturn(false);
+        var guard = pool.createSafetyGuard(2);
+        assertFalse(DeliveryAttempt.clickSelected(pool, guard, row, () -> false,
+                () -> true, page, button, () -> false));
+        verify(button).click();
+        assertTrue(guard.isTripped());
+        assertEquals("UNCERTAIN", batch().at("/items/0/state").asText());
+        assertEquals("WAITING", batch().at("/items/1/state").asText());
+        assertEquals(List.of(row.getId()), pool.pendingDelivery().candidateIds());
+        verify(pool, never()).markCandidateAction(any());
+    }
+
+    @Test void preClickReadinessFailureRestoresQuotaAndSelectedQueue() {
+        pool.beginSelection(List.of(row));
+        pool.checkSelectedItem(row);
+        var guard = pool.createSafetyGuard(1);
+        assertFalse(DeliveryAttempt.perform(pool, guard, "liepin", List.of(row), () -> false,
+                () -> false, () -> {
+                    fail("点击前不应调用外部动作");
+                    return true;
+                }, false, ignored -> {}));
+        assertNull(pool.pendingDelivery());
+        assertEquals(1, pool.deliverySlots());
+        assertEquals("WAITING", batch().at("/items/0/state").asText());
+        assertEquals(0, risk.getHourlyDeliveredCount());
+        assertEquals(0, pool.getTodayDeliveredCount());
+        var view = pool.selectedBatch();
+        assertEquals(List.of(row), pool.reviewSelection(new SelectedDeliveryQueue.Reference(view.id(), view.version())).items());
+        verify(button, never()).click();
+    }
+
+    @Test void interruptedCheckMayBeClosedButCannotSlipIntoAResumeRequest() {
+        var second = secondCandidate();
+        pool.beginSelection(List.of(row, second));
+        pool.checkSelectedItem(row);
+        var view = pool.selectedBatch();
+        var ref = new SelectedDeliveryQueue.Reference(view.id(), view.version());
+        assertEquals(List.of(second), pool.reviewSelection(ref).items());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> pool.resumeSelection(ref, List.of(row)));
+        pool.skipSelected(second, SelectedDeliveryQueue.Reason.CLOSED);
+        var interrupted = pool.selectedBatch();
+        var last = new SelectedDeliveryQueue.Reference(interrupted.id(), interrupted.version());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> pool.reviewSelection(last));
+        assertThrows(IllegalStateException.class, () -> pool.clearCandidates("liepin"));
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> pool.beginSelection(List.of(row)));
+        scheduler.endSelection(last);
+        assertEquals("ENDED", batch().at("/items/0/state").asText());
+        assertEquals("SKIPPED", batch().at("/items/1/state").asText());
+        assertEquals(0, pool.getTodayDeliveredCount());
+        verify(button, never()).click();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"reserve", "cancel", "finish", "acknowledge"})
+    void failedCheckpointAndUsageAlwaysRollBackTogether(String stage) {
+        pool.beginSelection(List.of(row));
+        pool.checkSelectedItem(row);
+        boolean reserve = "reserve".equals(stage);
+        var hold = reserve ? null : pool.reserveDelivery("liepin", List.of(row));
+        var saved = config.getConfigValue(SelectedDeliveryQueue.KEY);
+        // 队列列排在额度写入之后，结束/解锁时占位列排在队列之后；故意让最后一列失败。
+        String lastKey = reserve || "cancel".equals(stage) ? SelectedDeliveryQueue.KEY : "DELIVERY_PENDING_REVIEW";
+        db.execute("CREATE TRIGGER reject_last BEFORE UPDATE ON config WHEN new.config_key = '" + lastKey
+                + "' BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END");
+        assertThrows(org.springframework.dao.DataAccessException.class, () -> {
+            switch (stage) {
+                case "reserve" -> pool.reserveDelivery("liepin", List.of(row));
+                case "cancel" -> pool.cancelBeforeClick(hold);
+                case "finish" -> pool.finishDelivery(hold.id());
+                case "acknowledge" -> pool.acknowledgeDelivery(hold.id());
+                default -> fail("unexpected stage");
+            }
+        });
+        assertEquals(saved, config.getConfigValue(SelectedDeliveryQueue.KEY));
+        assertEquals(reserve ? 0 : 1, pool.getTodayDeliveredCount());
+        assertEquals(reserve ? 0 : 1, risk.getHourlyDeliveredCount());
+        assertEquals(reserve ? "CHECKING" : "UNCERTAIN", batch().at("/items/0/state").asText());
+        if (reserve) assertNull(pool.pendingDelivery());
+        else assertEquals(hold.id(), pool.pendingDelivery().id());
+        verify(button, never()).click();
     }
 
     @ParameterizedTest
@@ -463,7 +594,17 @@ class DeliveryReliabilityTest {
         });
     }
 
+    /** 模拟真实点击后才出现的反馈，不把通用定位器 mock 的 count=1 当成平台回执。 */
+    private AtomicBoolean contactReceipt(Page page) {
+        var shown = new AtomicBoolean();
+        var notice = mock(Locator.class);
+        when(page.locator(contains("role=alert"))).thenReturn(notice);
+        when(notice.allInnerTexts()).thenAnswer(call -> shown.get() ? List.of("已发起沟通") : List.of());
+        return shown;
+    }
+
     @Test void oneClickIsChargedOnlyOnceAndBeforeTheExternalAction() {
+        var receipt = contactReceipt(browser.getLiepinPage().context().newPage());
         config.batchUpdateConfigs(Map.of(KEY_TODAY_DATE, LocalDate.now().minusDays(1).toString(), KEY_TODAY_COUNT, "25",
                 AccountRiskService.KEY_HOURLY_TIMESTAMPS, Long.toString(System.currentTimeMillis() - 3_601_000)));
         doAnswer(call -> {
@@ -472,6 +613,7 @@ class DeliveryReliabilityTest {
             assertEquals(List.of(1L), pool.pendingDelivery().candidateIds());
             assertTrue(api.acknowledgeDelivery(Map.of("reviewed", true, "id", pool.pendingDelivery().id()))
                     .getStatusCode().is4xxClientError(), "运行中不能清除占位");
+            receipt.set(true);
             return null;
         }).when(button).click();
         withQueue(() -> {
@@ -492,6 +634,8 @@ class DeliveryReliabilityTest {
     }
 
     @Test void failedTraceStopsSubsequentPlatformsEvenAfterLastClick() {
+        var receipt = contactReceipt(browser.getLiepinPage().context().newPage());
+        doAnswer(call -> { receipt.set(true); return null; }).when(button).click();
         config.writeConfig(KEY_DAILY_LIMIT, "5");
         var second = new JobMatchCandidateEntity();
         second.setId(2L);
@@ -763,6 +907,285 @@ class DeliveryReliabilityTest {
         assertFalse(waiter.isAlive());
         assertTrue(interrupted.get());
         assertFalse(gate.busy());
+    }
+
+    private JobMatchCandidateEntity secondCandidate() {
+        var second = new JobMatchCandidateEntity();
+        second.setId(2L);
+        second.setPlatform("liepin");
+        second.setJobUrl("https://www.liepin.com/job/200.shtml");
+        second.setCompanyName("另一家合成公司");
+        second.setJobName("另一份合成岗位");
+        second.setScore(94);
+        second.setDecision("MATCH");
+        second.setDelivered(0);
+        pool.attachDeliveryReviews(List.of(second), 70);
+        doReturn(List.of(row, second)).when(pool).findCandidatesByIds(List.of(1L, 2L));
+        doReturn(List.of(second)).when(pool).findCandidatesByIds(List.of(2L));
+        config.writeConfig(KEY_DAILY_LIMIT, "5");
+        return second;
+    }
+
+    private Map<String, Object> twoJobs(JobMatchCandidateEntity second) {
+        return Map.of("candidateIds", List.of(1L, 2L), "expectedGreetings", Map.of("1", "", "2", ""),
+                "expectedReviews", Map.of("1", row.getDeliveryReview().revision(), "2", second.getDeliveryReview().revision()));
+    }
+
+    private com.fasterxml.jackson.databind.JsonNode batch() {
+        return new ObjectMapper().valueToTree(scheduler.getStatusMap().get("selectedBatch"));
+    }
+
+    @Test void incompleteSelectionSurvivesAcknowledgementWithoutReplayingTheAttempt() {
+        var second = secondCandidate();
+        doThrow(new IllegalStateException("synthetic lost receipt")).when(button).click();
+        withQueue(() -> {
+            assertEquals(200, api.deliverSelectedAcrossPlatforms(twoJobs(second)).getStatusCode().value());
+            assertEquals(2, batch().path("items").size(), "accepted selection must be durable before dispatch");
+            tasks.remove().run();
+            verify(button).click();
+            var state = batch();
+            assertEquals("UNCERTAIN", state.path("items").get(0).path("state").asText());
+            assertEquals("WAITING", state.path("items").get(1).path("state").asText());
+            assertEquals(2L, state.path("items").get(1).path("candidateId").asLong());
+            assertEquals(200, api.acknowledgeDelivery(Map.of("id", pool.pendingDelivery().id(),
+                    "reviewed", true)).getStatusCode().value());
+            assertTrue(tasks.isEmpty());
+            assertEquals(1, pool.getTodayDeliveredCount());
+            assertEquals("REVIEWED", batch().path("items").get(0).path("state").asText());
+            assertEquals("WAITING", batch().path("items").get(1).path("state").asText());
+            verify(button, times(1)).click();
+            var restarted = new ResumeMatchService(mock(JobMatchCandidateMapper.class), config, null,
+                    null, null, null, null, new ObjectMapper());
+            assertEquals(2, new ObjectMapper().valueToTree(restarted.selectedBatch()).path("items").size());
+            assertFalse(config.getConfigValue("SELECTED_DELIVERY_BATCH").contains("合成公司"));
+            assertFalse(config.getConfigValue("SELECTED_DELIVERY_BATCH").contains("https://"));
+            assertEquals(409, api.deliverSelectedAcrossPlatforms(selection).getStatusCode().value());
+            assertTrue(tasks.isEmpty());
+        });
+    }
+
+    private Map<String, Object> continuation(JobMatchCandidateEntity job) {
+        var current = batch();
+        return Map.of("batchId", current.path("id").asText(), "version", current.path("version").asLong(),
+                "confirmed", true, "sameAccount", true, "candidateIds", List.of(job.getId()),
+                "expectedGreetings", Map.of(job.getId().toString(), ""),
+                "expectedReviews", Map.of(job.getId().toString(), job.getDeliveryReview().revision()));
+    }
+
+    @Test void resumingRequiresOriginalAccountConfirmationAndOnlyAcceptsUntouchedRowsOnce() {
+        var second = secondCandidate();
+        var detail = browser.getLiepinPage().context().newPage();
+        var receipt = contactReceipt(detail);
+        doThrow(new IllegalStateException("lost")).doAnswer(call -> { receipt.set(true); return null; }).when(button).click();
+        withQueue(() -> {
+            assertTrue(single.deliverSelectedLiepin(twoJobs(second)).getStatusCode().is2xxSuccessful());
+            tasks.remove().run();
+            var saved = continuation(second);
+            assertTrue(api.resumeBatch(saved).getStatusCode().is4xxClientError());
+            assertEquals(200, api.acknowledgeDelivery(Map.of("id", pool.pendingDelivery().id(), "reviewed", true))
+                    .getStatusCode().value());
+            assertEquals(409, api.resumeBatch(saved).getStatusCode().value());
+            assertEquals(409, api.resumeBatch(continuation(row)).getStatusCode().value());
+            var proceed = continuation(second);
+            var noAccount = new java.util.HashMap<>(proceed);
+            noAccount.remove("sameAccount");
+            assertEquals(400, api.resumeBatch(noAccount).getStatusCode().value());
+            when(browser.isLoggedIn("liepin")).thenReturn(false);
+            assertEquals(400, api.resumeBatch(proceed).getStatusCode().value());
+            when(browser.isLoggedIn("liepin")).thenReturn(true);
+            assertTrue(tasks.isEmpty());
+            var original = second.getDeliveryReview();
+            second.setSalary("材料变化");
+            pool.attachDeliveryReviews(List.of(second), 70);
+            assertEquals(409, api.resumeBatch(proceed).getStatusCode().value());
+            assertEquals(409, api.resumeBatch(continuation(second)).getStatusCode().value());
+            var preview = (SelectedDeliveryQueue.Review) api.reviewBatch(proceed).getBody().get("data");
+            assertTrue(preview.items().isEmpty());
+            assertEquals(List.of(2L), preview.blockedIds());
+            second.setSalary(null);
+            second.setDeliveryReview(original);
+            when(detail.url()).thenReturn(second.getJobUrl());
+            assertEquals(200, api.resumeBatch(proceed).getStatusCode().value());
+            assertTrue(api.resumeBatch(proceed).getStatusCode().is4xxClientError());
+            assertEquals(1, tasks.size());
+            tasks.remove().run();
+            verify(button, times(2)).click();
+            verify(pool, never()).markCandidateAction(row);
+            verify(pool).markCandidateAction(second);
+            assertEquals(2, pool.getTodayDeliveredCount());
+            assertEquals("INITIATED", batch().path("items").get(1).path("state").asText());
+            assertEquals(409, api.resumeBatch(proceed).getStatusCode().value());
+            assertTrue(tasks.isEmpty());
+        });
+    }
+
+    @Test void clearSingleJobRefusalSkipsOnlyThatPostingAndContinuesOnTheSamePlatform() {
+        var second = secondCandidate();
+        var context = browser.getLiepinPage().context();
+        var first = context.newPage();
+        var next = mock(Page.class);
+        when(context.newPage()).thenReturn(first, next);
+        when(next.url()).thenReturn(second.getJobUrl());
+        when(next.locator(anyString())).thenReturn(button);
+        var warning = mock(Locator.class);
+        when(first.locator(contains("role=alert"))).thenReturn(warning);
+        when(warning.allInnerTexts()).thenReturn(List.of("工作经历与岗位不符，无法发起沟通"));
+        var receipt = contactReceipt(next);
+        doAnswer(call -> { receipt.set(true); return null; }).when(button).click();
+        withQueue(() -> {
+            assertEquals(200, api.deliverSelectedAcrossPlatforms(twoJobs(second)).getStatusCode().value());
+            tasks.remove().run();
+            verify(pool, never()).markCandidateAction(row);
+            verify(pool).markCandidateAction(second);
+            verify(button, times(1)).click();
+            assertEquals(1, pool.getTodayDeliveredCount());
+            assertEquals("REJECTED", batch().path("items").get(0).path("state").asText());
+            assertEquals("EXPERIENCE", batch().path("items").get(0).path("reason").asText());
+            assertEquals("INITIATED", batch().path("items").get(1).path("state").asText());
+            assertFalse(scheduler.getStatusMap().get("lastSummary").toString().contains("已暂停后续平台"));
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"学历不符合该岗位要求，不能发起沟通", "学历不符合该岗位要求，不能投递简历", "未知提示",
+            "今日沟通次数已达上限", "请先验证账号", "冲突", "已出现聊天", "已变继续沟通", "提示消失", "无反馈", "其他输入框"})
+    void postClickOnlyAnUnambiguousRefusalCanAdvanceTheQueue(String feedback) {
+        var second = secondCandidate();
+        var context = browser.getLiepinPage().context();
+        var first = context.newPage();
+        var next = mock(Page.class);
+        when(context.newPage()).thenReturn(first, next);
+        when(next.url()).thenReturn(second.getJobUrl());
+        when(next.locator(anyString())).thenReturn(button);
+        var alert = mock(Locator.class);
+        when(first.locator(contains("role=alert"))).thenReturn(alert);
+        var clicked = new java.util.concurrent.atomic.AtomicBoolean();
+        var receipt = contactReceipt(next);
+        doAnswer(call -> { if (clicked.getAndSet(true)) receipt.set(true); return null; }).when(button).click();
+        String denied = "学历不符合该岗位要求，不能发起沟通";
+        var samples = new java.util.concurrent.atomic.AtomicInteger();
+        when(alert.allInnerTexts()).thenAnswer(call -> !clicked.get() ? List.of() : switch (feedback) {
+            case "冲突" -> List.of(denied, "投递成功");
+            case "无反馈", "其他输入框" -> List.of();
+            case "已出现聊天", "已变继续沟通" -> List.of(denied);
+            case "提示消失" -> samples.incrementAndGet() == 1 ? List.of(denied) : List.of();
+            default -> List.of(feedback);
+        });
+        var chat = mock(Locator.class);
+        when(first.locator(contains("textarea.input-area"))).thenReturn(chat);
+        when(chat.count()).thenAnswer(call -> clicked.get() && "其他输入框".equals(feedback) ? 1 : 0);
+        when(chat.all()).thenAnswer(call -> clicked.get() && "已出现聊天".equals(feedback) ? List.of(chat) : List.of());
+        when(button.innerText()).thenAnswer(call -> clicked.get() && "已变继续沟通".equals(feedback) ? "继续沟通" : "聊一聊");
+        withQueue(() -> {
+            assertEquals(200, api.deliverSelectedAcrossPlatforms(twoJobs(second)).getStatusCode().value());
+            tasks.remove().run();
+            var items = batch().path("items");
+            boolean refused = denied.equals(feedback);
+            assertEquals(refused ? "REJECTED" : "UNCERTAIN", items.get(0).path("state").asText());
+            assertEquals(refused ? "EDUCATION" : "NONE", items.get(0).path("reason").asText());
+            assertEquals(refused ? "INITIATED" : "WAITING", items.get(1).path("state").asText());
+            assertEquals(refused, pool.pendingDelivery() == null);
+            assertEquals(refused ? 2 : 1, pool.getTodayDeliveredCount());
+            verify(pool, never()).markCandidateAction(row);
+            verify(pool, times(refused ? 1 : 0)).markCandidateAction(second);
+            verify(button, times(refused ? 2 : 1)).click();
+            assertFalse(config.getConfigValue("SELECTED_DELIVERY_BATCH").contains(feedback));
+        });
+    }
+
+    @Test void multipleContactButtonsNeverFallBackToTheFirstPosting() {
+        when(button.count()).thenReturn(2);
+        withQueue(() -> {
+            assertEquals(200, api.deliverSelectedAcrossPlatforms(selection).getStatusCode().value());
+            tasks.remove().run();
+            verify(button, never()).click();
+            assertNull(pool.pendingDelivery());
+            assertEquals(0, pool.getTodayDeliveredCount());
+            assertEquals("CHECKING", batch().at("/items/0/state").asText());
+            var ref = Map.<String, Object>of("batchId", row.getSelectedBatchId(), "version", pool.selectedBatch().version(), "confirmed", true);
+            assertEquals(200, api.endBatch(ref).getStatusCode().value());
+            assertEquals("ENDED", batch().at("/items/0/state").asText());
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"51job", "zhilian"})
+    void aBoundApplicationReceiptIsDistinctFromAContactClick(String platform) {
+        row.setPlatform(platform);
+        row.setJobUrl(platform.equals("51job") ? "https://jobs.51job.com/shanghai/123.html"
+                : "https://www.zhaopin.com/jobdetail/abc123.htm");
+        pool.attachDeliveryReviews(List.of(row), 70);
+        pool.beginSelection(List.of(row));
+        pool.checkSelectedItem(row);
+        var page = mock(Page.class);
+        var alert = mock(Locator.class);
+        when(page.locator(anyString())).thenReturn(button);
+        when(button.innerText()).thenReturn("申请职位");
+        when(page.locator(contains("role=alert"))).thenReturn(alert);
+        when(page.url()).thenReturn(row.getJobUrl());
+        var clicked = new java.util.concurrent.atomic.AtomicBoolean();
+        doAnswer(call -> { clicked.set(true); return null; }).when(button).click();
+        when(alert.allInnerTexts()).thenAnswer(call -> clicked.get() ? List.of("申请成功") : List.of());
+        assertTrue(DeliveryAttempt.clickSelected(pool, pool.createSafetyGuard(1), row, () -> false,
+                () -> true, page, button, () -> false));
+        assertTrue(clicked.get());
+        var current = batch().at("/items/0");
+        assertEquals("CONFIRMED", current.path("state").asText());
+        assertEquals("APPLICATION", current.path("reason").asText());
+        assertNull(pool.pendingDelivery());
+        assertEquals(1, pool.getTodayDeliveredCount());
+    }
+
+    @Test void corruptSelectionCannotReleaseTheHoldOrBeReportedAsAnEmptyQueue() {
+        pool.beginSelection(List.of(row));
+        var hold = pool.reserveDelivery("liepin", List.of(row));
+        String saved = config.getConfigValue(SelectedDeliveryQueue.KEY);
+        for (String invalid : List.of("{}", saved.replace("UNCERTAIN", "WAITING"),
+                saved.replace(hold.id(), UUID.randomUUID().toString()), saved.replaceFirst("\\{", "{\"version\":1,"))) {
+            config.writeConfig(SelectedDeliveryQueue.KEY, invalid);
+            assertThrows(RuntimeException.class, () -> pool.acknowledgeDelivery(hold.id()));
+            assertEquals(hold.id(), pool.pendingDelivery().id());
+            var status = scheduler.getStatusMap();
+            assertEquals(0, status.get("deliverySlots"));
+            assertNull(status.get("todayDeliveredCount"));
+            assertFalse(status.containsKey("actionUsage"));
+        }
+        config.writeConfig(SelectedDeliveryQueue.KEY, saved);
+        pool.acknowledgeDelivery(hold.id());
+        assertEquals(1, pool.getTodayDeliveredCount());
+        assertNull(pool.pendingDelivery());
+    }
+
+    @Test void reviewedUnknownCannotBePickedUpByALaterAutomaticRunOrAnotherBatch() {
+        var second = secondCandidate();
+        pool.beginSelection(List.of(row));
+        var hold = pool.reserveDelivery("liepin", List.of(row));
+        pool.acknowledgeDelivery(hold.id());
+        String reviewed = config.getConfigValue(SelectedDeliveryQueue.KEY);
+        for (var impossible : List.of("IMAGE", "TEXT", "APPLICATION", "ATTACHMENT_DECLINED")) {
+            config.writeConfig(SelectedDeliveryQueue.KEY, reviewed.replace("\"reason\":\"NONE\"", "\"reason\":\"" + impossible + "\""));
+            assertThrows(IllegalStateException.class, pool::selectedBatch);
+        }
+        config.writeConfig(SelectedDeliveryQueue.KEY, reviewed);
+        pool.beginSelection(List.of(second));
+        var restarted = new ResumeMatchService(mock(JobMatchCandidateMapper.class), config, null,
+                null, null, null, null, new ObjectMapper());
+        ReflectionTestUtils.setField(restarted, "accountRiskService", new AccountRiskService(config, null));
+        row.setSelectedBatchId(null);
+        assertTrue(restarted.protectedFromAutomaticDelivery(row.getId()));
+        assertTrue(restarted.protectedFromAutomaticDelivery(second.getId()));
+        assertFalse(restarted.protectedFromAutomaticDelivery(33L));
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> restarted.reserveDelivery("liepin", List.of(row)));
+        assertNull(restarted.pendingDelivery());
+        assertEquals(1, restarted.getTodayDeliveredCount());
+        restarted.skipSelected(second, SelectedDeliveryQueue.Reason.FILTERED);
+        restarted.beginSelection(List.of(row));
+        // 只有本人另开清单并完成本岗操作，才结束对原编号的自动防重。
+        var explicit = restarted.reserveDelivery("liepin", List.of(row));
+        restarted.finishDelivery(explicit.id());
+        assertFalse(restarted.protectedFromAutomaticDelivery(row.getId()));
+        assertEquals(2, restarted.getTodayDeliveredCount());
     }
 
     @Test void ambiguousClickIsChargedAndCannotBeRetriedAfterRestart() {

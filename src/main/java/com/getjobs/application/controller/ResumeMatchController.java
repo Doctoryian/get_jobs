@@ -5,6 +5,7 @@ import com.getjobs.application.service.CandidateView;
 import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.application.service.ScheduledDeliveryService;
+import com.getjobs.application.service.SelectedDeliveryQueue;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.dao.OptimisticLockingFailureException;
@@ -279,6 +280,44 @@ public class ResumeMatchController {
                     "data", res,
                     "message", "定向任务已受理 " + res.get("accepted") + " 个岗位，跳过 " + res.get("skipped") + " 个。请在原平台核实结果。"
             ));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
+    }
+
+    @PostMapping("/selected-batch/review")
+    public ResponseEntity<Map<String, Object>> reviewBatch(@RequestBody Map<String, Object> body) {
+        try {
+            var review = scheduledDeliveryService.reviewSelection(SelectedDeliveryQueue.Reference.parse(body));
+            return ResponseEntity.ok(Map.of("success", true, "data", review));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
+    }
+
+    @PostMapping("/selected-batch/resume")
+    public ResponseEntity<Map<String, Object>> resumeBatch(@RequestBody Map<String, Object> body) {
+        if (!Boolean.TRUE.equals(body.get("confirmed")) || !Boolean.TRUE.equals(body.get("sameAccount"))) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请核对原登录账号和本次剩余岗位"));
+        }
+        try {
+            var result = scheduledDeliveryService.resumeSelectedBatch(SelectedDeliveryQueue.Reference.parse(body),
+                    DeliverySelection.parse(body));
+            return ResponseEntity.ok(Map.of("success", true, "status", "accepted", "data", result,
+                    "message", "已受理剩余 " + result.get("accepted") + " 个岗位，未重试此前操作。"));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
+    }
+
+    @PostMapping("/selected-batch/end")
+    public ResponseEntity<Map<String, Object>> endBatch(@RequestBody Map<String, Object> body) {
+        if (!Boolean.TRUE.equals(body.get("confirmed"))) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请确认结束本批"));
+        }
+        try {
+            scheduledDeliveryService.endSelection(SelectedDeliveryQueue.Reference.parse(body));
+            return ResponseEntity.ok(Map.of("success", true, "message", "本批已结束，保留历史记录和已用额度。"));
         } catch (RuntimeException failure) {
             return taskError(failure);
         }

@@ -17,6 +17,14 @@ import java.util.Map;
 
 @Mapper
 public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEntity>, CandidateObservationQueries {
+    record BatchLabel(Long id, String platform, String jobName, String companyName) {}
+
+    @Select("""
+            <script>SELECT id, platform, job_name, company_name FROM gj_job_match_candidate
+            WHERE id IN <foreach item="id" collection="ids" open="(" separator="," close=")">#{id}</foreach>
+            </script>
+            """)
+    List<BatchLabel> batchLabels(@Param("ids") List<Long> ids);
 
     // 旧版曾在评分出错时用门槛分放行。只识别旧版的固定文案，不凭分数猜测，不改写原始记录。
     String LEGACY_FAILURE = """

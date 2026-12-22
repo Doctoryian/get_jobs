@@ -24,6 +24,7 @@ import { API_BASE } from '@/lib/api'
 import { bossDetailBlock, deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
 import { BossCapacity, BossLastRun, BossSignals, OperationUsage, bossBlock, type BossQuota, type BossReport } from './BossStatus'
 import DeliveryReviewDialog from './DeliveryReviewDialog'
+import { SelectedBatchLink } from './SelectedDeliveryPanel'
 import {
   actionLabel, candidateLink, canReviewCandidate, clearPoolPrompt, clearPoolReceipt, currentMinimum, deliveryRequest, isClosedCandidate, jdLabel,
   matchIssue, sameSelection, scoreLabel, unscoredLabels, type CandidateItem,
@@ -304,9 +305,12 @@ export default function ResumeMatchPanel({
   const previewBlock = deliveryBlock(schedule, 0) || bossBlock(boss?.quota, true, profile.previewReserve)
   const sharedBlock = deliveryBlock(schedule)
   const autoBlock = sharedBlock || !!boss?.debugging || bossBlock(boss?.quota)
+  const unfinished = schedule?.selectedBatch?.items.filter(item => item.state === 'WAITING' || item.state === 'CHECKING')
   const selectionBlock = selected.size ? deliveryBlock(schedule, selected.size) ||
+    (unfinished?.length ? '请先到候选池处理余项或结束上次定向任务' : '') ||
     (boss ? bossDetailBlock(selected.size, boss.quota) : '') : ''
-  const cannotClear = !!submitting || !!unknown || isDelivering || !schedule || schedule.busy || schedule.running || !!schedule.pendingDelivery
+  const cannotClear = !!submitting || !!unknown || isDelivering || !schedule || schedule.busy || schedule.running ||
+    !!schedule.pendingDelivery || !!unfinished?.some(item => item.platform === platform)
   const canDeliver = !busy && !autoBlock && !selectionBlock && !loadingCandidates && !stale && selected.size > 0
   const canConfirm = canDeliver && reviewing?.length === selection.length &&
     reviewing.every(item => sameSelection(item, selected.get(item.id)))
@@ -381,6 +385,9 @@ export default function ResumeMatchPanel({
         </div>
 
         {unknown && <p role="alert" className="text-sm text-destructive">{unknown}</p>}
+        <SelectedBatchLink status={schedule} platform={platform} />
+        {!!unfinished?.length && !schedule?.selectedBatch?.items.some(item => item.platform === platform) &&
+          <Link href="/candidates#selected-delivery" prefetch={false} className="text-sm text-primary underline">其他平台有未完成的定向任务，去核对</Link>}
         {!isDelivering && !schedule?.busy && schedule?.pendingDelivery
           ? <p role="alert" className="text-sm text-amber-800 dark:text-amber-300">
               上次操作结果待核实，已保留额度并暂停投递。<Link href="/candidates" prefetch={false} className="font-medium underline">到候选岗位核实</Link>

@@ -358,7 +358,7 @@ public class ResumeMatchService {
     }
 
     /** 只保留核对所需的本机候选编号，不把话术、联系方式或材料写入额度配置。 */
-    public record PendingDelivery(String id, String platform, List<Long> candidateIds, String startedAt) {}
+    public record PendingDelivery(String id, String platform, List<Long> candidateIds, String startedAt, String batchId) {}
     public record DeliveryReservation(String id, Map<String, String> before) {}
 
     private static boolean validDeliveryIds(String platform, List<Long> ids) {
@@ -378,6 +378,9 @@ public class ResumeMatchService {
             String id = root.path("id").textValue();
             String platform = root.path("platform").textValue();
             String started = root.path("startedAt").textValue();
+            String batchId = root.path("batchId").textValue();
+            if (root.hasNonNull("batchId") && (batchId == null || !java.util.UUID.fromString(batchId).toString().equals(batchId)))
+                throw new IllegalArgumentException();
             var values = root.path("candidateIds");
             if (id == null || !java.util.UUID.fromString(id).toString().equals(id) || !values.isArray() || values.size() > 5
                     || started == null || !started.matches("\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(:\\d{2})?")) {
@@ -389,7 +392,7 @@ public class ResumeMatchService {
                 if (!value.isIntegralNumber() || !value.canConvertToLong()) throw new IllegalArgumentException();
                 ids.add(value.longValue());
             }
-            if (validDeliveryIds(platform, ids)) return new PendingDelivery(id, platform, List.copyOf(ids), started);
+            if (validDeliveryIds(platform, ids)) return new PendingDelivery(id, platform, List.copyOf(ids), started, batchId);
         } catch (JsonProcessingException | IllegalArgumentException | java.time.DateTimeException invalid) {
             log.warn("待核实操作记录无法读取：{}", invalid.getClass().getSimpleName());
         }
@@ -435,6 +438,98 @@ public class ResumeMatchService {
         return reserve("boss", rows, true);
     }
 
+    private SelectedDeliveryQueue queue() {
+        return new SelectedDeliveryQueue(configService, objectMapper);
+    }
+
+    /** 自动投递先跳过受保护的本机编号；真正点击前仍在额度事务内再次核查。 */
+    public synchronized boolean protectedFromAutomaticDelivery(Long candidateId) {
+        var batch = queue().load();
+        return candidateId == null || batch != null && batch.protects(candidateId);
+    }
+
+    String deliveryAdvice(JobMatchCandidateEntity row) {
+        return queue().advice(row);
+    }
+
+    public synchronized void beginSelection(List<JobMatchCandidateEntity> rows) {
+        if (pendingDelivery() != null) throw new IllegalStateException("上次操作待核实");
+        queue().start(rows);
+    }
+
+    synchronized SelectedDeliveryQueue.Review reviewSelection(SelectedDeliveryQueue.Reference ref) {
+        var waiting = queue().require(ref).waiting();
+        var ids = waiting.stream().map(SelectedDeliveryQueue.Entry::candidateId).toList();
+        var current = new HashMap<Long, JobMatchCandidateEntity>();
+        for (var row : findCandidatesByIds(ids)) current.put(row.getId(), row);
+        var ready = new ArrayList<JobMatchCandidateEntity>();
+        var blocked = new ArrayList<Long>();
+        for (var item : waiting) {
+            var row = current.get(item.candidateId());
+            if (item.matches(row) && row.getDeliveryReview().blockedReason() == null
+                    && DeliverySelection.matchesTarget(row, row.getJobUrl())) ready.add(row);
+            else blocked.add(item.candidateId());
+        }
+        return new SelectedDeliveryQueue.Review(ref.batchId(), ref.version(), ready, blocked);
+    }
+
+    synchronized void resumeSelection(SelectedDeliveryQueue.Reference ref, List<JobMatchCandidateEntity> rows) {
+        if (pendingDelivery() != null) throw new IllegalStateException("上次操作待核实");
+        queue().resume(ref, rows);
+    }
+
+    synchronized void endSelection(SelectedDeliveryQueue.Reference ref) {
+        queue().end(ref);
+    }
+
+    synchronized SelectedDeliveryQueue.View selectedBatch() {
+        var batch = queue().load();
+        var pending = pendingDelivery();
+        if (pending != null && pending.batchId() != null && (batch == null || !pending.batchId().equals(batch.id())
+                || !pending.id().equals(batch.reservation()) || pending.candidateIds().size() != 1
+                || batch.items().stream().noneMatch(item -> item.state().pending() && item.platform().equals(pending.platform())
+                && item.candidateId() == pending.candidateIds().getFirst()))
+                || batch != null && batch.reservation() != null && (pending == null || pending.batchId() == null))
+            throw new IllegalStateException("待核实操作和定向任务记录不一致");
+        if (batch == null) return null;
+        var labels = new HashMap<Long, JobMatchCandidateMapper.BatchLabel>();
+        var ids = batch.items().stream().map(SelectedDeliveryQueue.Entry::candidateId).toList();
+        for (var label : candidateMapper.batchLabels(ids)) labels.put(label.id(), label);
+        var items = batch.items().stream().map(item -> {
+            var label = labels.get(item.candidateId());
+            boolean found = label != null && item.platform().equals(label.platform());
+            return new SelectedDeliveryQueue.Item(item.candidateId(), item.platform(), item.state(), item.reason(),
+                    found ? label.jobName() : null, found ? label.companyName() : null);
+        }).toList();
+        return new SelectedDeliveryQueue.View(batch.id(), batch.version(), batch.startedAt(), items);
+    }
+
+    public synchronized void checkSelectedItem(JobMatchCandidateEntity row) {
+        queue().checkpoint(row, SelectedDeliveryQueue.State.CHECKING, SelectedDeliveryQueue.Reason.NONE);
+    }
+
+    public synchronized void skipSelected(JobMatchCandidateEntity row, SelectedDeliveryQueue.Reason reason) {
+        if (!reason.refusal() && reason != SelectedDeliveryQueue.Reason.ALREADY
+                && reason != SelectedDeliveryQueue.Reason.CLOSED && reason != SelectedDeliveryQueue.Reason.FILTERED)
+            throw new IllegalArgumentException("缺少可核实的跳过原因");
+        queue().checkpoint(row, reason.refusal() ? SelectedDeliveryQueue.State.REJECTED
+                : SelectedDeliveryQueue.State.SKIPPED, reason);
+    }
+
+    public synchronized void noteSelectedSignal(JobMatchCandidateEntity row, SelectedDeliveryQueue.Reason reason) {
+        queue().signal(row, reason);
+    }
+
+    /** 入口已经尝试，明确拒绝也不回退额度，不算成功或已投。 */
+    public synchronized void finishRefused(String expectedId, SelectedDeliveryQueue.Reason reason) {
+        if (!reason.refusal()) throw new IllegalArgumentException("非明确的单岗拒绝");
+        completeDelivery(expectedId, SelectedDeliveryQueue.State.REJECTED, reason);
+    }
+
+    public synchronized boolean selectionSettled(List<JobMatchCandidateEntity> rows) {
+        return queue().settled(rows);
+    }
+
     /** 共享总数、操作分项、滚动时间窗和待核实标记在同一事务写入。持久化失败绝不点击。 */
     private DeliveryReservation reserve(String platform, List<JobMatchCandidateEntity> rows, boolean repeatChat) {
         if (platform == null || rows == null || rows.stream().anyMatch(row -> row == null || !platform.equals(row.getPlatform()))) {
@@ -452,7 +547,8 @@ public class ResumeMatchService {
         long timestamp = now.toInstant().toEpochMilli();
         var events = budget.events();
         String id = java.util.UUID.randomUUID().toString();
-        var pending = new PendingDelivery(id, platform, ids, now.toLocalDateTime().withNano(0).toString());
+        var pending = new PendingDelivery(id, platform, ids, now.toLocalDateTime().withNano(0).toString(),
+                rows.getFirst().getSelectedBatchId());
         String action = switch (platform) {
             case "boss" -> repeatChat ? "bossRepeat" : "bossFirst";
             case "liepin" -> "liepinChat";
@@ -462,15 +558,17 @@ public class ResumeMatchService {
         var updated = new LinkedHashMap<>(budget.actionUsage());
         updated.merge(action, ids.size(), Integer::sum);
         try {
-            Map<String, String> previous = Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used),
+            var previous = new LinkedHashMap<>(Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used),
                     KEY_ACTIONS, encodeActions(day, budget.actionUsage()),
-                    AccountRiskService.KEY_HOURLY_TIMESTAMPS, joinEvents(events), KEY_PENDING, "");
+                    AccountRiskService.KEY_HOURLY_TIMESTAMPS, joinEvents(events), KEY_PENDING, ""));
             for (int i = 0; i < ids.size(); i++) events.add(timestamp);
-            saveUsage(Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used + ids.size()),
+            var changes = new LinkedHashMap<>(Map.of(KEY_TODAY_DATE, day, KEY_TODAY_COUNT, String.valueOf(used + ids.size()),
                     KEY_ACTIONS, encodeActions(day, updated),
                     AccountRiskService.KEY_HOURLY_TIMESTAMPS, joinEvents(events),
                     KEY_PENDING, objectMapper.writeValueAsString(pending)));
-            return new DeliveryReservation(id, previous);
+            queue().reserve(rows, id, changes);
+            saveUsage(changes);
+            return new DeliveryReservation(id, Map.copyOf(previous));
         } catch (JsonProcessingException invalid) {
             throw new IllegalStateException("无法记录待核实操作", invalid);
         }
@@ -486,20 +584,36 @@ public class ResumeMatchService {
 
     /** 只有确认尚未调用点击时才可退回；已尝试但结果未知时保留占位，等待本人核实。 */
     public synchronized void cancelBeforeClick(DeliveryReservation reservation) {
-        requirePending(reservation.id());
-        saveUsage(reservation.before());
+        var pending = requirePending(reservation.id());
+        var changes = new LinkedHashMap<>(reservation.before());
+        // 只退回尚未调用点击的操作。用新版本的 WAITING 与额度、占位一次提交，不回写过时的 CHECKING。
+        changes.putAll(queue().complete(pending, SelectedDeliveryQueue.State.WAITING, SelectedDeliveryQueue.Reason.NONE));
+        saveUsage(changes);
     }
 
     public synchronized void finishDelivery(String expectedId) {
-        requirePending(expectedId);
-        saveUsage(Map.of(KEY_PENDING, ""));
+        completeDelivery(expectedId, SelectedDeliveryQueue.State.INITIATED, SelectedDeliveryQueue.Reason.NONE);
     }
 
-    private void requirePending(String id) {
+    synchronized void acknowledgeDelivery(String expectedId) {
+        completeDelivery(expectedId, SelectedDeliveryQueue.State.REVIEWED, SelectedDeliveryQueue.Reason.NONE);
+    }
+
+    private void completeDelivery(String expectedId, SelectedDeliveryQueue.State state, SelectedDeliveryQueue.Reason reason) {
+        var pending = requirePending(expectedId);
+        var changes = new LinkedHashMap<>(queue().complete(pending, state, reason));
+        if (state == SelectedDeliveryQueue.State.REJECTED && changes.isEmpty())
+            throw new IllegalStateException("定向任务记录缺失，保留占位");
+        changes.put(KEY_PENDING, "");
+        saveUsage(changes);
+    }
+
+    private PendingDelivery requirePending(String id) {
         var current = pendingDelivery();
         if (current == null || !current.id().equals(id)) {
             throw new OptimisticLockingFailureException("待核实操作已变化，请刷新后核对");
         }
+        return current;
     }
 
     public int countPendingMatchedCandidates() {
@@ -999,6 +1113,7 @@ public class ResumeMatchService {
                 平台：%s | 公司：%s | 岗位：%s | 薪资：%s | 城市：%s
                 岗位资料（可能仅含卡片信息，未提到的要求请标为待核实，不得推测）：%s
                 已有匹配亮点：%s
+                %s
 
                 请只输出一个合法 JSON 对象（不要 markdown 代码块）：
                 {
@@ -1015,7 +1130,8 @@ public class ResumeMatchService {
                 safeStr(entity.getSalary()),
                 safeStr(entity.getLocation()),
                 JobRelevanceFilter.sanitizeJdText(entity.getJdSummary(), JobRelevanceFilter.MAX_JD_LENGTH),
-                safeStr(entity.getMatchedEvidence())
+                safeStr(entity.getMatchedEvidence()),
+                safeStr(deliveryAdvice(entity))
         );
 
         String raw;
@@ -1630,12 +1746,27 @@ public class ResumeMatchService {
         if (pendingDelivery() != null) {
             throw new IllegalStateException("有岗位正在操作或待核实，请先核对再清空候选记录");
         }
+        var batch = queue().load();
+        if (batch != null && batch.items().stream().filter(item -> item.state().unfinished())
+                .anyMatch(item -> platform == null || platform.isBlank()
+                || "all".equalsIgnoreCase(platform) || item.platform().equalsIgnoreCase(platform.trim()))) {
+            throw new IllegalStateException("请先继续或结束未完成的定向任务，再清空候选记录");
+        }
         LambdaQueryWrapper<JobMatchCandidateEntity> q = new LambdaQueryWrapper<>();
         if (platform != null && !platform.isBlank() && !"all".equalsIgnoreCase(platform)) {
             q.eq(JobMatchCandidateEntity::getPlatform, platform.trim().toLowerCase(Locale.ROOT));
         }
         JobMatchCandidateMapper.filterClearable(q);
         int deleted = candidateMapper.delete(q);
+        if (deleted > 0 && batch != null && !batch.reviewedIds().isEmpty()) {
+            var ids = List.copyOf(batch.reviewedIds());
+            var remaining = new HashSet<Long>();
+            for (int i = 0; i < ids.size(); i += 300) {
+                var chunk = ids.subList(i, Math.min(i + 300, ids.size()));
+                for (var label : candidateMapper.batchLabels(chunk)) remaining.add(label.id());
+            }
+            queue().retainReviewed(batch, remaining);
+        }
         candidateMapper.removeClearedObservations();
         candidateMapper.removeClearedCare();
         invalidateDeliveredCache();

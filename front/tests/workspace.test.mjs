@@ -3,7 +3,7 @@ import test from 'node:test'
 import { actionPreview, bossDetailBlock, deliveryBlock, isDeliveryStatus, scheduleIssue, sameSchedule, taskReply } from '../lib/delivery-status.ts'
 import { applicationWorklist, nextApplicationWorklistGroup } from '../lib/application-worklist.ts'
 import {
-  applyPreferences, readPreferences, parseMinutes, verifiedBenefits, clearPoolPrompt, clearPoolReceipt, candidateLink, canReviewCandidate, canSelectCandidate, deliveryRequest, jdLabel, matchIssue, sameSelection, scoreLabel, transferCandidate,
+  applyPreferences, readPreferences, parseMinutes, verifiedBenefits, clearPoolPrompt, clearPoolReceipt, candidateLink, canReviewCandidate, canSelectCandidate, deliveryRequest, jdLabel, matchIssue, sameSelection, scoreLabel, transferCandidate, recoveryReview,
 } from '../lib/candidate-pool.ts'
 import { archiveSameCompanyRoleSiblings, indexCrossSourceApplications, indexRejectedCompanyRoles, roleFamily } from '../lib/cross-source.ts'
 import {
@@ -100,6 +100,41 @@ test('缺失或矛盾的额度、待核实岗位及状态字段不能冒充可�
     { pendingDelivery: pending }, { lastRunAt: {} }, { ...held, pendingDelivery: { ...pending, candidateIds: [1, 1] } }]) {
     assert.equal(isDeliveryStatus({ ...status, ...patch }), false, JSON.stringify(patch))
   }
+})
+
+test('定向清单只允许同一批次、原平台、原顺序的未开始岗位进入确认', () => {
+  const current = { id: '00000000-0000-4000-8000-000000000001', version: 5, startedAt: '2026-12-20T10:02',
+    items: [1, 2, 3, 4].map(candidateId => ({ candidateId, platform: 'liepin', reason: 'NONE',
+      state: candidateId === 1 ? 'REVIEWED' : 'WAITING' })) }
+  const status = { busy: false, running: false, todayDeliveredCount: 1, dailyLimit: 5,
+    deliverySlots: 4, previewBlockedReason: null, deliveryBlockedReason: null, selectedBatch: current }
+  assert.equal(isDeliveryStatus(status), true)
+  for (const patch of [{ id: '' }, { version: 1.5 }, { items: [] }, { items: [current.items[0], current.items[0]] },
+    ...['REPLAY', 'UNCERTAIN', 'TEXT_UNCERTAIN', 'REJECTED'].map(state => ({ items: [{ ...current.items[0], state }] }))]) {
+    assert.equal(isDeliveryStatus({ ...status, selectedBatch: { ...current, ...patch } }), false)
+  }
+  const pending = { id: 'hold', startedAt: current.startedAt, batchId: current.id, platform: 'liepin', candidateIds: [1] }
+  const held = { ...status, deliverySlots: 0, pendingDelivery: pending, selectedBatch: { ...current, items: [
+    { ...current.items[0], state: 'UNCERTAIN' }, ...current.items.slice(1)] } }
+  assert.equal(isDeliveryStatus(held), true)
+  assert.equal(isDeliveryStatus({ ...held, pendingDelivery: { ...pending, candidateIds: [3] } }), false)
+  const row = id => ({ id, platform: 'liepin', jobUrl: `https://www.liepin.com/job/${id}.shtml`,
+    decision: 'MATCH', delivered: 0, score: 92, deliveryReview: { revision: 'a'.repeat(64) } })
+  const review = { batchId: current.id, version: 5, items: [row(2), row(4)], blockedIds: [3] }
+  assert.deepEqual(recoveryReview(current, review, 70), review)
+  const interrupted = { ...current, items: current.items.map(item =>
+    item.candidateId === 2 ? { ...item, state: 'CHECKING' } : item) }
+  assert.equal(isDeliveryStatus({ ...status, selectedBatch: interrupted }), true)
+  assert.equal(recoveryReview(interrupted, review, 70), null)
+  const unstarted = { ...review, items: [row(4)] }
+  assert.deepEqual(recoveryReview(interrupted, unstarted, 70), unstarted)
+  for (const patch of [{ batchId: 'other' }, { version: 4 }, { blockedIds: [] }, { blockedIds: [3, 3] },
+    { items: [row(1), row(4)] }, { items: [row(4), row(2)] }, { items: [row(2), row(2)] },
+    { items: [{ ...row(2), delivered: 1 }, row(4)] }, { items: [row(2), { ...row(4), platform: 'boss' }] },
+    { items: [{ ...row(2), deliveryReview: {} }, row(4)] }]) {
+    assert.equal(recoveryReview(current, { ...review, ...patch }, 70), null)
+  }
+  assert.equal(recoveryReview(current, review, 93), null)
 })
 
 test('沟通和申请分项与共享余量、BOSS 详情独立核对，不把未知的首聊当成投简历', () => {

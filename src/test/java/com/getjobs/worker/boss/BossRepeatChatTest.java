@@ -65,8 +65,12 @@ class BossRepeatChatTest {
         var detail = mock(Page.class);
         var entry = mock(Locator.class);
         var confirm = mock(Locator.class);
+        var signal = mock(JSHandle.class);
         var stopped = new java.util.concurrent.atomic.AtomicBoolean();
         when(detail.url()).thenReturn("https://www.zhipin.com/job_detail/fixture.html");
+        when(detail.isClosed()).thenReturn(false);
+        when(detail.evaluateHandle(anyString(), any())).thenReturn(signal);
+        when(signal.evaluate(anyString())).thenReturn("clear");
         when(detail.locator(BossChatNavigator.GREET_CONFIRM)).thenReturn(confirm);
         when(confirm.count()).thenReturn(1);
         when(confirm.isVisible()).thenReturn(true);

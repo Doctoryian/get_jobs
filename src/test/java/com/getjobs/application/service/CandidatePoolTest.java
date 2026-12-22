@@ -987,6 +987,13 @@ class CandidatePoolTest {
 
     @Test
     void fiveHttpEntrypointsRequireFreshCompleteReviewsBeforeStartingAnyWorker() throws Exception {
+        var settings = (ConfigService) ReflectionTestUtils.getField(service, "configService");
+        var queue = new java.util.concurrent.atomic.AtomicReference<String>();
+        when(settings.getConfigValue(SelectedDeliveryQueue.KEY)).thenAnswer(inv -> queue.get());
+        when(settings.updateConfig(eq(SelectedDeliveryQueue.KEY), anyString())).thenAnswer(inv -> {
+            queue.set(inv.getArgument(1));
+            return true;
+        });
         var browser = mock(com.getjobs.worker.manager.PlaywrightManager.class);
         when(browser.isLoggedIn(anyString())).thenReturn(true);
         var boss = mock(com.getjobs.worker.service.BossJobService.class);
@@ -1047,6 +1054,7 @@ class CandidatePoolTest {
                         .andExpect(status().isOk()).andExpect(jsonPath("$.success").value(true));
             }
             async.verify(() -> java.util.concurrent.CompletableFuture.runAsync(any(Runnable.class)), times(1));
+            assertEquals("WAITING", json.readTree(queue.get()).at("/items/0/state").asText());
             for (var worker : List.of(boss, liepin, jobs, zhilian)) {
                 verify(worker, times(1)).startAsync(eq(false), isNull(), anyList(), any());
             }
@@ -1622,6 +1630,87 @@ class CandidatePoolTest {
                 .andExpect(status().isBadRequest()).andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.message").value("AI 诊断请求失败，已保留原稿。请检查模型配置后重试。"));
         assertEquals("手写稿", mapper.selectById(row.getId()).getGreetingDraft());
+    }
+
+    @Test void clearingCandidatesOnlyRemovesReviewedProtectionForActuallyDeletedRows() {
+        var config = (ConfigService) ReflectionTestUtils.getField(service, "configService");
+        var values = new java.util.HashMap<String, String>();
+        when(config.getConfigValue(SelectedDeliveryQueue.KEY)).thenAnswer(inv -> values.get(SelectedDeliveryQueue.KEY));
+        when(config.updateConfig(eq(SelectedDeliveryQueue.KEY), anyString())).thenAnswer(inv -> {
+            values.put(SelectedDeliveryQueue.KEY, inv.getArgument(1));
+            return true;
+        });
+        var queue = new SelectedDeliveryQueue(config, new ObjectMapper());
+        var first = service.recordCandidate(job("liepin", "深圳", "https://www.liepin.com/job/111.shtml"));
+        var second = service.recordCandidate(job("51job", "上海", "https://jobs.51job.com/shanghai/123.html"));
+        for (var item : List.of(first, second)) {
+            service.attachDeliveryReviews(List.of(item), 70);
+            service.beginSelection(List.of(item));
+            String hold = java.util.UUID.randomUUID().toString();
+            queue.reserve(List.of(item), hold, values);
+            var pending = new ResumeMatchService.PendingDelivery(hold, item.getPlatform(), List.of(item.getId()),
+                    "2026-01-01T10:00", item.getSelectedBatchId());
+            values.putAll(queue.complete(pending, SelectedDeliveryQueue.State.REVIEWED, SelectedDeliveryQueue.Reason.NONE));
+        }
+        assertEquals(java.util.Set.of(first.getId(), second.getId()), queue.load().reviewedIds());
+        assertEquals(1, service.clearCandidates("liepin"));
+        assertEquals(java.util.Set.of(second.getId()), queue.load().reviewedIds());
+        assertTrue(service.protectedFromAutomaticDelivery(second.getId()));
+        assertEquals(1, service.clearCandidates("all"));
+        assertTrue(queue.load().reviewedIds().isEmpty());
+    }
+
+    @Test
+    void refusalGuidanceIsLocalBoundedAndScopedToPlatformAndJobFamily() throws Exception {
+        var ai = mock(AiService.class);
+        when(ai.sendRequest(anyString())).thenReturn(
+                "{\"greetingDraft\":\"合成草稿\",\"missingSkills\":\"SQL\",\"interviewTips\":\"准备项目\"}");
+        var match = withAi(ai);
+        var config = (ConfigService) ReflectionTestUtils.getField(match, "configService");
+        var saved = new java.util.concurrent.atomic.AtomicReference<String>();
+        when(config.getConfigValue(SelectedDeliveryQueue.KEY)).thenAnswer(inv -> saved.get());
+        when(config.updateConfig(eq(SelectedDeliveryQueue.KEY), anyString())).thenAnswer(inv -> {
+            saved.set(inv.getArgument(1));
+            return true;
+        });
+        var original = job("liepin", "合成城市", "https://www.liepin.com/job/111.shtml");
+        original.setCompanyName("拒绝历史公司不得外发");
+        var old = match.recordCandidate(original);
+        match.attachDeliveryReviews(List.of(old), 80);
+        match.beginSelection(List.of(old));
+        match.skipSelected(old, SelectedDeliveryQueue.Reason.EXPERIENCE);
+        assertEquals(original.getCompanyName(), match.selectedBatch().items().getFirst().companyName());
+        assertEquals(original.getJobName(), match.selectedBatch().items().getFirst().jobName());
+        assertFalse(saved.get().contains(original.getCompanyName()));
+        assertFalse(saved.get().contains(original.getJobName()));
+        var next = match.recordCandidate(job("liepin", "新城市", "https://www.liepin.com/job/222.shtml"));
+        match.attachDeliveryReviews(List.of(next), 80);
+        match.beginSelection(List.of(next));
+        verifyNoInteractions(ai);
+        var queue = new SelectedDeliveryQueue(config, new ObjectMapper());
+        assertTrue(queue.advice(next).contains("工作经历"));
+        var unrelated = job("liepin", "合成城市", null);
+        unrelated.setJobName("人力资源总监");
+        assertNull(queue.advice(unrelated));
+        assertNull(queue.advice(job("boss", "合成城市", null)));
+        match.generateCandidateInsights(next.getId(), "");
+        var prompt = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(ai).sendRequest(prompt.capture());
+        assertTrue(prompt.getValue().contains("核对方向：工作经历"));
+        assertFalse(prompt.getValue().contains(original.getCompanyName()));
+        assertEquals(88, mapper.selectById(next.getId()).getScore());
+        var json = new ObjectMapper();
+        var record = json.readTree(saved.get());
+        ((com.fasterxml.jackson.databind.node.ObjectNode) record.at("/hints/0"))
+                .put("day", java.time.LocalDate.now().minusDays(30).toString());
+        saved.set(record.toString());
+        assertNull(queue.advice(next));
+        saved.set("{损坏的队列");
+        var stored = match.findCandidateById(next.getId());
+        var edited = match.updateCandidateGreeting(next.getId(), "本人核实后的草稿", stored.getGreetingDraft());
+        assertEquals("本人核实后的草稿", edited.getGreetingDraft());
+        assertEquals("本人核实后的草稿", mapper.selectById(next.getId()).getGreetingDraft());
+        assertThrows(IllegalStateException.class, () -> match.protectedFromAutomaticDelivery(next.getId()));
     }
 
     @Test

@@ -7,6 +7,7 @@ import { Card } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { analysisFilters, analysisQuery, analysisStatuses, filterIssue, type AnalysisFilters, type AnalysisPlatform, type AnalysisStats } from '@/lib/delivery-analytics'
 import PageHeader from '../PageHeader'
+import { AnalysisBatchLink } from '../SelectedDeliveryPanel'
 import DeliveryCharts from './DeliveryCharts'
 import JobList from './JobList'
 import { exportAnalysis, getPage, getStats, type JobPage, type Selection } from './load'
@@ -134,6 +135,7 @@ export default function PlatformAnalytics({ platform, showHeader }: { platform: 
   return <section className={styles.dashboard} aria-label="投递分析">
     {showHeader && <PageHeader icon={<ChartNoAxesCombined size={25} />} title={titles[platform]}
       subtitle="分析本机收录的岗位，按状态、薪资和招聘要求查看明细。" />}
+    <AnalysisBatchLink platform={platform} refreshKey={scope} />
     <Filters scope={scope} apply={apply} exportRows={exportRows} canExport={!!list.data?.total && !inconsistent}
       exporting={exporting} feedback={feedback} />
     {inconsistent && <p role="alert" className={styles.error}>记录已变化，统计与列表数量不同，请刷新后再导出。</p>}

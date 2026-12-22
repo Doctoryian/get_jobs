@@ -1,7 +1,12 @@
 package com.getjobs.worker.common;
 
 import com.getjobs.application.entity.JobMatchCandidateEntity;
+import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.ResumeMatchService;
+import com.getjobs.application.service.SelectedDeliveryQueue.Reason;
+import com.getjobs.worker.utils.PlaywrightUtil;
+import com.microsoft.playwright.Locator;
+import com.microsoft.playwright.Page;
 import lombok.extern.slf4j.Slf4j;
 
 import java.util.List;
@@ -13,6 +18,68 @@ import java.util.function.Supplier;
 @Slf4j
 public final class DeliveryAttempt {
     private DeliveryAttempt() {}
+
+    /** 猎聘、前程无忧、智联的单岗入口。无回执、反馈相互冲突或归属不明均保留占位。 */
+    public static boolean clickSelected(ResumeMatchService pool, DeliverySafetyGuard guard, JobMatchCandidateEntity row,
+                                        BooleanSupplier stopped, BooleanSupplier ready, Page page, Locator button,
+                                        BooleanSupplier pageBlocked) {
+        var platform = row.getPlatform();
+        var rows = List.of(row);
+        if (row.getSelectedBatchId() == null) {
+            boolean clicked = click(pool, guard, platform, rows, stopped, ready, button::click);
+            if (clicked && !guard.isTripped()) PlaywrightUtil.sleep(2);
+            return clicked;
+        }
+        if (button.count() != 1 || !button.isVisible()) {
+            guard.tripForHumanTakeover(platform, "未找到唯一的本岗操作入口，未点击，请核对岗位", null);
+            return false;
+        }
+        String entry = button.innerText().strip();
+        boolean expectedEntry = "liepin".equals(platform) ? List.of("聊一聊", "立即沟通").contains(entry)
+                : List.of("申请职位", "立即投递", "投递简历").contains(entry);
+        return perform(pool, guard, platform, rows, stopped, () -> expectedEntry && ready.getAsBoolean()
+                && DeliverySelection.matchesTarget(row, page.url())
+                && PlatformFeedback.inspect(page, platform) == PlatformFeedback.Signal.CLEAR
+                && PlatformFeedback.unchangedEntry(page, button, entry), () -> {
+            var popup = new java.util.concurrent.atomic.AtomicBoolean();
+            Consumer<Page> opened = ignored -> popup.set(true);
+            page.onPopup(opened);
+            try {
+                button.click();
+                if (popup.get() || !DeliverySelection.matchesTarget(row, page.url())) return null;
+                var latest = PlatformFeedback.inspect(page, platform);
+                var signal = latest;
+                boolean clean = PlatformFeedback.unchangedEntry(page, button, entry);
+                int repeated = 1;
+                // 保留原有两秒观察时间，期间也采样短暂出现的提示，不补点按钮。
+                for (int i = 0; i < 5; i++) {
+                    if (stopped.getAsBoolean() || Thread.currentThread().isInterrupted() || page.isClosed()) return null;
+                    page.waitForTimeout(400);
+                    if (popup.get() || page.isClosed() || !DeliverySelection.matchesTarget(row, page.url())) return null;
+                    var sample = PlatformFeedback.inspect(page, platform);
+                    repeated = sample == latest ? repeated + 1 : 1;
+                    latest = sample;
+                    signal = PlatformFeedback.merge(signal, sample);
+                    clean = clean && PlatformFeedback.unchangedEntry(page, button, entry);
+                }
+                if (pageBlocked.getAsBoolean() || popup.get() || !DeliverySelection.matchesTarget(row, page.url())
+                        || guard.isTripped() || stopped.getAsBoolean()) return null;
+                if (signal.explicitRefusal() && clean && signal == latest && repeated >= 2)
+                    throw new PlatformFeedback.Refused(signal);
+                if (signal == PlatformFeedback.Signal.APPLICATION) {
+                    pool.noteSelectedSignal(row, Reason.APPLICATION);
+                } else if (signal != PlatformFeedback.Signal.CONTACT) {
+                    String reason = signal == PlatformFeedback.Signal.CLEAR
+                            ? "点击后未见本岗回执，请在原平台核实" : signal.pauseMessage();
+                    guard.tripForHumanTakeover(platform, reason + "，额度已保留", null);
+                    return null;
+                }
+                return Boolean.TRUE;
+            } finally {
+                page.offPopup(opened);
+            }
+        }, false, ignored -> {});
+    }
 
     public static boolean click(ResumeMatchService pool, DeliverySafetyGuard guard, String platform,
                                 List<JobMatchCandidateEntity> rows, BooleanSupplier stopped,
@@ -62,7 +129,17 @@ public final class DeliveryAttempt {
                 return false;
             }
             attempted = true;
-            T result = action.get();
+            T result;
+            try {
+                result = action.get();
+            } catch (PlatformFeedback.Refused refusal) {
+                if (rows.size() != 1 || rows.getFirst().getSelectedBatchId() == null
+                        || stopped.getAsBoolean() || guard.isTripped() || Thread.currentThread().isInterrupted())
+                    throw refusal;
+                guard.recordDeliverySuccess(); // 同步本轮已用额度，不写入操作成功标记。
+                pool.finishRefused(reservation.id(), refusal.reason);
+                return false;
+            }
             if (result == null) {
                 guard.tripForHumanTakeover(platform, "沟通入口已尝试，后续发送未确认，额度已保留，请在原平台核实", null);
                 return false;

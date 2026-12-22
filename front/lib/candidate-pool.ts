@@ -1,4 +1,5 @@
 import { reviewedSource } from './resume-identity.ts'
+import type { SelectedBatch } from './delivery-status'
 import {
   addJobs, bossPostingId, createJob, extractJobFields, JD_SOURCES, normalizeLink, TRACE_KINDS,
   type DeliveryTrace, type Platform, type Workspace,
@@ -194,6 +195,34 @@ export function canReviewCandidate(item: CandidateItem, minimum: number | null) 
   return canSelectCandidate(item, minimum) && Number.isSafeInteger(item.id) && item.id > 0 &&
     !review?.blockedReason && /^[a-f0-9]{64}$/.test(review?.revision ?? '') &&
     (item.platform !== 'boss' || !!review?.message?.trim())
+}
+
+export interface RecoveryReview {
+  batchId: string
+  version: number
+  items: CandidateItem[]
+  blockedIds: number[]
+}
+
+// 只接受对当前未开始清单的完整划分，不让旧响应、漏项、重复或跨平台的候选混入确认。
+export function recoveryReview(batch: SelectedBatch, data: unknown, minimum: number | null): RecoveryReview | null {
+  const review = data as RecoveryReview | null
+  if (!review || review.batchId !== batch.id || review.version !== batch.version ||
+    !Array.isArray(review.items) || !Array.isArray(review.blockedIds)) return null
+  const waiting = batch.items.filter(item => item.state === 'WAITING')
+  const blocked = new Set(review.blockedIds)
+  if (blocked.size !== review.blockedIds.length || waiting.length !== blocked.size + review.items.length) return null
+  let index = 0
+  for (const entry of waiting) {
+    if (blocked.delete(entry.candidateId)) continue
+    const row = review.items[index++]
+    if (!row || row.id !== entry.candidateId || row.platform !== entry.platform ||
+      [row.jobUrl, row.companyName, row.jobName, row.greetingDraft, row.jdSummary, row.location, row.salary,
+        row.resumeLabel, row.resumeVersionId, row.deliveryReview?.message, row.deliveryReview?.repeatMessage,
+        row.deliveryReview?.imageName].some(value => value != null && typeof value !== 'string') ||
+      !canReviewCandidate(row, minimum)) return null
+  }
+  return blocked.size === 0 && index === review.items.length ? review : null
 }
 
 export function sameSelection(item: CandidateItem, selected?: CandidateItem) {

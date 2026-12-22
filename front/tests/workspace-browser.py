@@ -138,6 +138,10 @@ def local_route(context, origin, calls, blocked):
                 route.fulfill(status=200, content_type="text/event-stream", body="event: connected\ndata: {}\n\n")
             elif (settings or platform in platform_options) and parts.path in strategy and not parts.query:
                 route.fulfill(json=strategy[parts.path])
+            elif (view.path in {f"/{name}/analysis" for name in platform_options}
+                  and parts.path == "/api/match/schedule" and not parts.query):
+                # 直达分析页仅增加最近定向任务的本机只读状态，不允许其它策略或任何写请求。
+                route.fulfill(json=strategy[parts.path])
             elif (settings or view.path in ("/ai-config", "/boss")) and parts.path == "/api/risk/status" and not parts.query:
                 route.fulfill(json={"success": True, "data": {"healthLevel": "healthy", "todayDelivered": 0,
                                                               "dailyLimit": 15, "remainingCardClicks": 33, "remainingDeliveries": 12}})
@@ -753,6 +757,7 @@ def legacy_routes(browser, origin):
             context.on("page", lambda tab, errors=page_errors: tab.on("pageerror", lambda error: errors.append(str(error))))
             page = context.new_page()
             for path, title in routes.items():
+                previous_reads = len(calls)
                 if path == "/":
                     response = page.goto(origin + path)
                 else:
@@ -787,6 +792,8 @@ def legacy_routes(browser, origin):
                     expect(page.get_by_text("本轮运行 AI 请求", exact=True).locator("..")).to_contain_text("37")
                 if path.endswith("/analysis"):
                     expect(page.locator("canvas").first).to_be_visible()
+                    assert calls[previous_reads:].count(("GET", "/api/match/schedule")) == 1
+                    expect(page.get_by_text("未能读取定向任务", exact=False)).to_have_count(0)
                 if path == "/liepin":
                     legacy_city_keyboard(page)
                     tab(page, "投递分析")

@@ -1,3 +1,27 @@
+const reasonsByStage = {
+  WAITING: ['NONE'], CHECKING: ['NONE'], UNCERTAIN: ['NONE', 'APPLICATION'],
+  TEXT_UNCERTAIN: ['TEXT', 'IMAGE', 'ATTACHMENT_DECLINED'],
+  REVIEWED: ['NONE', 'TEXT', 'IMAGE', 'ATTACHMENT_DECLINED', 'APPLICATION'],
+  INITIATED: ['NONE', 'TEXT'], CONFIRMED: ['IMAGE', 'APPLICATION'], PARTIAL: ['ATTACHMENT_DECLINED'],
+  SKIPPED: ['ALREADY', 'CLOSED', 'FILTERED'], REJECTED: ['EXPERIENCE', 'EDUCATION', 'QUALIFICATION'], ENDED: ['NONE'],
+} as const
+
+export interface BatchItem {
+  candidateId: number
+  platform: 'boss' | 'liepin' | '51job' | 'zhilian'
+  state: keyof typeof reasonsByStage
+  reason: (typeof reasonsByStage)[keyof typeof reasonsByStage][number]
+  companyName?: string | null
+  jobName?: string | null
+}
+
+export interface SelectedBatch {
+  id: string
+  version: number
+  startedAt: string
+  items: BatchItem[]
+}
+
 export interface DeliveryStatus {
   busy: boolean
   running: boolean
@@ -7,7 +31,8 @@ export interface DeliveryStatus {
   actionUsage?: { bossFirst: number; bossRepeat: number; liepinChat: number; application: number; unclassified: number }
   deliveryBlockedReason: string | null
   previewBlockedReason: string | null
-  pendingDelivery?: { id: string; platform: string; candidateIds: number[]; startedAt: string } | null
+  pendingDelivery?: { id: string; platform: string; candidateIds: number[]; startedAt: string; batchId?: string | null } | null
+  selectedBatch?: SelectedBatch | null
   activeQueueLabel?: string
   todayDeliveredCount: number | null
   dailyLimit: number
@@ -15,6 +40,32 @@ export interface DeliveryStatus {
   lastSummary?: string
   scheduleError?: string | null
   scheduleRevision?: string | null
+}
+
+function validBatch(batch: SelectedBatch | null | undefined, hold: DeliveryStatus['pendingDelivery']) {
+  if (batch == null) return hold?.batchId == null
+  if (typeof batch.id !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(batch.id) ||
+    !Number.isSafeInteger(batch.version) || batch.version < 1 || typeof batch.startedAt !== 'string' ||
+    !/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?$/.test(batch.startedAt) ||
+    !Array.isArray(batch.items) || batch.items.length < 1 || batch.items.length > 300) return false
+  const ids = new Set<number>()
+  let pending = 0
+  for (const item of batch.items) {
+    if (!item || !Number.isSafeInteger(item.candidateId) || item.candidateId < 1 || ids.has(item.candidateId) ||
+      !['boss', 'liepin', '51job', 'zhilian'].includes(item.platform) ||
+      [item.jobName, item.companyName].some(v => v != null && typeof v !== 'string') ||
+      typeof item.state !== 'string' || !Object.hasOwn(reasonsByStage, item.state) ||
+      !(reasonsByStage[item.state] as readonly string[]).includes(item.reason) ||
+      (['IMAGE', 'TEXT', 'ATTACHMENT_DECLINED'].includes(item.reason) && item.platform !== 'boss') ||
+      (item.reason === 'APPLICATION' && !['51job', 'zhilian'].includes(item.platform))) return false
+    ids.add(item.candidateId)
+    if (item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN') {
+      if (!hold || hold.batchId !== batch.id || hold.platform !== item.platform || !Array.isArray(hold.candidateIds) ||
+        hold.candidateIds.length !== 1 || hold.candidateIds[0] !== item.candidateId) return false
+      pending++
+    }
+  }
+  return pending === (hold?.batchId == null ? 0 : 1)
 }
 
 export function isDeliveryStatus(data: unknown): data is DeliveryStatus {
@@ -38,6 +89,7 @@ export function isDeliveryStatus(data: unknown): data is DeliveryStatus {
     if (counts.some(n => !Number.isSafeInteger(n) || n < 0) || counts.reduce((sum, n) => sum + n, 0) !== state.todayDeliveredCount) return false
   }
   const p = state.pendingDelivery
+  if (!validBatch(state.selectedBatch, p)) return false
   return p == null || (state.deliverySlots === 0 && typeof p.id === 'string' && !!p.id.trim() && typeof p.startedAt === 'string' &&
     /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(p.startedAt) &&
     ['boss', 'liepin', '51job', 'zhilian'].includes(p.platform) && Array.isArray(p.candidateIds) &&

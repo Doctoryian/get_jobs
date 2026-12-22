@@ -1,0 +1,235 @@
+'use client'
+
+import { useEffect, useRef, useState } from 'react'
+import Link from 'next/link'
+import { ArrowRight, ClipboardList, ShieldAlert } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { API_BASE } from '@/lib/api'
+import { recoveryReview, type CandidateItem, type RecoveryReview } from '@/lib/candidate-pool'
+import { isDeliveryStatus, type BatchItem, type DeliveryStatus, type SelectedBatch } from '@/lib/delivery-status'
+import { SOURCES, type Platform } from '@/lib/workspace'
+import DeliveryReviewDialog from './DeliveryReviewDialog'
+
+const refusals = {
+  EXPERIENCE: '工作经历不符 · 核对任职时间、职责和年限',
+  EDUCATION: '学历不符 · 核对学历和专业要求',
+  QUALIFICATION: '资质不符 · 核对必要证书和任职资格',
+} as const
+
+function stage(item: BatchItem, busy: boolean) {
+  switch (item.state) {
+    case 'WAITING': return '未开始'
+    case 'CHECKING': return busy ? '正在核对' : '核对中断 · 未发起，不自动重试'
+    case 'UNCERTAIN': return busy ? '正在操作' : '结果待核实 · 勿重复提交'
+    case 'TEXT_UNCERTAIN': return busy ? '文字已点击 · 核对后续结果' : '文字已点击 · 后续结果待核实'
+    case 'REVIEWED': return '已人工核实 · 不重试'
+    case 'INITIATED': return item.reason === 'TEXT' ? '已点击文字发送 · 未确认收件' :
+      item.platform === 'liepin' || item.platform === 'boss' ? '已发起沟通 · 未确认收件' : '已点击申请 · 未确认收件'
+    case 'CONFIRMED': return item.reason === 'IMAGE' ? '已在本次会话确认图片' : '平台提示申请成功'
+    case 'PARTIAL': return '已看到本次文字 · 对方不接收图片简历'
+    case 'SKIPPED': return item.reason === 'CLOSED' ? '已关闭' : item.reason === 'ALREADY' ? '已有操作' : '已按规则过滤'
+    case 'REJECTED': return item.reason in refusals ? refusals[item.reason as keyof typeof refusals] : '平台明确拒绝'
+    case 'ENDED': return '已结束 · 未操作'
+  }
+}
+
+function label(item: BatchItem) {
+  return [item.companyName, item.jobName].filter(Boolean).join(' · ') || `岗位 #${item.candidateId}`
+}
+
+function tally(items: BatchItem[]) {
+  const count = (...states: BatchItem['state'][]) => items.filter(item => states.includes(item.state)).length
+  const waiting = count('WAITING')
+  const skipped = count('REJECTED', 'SKIPPED')
+  const initiated = count('INITIATED', 'PARTIAL', 'CONFIRMED')
+  const images = items.filter(item => item.state === 'CONFIRMED' && item.reason === 'IMAGE').length
+  const applications = items.filter(item => item.state === 'CONFIRMED' && item.reason === 'APPLICATION').length
+  const reviewed = count('REVIEWED')
+  const pending = count('UNCERTAIN', 'TEXT_UNCERTAIN')
+  const ended = count('ENDED')
+  const checking = count('CHECKING')
+  return { waiting, skipped, initiated, images, applications, reviewed, pending, ended, checking }
+}
+
+// 平台配置和投递分析只显示相关岗位，不把批次进度混入历史收件统计。
+export function SelectedBatchLink({ platform, status }: { platform: Platform; status?: DeliveryStatus | null }) {
+  const items = status?.selectedBatch?.items.filter(item => item.platform === platform)
+  if (!items?.length) return null
+  const { waiting, skipped, initiated, pending, reviewed, ended, checking } = tally(items)
+  return <Link href="/candidates#selected-delivery" prefetch={false}
+    className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/20 bg-primary/[.055] px-4 py-3 text-sm hover:border-primary/40">
+    <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+      <strong className="text-primary">最近定向任务 · {SOURCES[platform]}</strong>
+      <span>{[pending && (status?.busy ? '操作中' : '待核实'), checking && (status?.busy ? '核对中' : '核对中断'),
+        waiting && `未开始 ${waiting}`, initiated && `已发起 ${initiated}`, skipped && `已跳过 ${skipped}`,
+        reviewed && `已核实 ${reviewed}`, ended && `已结束 ${ended}`].filter(Boolean).join(' · ')}</span>
+    </span>
+    <span className="inline-flex items-center gap-1 font-medium text-primary">查看本批 <ArrowRight size={15} aria-hidden /></span>
+  </Link>
+}
+
+export function AnalysisBatchLink({ platform, refreshKey }: { platform: Platform; refreshKey: object }) {
+  const [status, setStatus] = useState<DeliveryStatus | null>()
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    async function read() {
+      try {
+        const response = await fetch(`${API_BASE}/api/match/schedule`, { cache: 'no-store',
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]) })
+        const data = response.ok ? await response.json() : null
+        if (controller.signal.aborted) return
+        if (data?.success !== true || !isDeliveryStatus(data.data)) throw new Error('任务状态不完整')
+        setStatus(data.data)
+        if (data.data.busy || data.data.running) timer = setTimeout(read, 5000)
+      } catch {
+        if (!controller.signal.aborted) setStatus(null)
+      }
+    }
+    void read()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [platform, refreshKey])
+  if (status === null) return <Link className="text-sm text-primary underline" prefetch={false}
+    href="/candidates">未能读取定向任务，去候选池核对</Link>
+  return <SelectedBatchLink platform={platform} status={status} />
+}
+
+type Props = {
+  batch: SelectedBatch
+  status: DeliveryStatus
+  minimum: number | null
+  disabled: boolean
+  blockFor: (items: CandidateItem[]) => string
+  onVerify: (continueAfter?: boolean) => Promise<DeliveryStatus | null | undefined>
+  onAction: (action: 'resume' | 'end', batch: SelectedBatch, chosen: CandidateItem[]) => Promise<void>
+  refresh: () => void
+}
+
+export default function SelectedDeliveryPanel({ batch, status, minimum, disabled, blockFor, onVerify, onAction, refresh }: Props) {
+  const [review, setReview] = useState<RecoveryReview | null>(null)
+  const [message, setMessage] = useState('')
+  const [working, setWorking] = useState(false)
+  const locked = useRef(false)
+  const panel = useRef<HTMLElement>(null)
+  const busy = status.busy || status.running
+  const pendingAction = !busy && status.pendingDelivery?.batchId === batch.id ? status.pendingDelivery : null
+  const held = !!pendingAction
+  const current = batch.items.find(item => item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN')
+  const { waiting, skipped, initiated, images, applications, reviewed, ended, checking, pending } = tally(batch.items)
+  const unfinished = waiting + checking
+  const inactive = disabled || busy || working || (!!status.pendingDelivery && !held)
+  const canContinue = !inactive && waiting > 0
+  const stale = review?.batchId !== batch.id || review?.version !== batch.version
+
+  useEffect(() => {
+    if (window.location.hash === '#selected-delivery') panel.current?.focus()
+  }, [])
+
+  async function reviewRemaining() {
+    if (!canContinue || locked.current) return
+    locked.current = true
+    setWorking(true)
+    setMessage('')
+    try {
+      let snapshot = batch
+      if (held) {
+        const next = await onVerify(true)
+        if (!next) return
+        if (next.busy || next.running || next.pendingDelivery || next.selectedBatch?.id !== batch.id ||
+          next.selectedBatch.version !== batch.version + 1) throw new Error('状态已变化')
+        snapshot = next.selectedBatch
+      }
+      const response = await fetch(`${API_BASE}/api/match/selected-batch/review`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(15_000),
+        body: JSON.stringify({ batchId: snapshot.id, version: snapshot.version }),
+      })
+      const result = response.ok ? await response.json() : null
+      const checked = result?.success === true && recoveryReview(snapshot, result.data, minimum)
+      if (!checked) throw new Error('核对信息不完整')
+      setReview(checked)
+    } catch {
+      setMessage('未能核对剩余清单，可能已有变化。未启动续投，请刷新后重新核对。')
+      refresh()
+    } finally {
+      locked.current = false
+      setWorking(false)
+    }
+  }
+
+  async function act(action: 'resume' | 'end', chosen: CandidateItem[] = []) {
+    if (inactive || !unfinished || held || locked.current) return
+    if (action === 'resume' && (!canContinue || stale || !chosen.length || blockFor(chosen))) return
+    if (action === 'end' && !window.confirm(`结束本批剩余 ${unfinished} 个岗位？不会删除岗位、撤回已发出的操作或退还额度。`)) return
+    locked.current = true
+    setWorking(true)
+    setMessage('')
+    setReview(null)
+    try {
+      await onAction(action, batch, chosen)
+    } finally {
+      locked.current = false
+      setWorking(false)
+    }
+  }
+
+  return <section id="selected-delivery" ref={panel} tabIndex={-1} aria-label="最近定向任务"
+    className="scroll-mt-4 space-y-3 rounded-2xl border border-primary/20 bg-card/90 p-4 shadow-sm focus-visible:outline-primary sm:p-5">
+    <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="flex items-center gap-3">
+        <span className="rounded-xl bg-primary/10 p-2 text-primary"><ClipboardList size={20} aria-hidden /></span>
+        <div>
+          <h2 className="text-sm font-semibold">最近定向任务 · {batch.items.length} 岗</h2>
+          <p className="text-xs text-muted-foreground">本批开始 <time dateTime={batch.startedAt}>{batch.startedAt.replace('T', ' ')}</time> · {busy ? '有任务在运行' :
+            held ? '等待本人核实' : waiting ? '已保留剩余清单' : checking ? '有岗位核对中断' : '没有未开始的岗位'}</p>
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-2 text-xs font-medium">
+        <span className="rounded-lg bg-primary/10 px-2.5 py-1.5 text-primary">未开始 {waiting}</span>
+        {!!pending && <span className="rounded-lg bg-amber-500/10 px-2.5 py-1.5 text-amber-800 dark:text-amber-300">{busy ? '操作中' : '待核实'} {pending}</span>}
+        {!!checking && <span className="rounded-lg bg-muted px-2.5 py-1.5">{busy ? '核对中' : '核对中断'} {checking}</span>}
+        <span className="rounded-lg bg-muted px-2.5 py-1.5">已发起 {initiated}</span>
+        {!!images && <span className="rounded-lg bg-muted px-2.5 py-1.5">同会话已见图片 {images}</span>}
+        {!!applications && <span className="rounded-lg bg-muted px-2.5 py-1.5">平台提示申请成功 {applications}</span>}
+        <span className="rounded-lg bg-muted px-2.5 py-1.5">已跳过 {skipped}</span>
+        {!!reviewed && <span className="rounded-lg bg-muted px-2.5 py-1.5">已核实 {reviewed}</span>}
+        {!!ended && <span className="rounded-lg bg-muted px-2.5 py-1.5">已结束 {ended}</span>}
+      </div>
+    </div>
+    {pendingAction && current && <div role="alert" className="space-y-1 rounded-xl border border-amber-500/35 bg-amber-500/[.07] p-3 text-sm [overflow-wrap:anywhere]">
+      <strong className="flex items-start gap-1.5"><ShieldAlert size={17} className="mt-0.5 shrink-0" aria-hidden />
+        结果待核实 · {SOURCES[current.platform]} · {label(current)}</strong>
+      <p className="text-xs tabular-nums">本次操作 <time dateTime={pendingAction.startedAt}>{pendingAction.startedAt.replace('T', ' ')}</time></p>
+      <p>{current.state === 'TEXT_UNCERTAIN' ? '文字已点击，后续结果不明。请核对聊天记录；如开启发图，请另查图片。' :
+        current.platform === 'boss' ? '请到 BOSS 核对本人消息，包括平台可能自动发出的招呼。' :
+          '请查看原平台的沟通或申请记录。'}已保留额度，本岗不会随本批续投。</p>
+      <a className="underline underline-offset-2" href={`/candidates?candidateId=${current.candidateId}`}
+        target="_blank" rel="noopener noreferrer">核对岗位 #{current.candidateId}</a>
+    </div>}
+    {!busy && !!checking && <p className="text-sm text-muted-foreground">{checking} 岗在核对时中断，未发起，不随本批续投。如仍想投递，可结束本批后重新勾选。</p>}
+    <details className="text-sm">
+      <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">查看逐岗结果与原因</summary>
+      <ol className="mt-2 max-h-72 divide-y overflow-y-auto pr-1">
+        {batch.items.map(item => <li key={item.candidateId} className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1 py-2 [overflow-wrap:anywhere]">
+          <a className="min-w-0 text-sm hover:underline" href={`/candidates?candidateId=${item.candidateId}`}
+            target="_blank" rel="noopener noreferrer">{SOURCES[item.platform]} · {label(item)}</a>
+          <span className={item.state === 'REJECTED' ? 'text-amber-800 dark:text-amber-300' : 'text-muted-foreground'}>{stage(item, busy)}</span>
+        </li>)}
+      </ol>
+    </details>
+    {!busy && (held || unfinished > 0) && <div className="flex flex-wrap items-center gap-2 border-t pt-3">
+      {waiting > 0 && <Button size="sm" type="button" disabled={!canContinue} onClick={() => void reviewRemaining()}>
+        {working ? '正在核对…' : held ? `核实并继续剩余 ${waiting} 岗` : `核对剩余 ${waiting} 岗`}
+      </Button>}
+      {held ? <Button size="sm" type="button" variant="outline" disabled={inactive} onClick={() => void onVerify()}>
+        我已逐项核实，解除暂停
+      </Button> : <Button size="sm" type="button" variant="outline" disabled={inactive} onClick={() => void act('end')}>结束本批</Button>}
+      <p className="w-full text-xs text-muted-foreground">{waiting ? '继续前会再次核对账号、岗位和材料，确认后才启动。' : ''}
+        {held ? '仅解除暂停不会启动任务，也不会退还额度。' :
+          waiting ? '未开始的岗位会保留，重启不会自动续投。' : '结束本批不会删除候选记录。'}</p>
+    </div>}
+    {message && <p role="alert" className="text-sm text-destructive">{message}</p>}
+    {review && <DeliveryReviewDialog items={review.items} disabled={inactive || stale || held}
+      recovery={{ blocked: batch.items.filter(item => review.blockedIds.includes(item.candidateId)).map(label), blockFor }}
+      onCancel={() => setReview(null)} onConfirm={chosen => void act('resume', chosen)} />}
+  </section>
+}

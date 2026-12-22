@@ -3,6 +3,8 @@ package com.getjobs.worker.zhilian;
 import com.getjobs.application.entity.ZhilianJobDataEntity;
 import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.worker.common.DeliveryAttempt;
+import com.getjobs.worker.common.PlatformFeedback;
+import com.getjobs.application.service.SelectedDeliveryQueue.Reason;
 import com.getjobs.worker.service.StandardJobService;
 import com.getjobs.application.service.ZhilianService;
 import com.getjobs.worker.utils.Job;
@@ -175,6 +177,7 @@ public class ZhiLian implements StandardJobService.Worker {
             com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
                     safetyGuard.checkBeforeDelivery(item.getCompanyName(), item.getJobName(), rejectedRoles);
             if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
+                resumeMatchService.skipSelected(item, Reason.FILTERED);
                 log.info("[智联] {}", guard.reason());
                 continue;
             }
@@ -185,9 +188,14 @@ public class ZhiLian implements StandardJobService.Worker {
             }
             Page detailPage = null;
             try {
+                resumeMatchService.checkSelectedItem(item);
                 sendProgress(String.format("正在定向投递 (%d/%d)：%s · %s", idx + 1, candidates.size(), item.getCompanyName(), item.getJobName()), idx + 1, candidates.size());
                 detailPage = page.context().newPage();
-                detailPage.navigate(item.getJobUrl().trim(), new Page.NavigateOptions().setTimeout(30000));
+                var response = detailPage.navigate(item.getJobUrl().trim(), new Page.NavigateOptions().setTimeout(30000));
+                if (response != null && !response.ok()) {
+                    safetyGuard.tripForHumanTakeover("zhilian", "岗位页面加载失败，未点击，请核实登录和网络", null);
+                    break;
+                }
                 com.getjobs.worker.common.HumanBehaviorPacer.dwellOnJobCard(
                         detailPage, ".describtion__detail-content, .job-detail",
                         item.getJdSummary() != null ? item.getJdSummary().length() : 160,
@@ -195,33 +203,37 @@ public class ZhiLian implements StandardJobService.Worker {
                 if (checkPageRiskAndTrip(detailPage)) {
                     break;
                 }
-                Locator applyBtn = detailPage.locator("button:has-text('申请职位'), button:has-text('立即投递'), a:has-text('申请职位'), .a-job-apply-button").first();
-                if (applyBtn.count() > 0 && applyBtn.isVisible()) {
+                if (PlatformFeedback.before(detailPage, item, resumeMatchService, safetyGuard)) {
+                    if (safetyGuard.isTripped()) break;
+                    continue;
+                }
+                Locator applyBtn = detailPage.locator("button:has-text('申请职位'):visible, button:has-text('立即投递'):visible, a:has-text('申请职位'):visible, .a-job-apply-button:visible");
+                if (applyBtn.count() == 1 && applyBtn.isVisible()) {
                     if (shouldStop() || safetyGuard.isTripped() || !resumeMatchService.isSelectionCurrent(item)
                             || !DeliverySelection.matchesTarget(item, detailPage.url()) || applyBtn.isDisabled() || shouldStop()) {
                         sendProgress("岗位或材料已变化、按钮不可用或任务已停止，未点击，暂停本批", idx + 1, candidates.size());
                         break;
                     }
                     Page target = detailPage;
-                    boolean clicked = DeliveryAttempt.click(resumeMatchService, safetyGuard, "zhilian", List.of(item),
+                    boolean clicked = DeliveryAttempt.clickSelected(resumeMatchService, safetyGuard, item,
                             this::shouldStop, () -> DeliverySelection.matchesTarget(item, target.url())
-                                    && !applyBtn.isDisabled() && resumeMatchService.isSelectionCurrent(item), applyBtn::click);
+                                    && !applyBtn.isDisabled() && resumeMatchService.isSelectionCurrent(item),
+                            target, applyBtn, () -> checkPageRiskAndTrip(target));
                     if (clicked) sent++;
-                    if (!clicked || safetyGuard.isTripped()) {
+                    if (safetyGuard.isTripped() || !clicked && !resumeMatchService.selectionSettled(List.of(item))) {
                         if (safetyGuard.isTripped()) sendProgress(safetyGuard.getTrippedReason(), idx + 1, candidates.size());
                         break;
                     }
-                    PlaywrightUtil.sleep(2);
                     final int stepNum = idx + 1;
                     safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, m -> sendProgress(m, stepNum, candidates.size()));
                 } else {
-                    log.warn("[智联] 定向投递未找到申请职位按钮: {}", item.getJobUrl());
-                }
-            } catch (Exception e) {
-                log.warn("[智联] 定向投递失败 ({} - {}): {}", item.getCompanyName(), item.getJobName(), e.getMessage());
-                if (safetyGuard.recordErrorAndCheckBreaker("智联招聘", e.getMessage(), notificationService)) {
+                    safetyGuard.tripForHumanTakeover("zhilian", "未找到唯一可见的申请职位按钮，请核对岗位状态", null);
                     break;
                 }
+            } catch (Exception e) {
+                log.warn("[智联] 定向操作中断：{}", e.getClass().getSimpleName());
+                safetyGuard.tripForHumanTakeover("zhilian", "页面或本机记录不可用，请先核对当前岗位", null);
+                break;
             } finally {
                 if (detailPage != null) {
                     try {
@@ -617,7 +629,9 @@ public class ZhiLian implements StandardJobService.Worker {
                         log.info("岗位【{}】未找到立即投递按钮，跳过", pj.jobTitle);
                         continue;
                     }
-                    if (candidate == null || candidate.getId() == null || candidate.isArchivedForDelivery() || Integer.valueOf(1).equals(candidate.getDelivered())) continue;
+                    if (candidate == null || candidate.getId() == null || candidate.isArchivedForDelivery()
+                            || Integer.valueOf(1).equals(candidate.getDelivered())
+                            || resumeMatchService.protectedFromAutomaticDelivery(candidate.getId())) continue;
                     Locator link = card.locator("a.jobinfo__name, a.job-name, a[href*='jobdetail']").first();
                     boolean clicked = DeliveryAttempt.click(resumeMatchService, safetyGuard, "zhilian", List.of(candidate),
                             this::shouldStop, () -> link.count() == 1 && !applyBtn.isDisabled()

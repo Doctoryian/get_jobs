@@ -4,8 +4,11 @@ import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.service.BossResumeImageService;
 import com.getjobs.application.service.BossService;
 import com.getjobs.application.service.ResumeMatchService;
+import com.getjobs.worker.common.DeliveryAttempt;
 import com.getjobs.worker.common.DeliverySafetyGuard;
 import com.getjobs.worker.common.HumanBehaviorPacer;
+import com.getjobs.worker.common.PlatformFeedback;
+import com.getjobs.application.service.SelectedDeliveryQueue.Reason;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.PlaywrightUtil;
 import com.microsoft.playwright.*;
@@ -108,19 +111,69 @@ class BossChatNavigatorDomTest {
             "stop,false,false", "takeover,false,false", "closed,false,false", "changed-url,false,false",
             "switched-thread,false,false", "no-echo,false,false", "other-text,false,false",
             "stale-image,false,false", "failed,true,false", "history,true,false", "left-after-upload,true,false",
-            "pending-text,false,false", "replaced-image,true,false"})
+            "pending-text,false,false", "replaced-image,true,false", "post-text-refusal,false,false",
+            "text-ok,false,false", "text-fail,false,false", "text-sending,false,false", "text-no-echo,false,false",
+            "text-late-fail,false,false", "text-unrelated-decline,false,false", "suppressed-fail,false,false",
+            "attachment-declined,false,false", "text-draft,false,false", "text-preexisting,false,false",
+            "text-switch-during-input,false,false", "text-switch-composer,false,false",
+            "text-first-same,false,false", "text-first-different,false,false", "text-first-sending,false,false",
+            "text-first-image,false,false", "text-first-permitted,false,false", "text-first-late,false,false",
+            "text-first-late-plain,false,false", "first-late-plain-image,false,false",
+            "text-first-late-pulse,false,false", "text-first-late-pulse-dialog,false,false",
+            "text-first-late-pulse-plain,false,false", "first-late-pulse-image,false,false",
+            "first-late-pulse-auto,false,false", "text-late-pulse-incoming,false,false",
+            "first-auto,false,false", "first-with-image,false,false", "text-incoming,false,false",
+            "text-repeat-authorized,false,false", "text-repeat-no-echo,false,false"})
     void attachmentNeverReopensChatOrUsesAnotherThread(String scenario, boolean uploaded, boolean confirmed,
                                                         @TempDir Path dir) throws Exception {
         String url = "https://www.zhipin.com/job_detail/fixture.html";
         String html = """
-                <a class="btn-startchat" onclick="console.log('entry')">立即沟通</a>
-                <textarea class="input-area"></textarea>
-                <div class="chat-record"></div>
+                <a class="btn-startchat" onclick="openChat()">立即沟通</a>
+                <div id="mount"></div>
                 <button class="btn-send" onclick="greet()">发送</button>
                 <div aria-label="发送图片"><input type="file" hidden onchange="upload()"></div>
                 <script>
                   const scenario = '%s';
-                  const record = document.querySelector('.chat-record');
+                  let record;
+                  if (scenario.startsWith('text-repeat-')) document.querySelector('a').textContent = '继续沟通';
+                  if (scenario === 'text-preexisting')
+                    document.body.insertAdjacentHTML('beforeend','<textarea class="input-area">先前的会话</textarea>');
+                  function openChat() {
+                    console.log('entry');
+                    document.querySelector('#mount').innerHTML = '<textarea class="input-area"></textarea><div class="chat-record"></div>';
+                    record = document.querySelector('.chat-record');
+                    if (['text-first-same', 'text-first-permitted', 'first-auto', 'first-with-image'].includes(scenario)) add('合成问候');
+                    if (scenario === 'text-first-different') add('平台已发出的其他消息');
+                    if (scenario === 'text-first-sending') record.innerHTML = '<div class="message-item item-myself sending"></div>';
+                    if (scenario === 'text-first-image') add('<span class="message-image"></span>');
+                    if (scenario.startsWith('text-repeat-')) {
+                      history.replaceState(null, '', '/web/geek/chat');
+                      document.body.insertAdjacentHTML('beforeend', '<div class="chat-header"><a href="/job_detail/fixture.html">原岗位</a></div>');
+                      add('核对过的后续话术');
+                    }
+                    if (scenario === 'text-incoming') record.innerHTML = '<li class="message-item">对方的消息</li>';
+                    const input = document.querySelector('.input-area');
+                    if (scenario === 'text-first-late') input.oninput = () => {
+                      record.innerHTML = '<div class="message-item item-myself">输入期间平台出现本人消息</div>';
+                    };
+                    if (scenario.includes('first-late-plain')) input.oninput = () => {
+                      document.body.insertAdjacentHTML('beforeend', '<div><strong>已向BOSS发送消息</strong><span>留在此页</span>'
+                        + '<button onclick="console.log(1)">继续沟通</button></div>');
+                    };
+                    if (scenario.includes('late-pulse')) input.oninput = () => {
+                      const pulse = document.createElement('div');
+                      pulse.className = scenario.endsWith('dialog') ? 'greet-boss-dialog'
+                          : scenario.endsWith('plain') ? '' : scenario.endsWith('incoming') ? 'message-item' : 'message-item item-myself';
+                      pulse.innerHTML = scenario.endsWith('plain') ? '<strong>已向BOSS发送消息</strong><span>留在此页</span><button>继续沟通</button>'
+                          : scenario.endsWith('image') ? '<span class="message-image"></span>' : '模拟短暂提示';
+                      record.append(pulse);
+                      window.pulseShown = true;
+                      setTimeout(() => { pulse.remove(); window.pulseGone = true; }, 500);
+                    };
+                    if (scenario === 'text-draft') input.value = '人工草稿';
+                    if (scenario === 'text-switch-during-input') input.oninput = () => record.replaceWith(record.cloneNode(true));
+                    if (scenario === 'text-switch-composer') input.oninput = () => input.replaceWith(input.cloneNode(true));
+                  }
                   const control = document.querySelector('[aria-label]');
                   if (scenario === 'no-control') control.remove();
                   if (scenario === 'ambiguous') document.body.append(control.cloneNode(true));
@@ -130,11 +183,17 @@ class BossChatNavigatorDomTest {
                     item.innerHTML = '<div class="message-content">' + content + '</div>';
                     if (atStart) record.prepend(item); else record.append(item);
                   }
-                  add('合成问候');
                   function greet() {
                     console.log('text');
-                    if (scenario !== 'no-echo') add(scenario === 'other-text' ? '其他消息' : document.querySelector('textarea').value);
+                    if (scenario === 'post-text-refusal')
+                      document.body.insertAdjacentHTML('beforeend', '<div role="alert">工作经历与岗位不符，无法发起沟通</div>');
+                    if (!scenario.endsWith('no-echo')) add(scenario === 'other-text' ? '其他消息' : document.querySelector('textarea').value);
                     if (scenario === 'pending-text') record.lastChild.classList.add('sending');
+                    if (scenario === 'text-sending') record.lastChild.classList.add('sending');
+                    if (scenario === 'text-fail' || scenario === 'suppressed-fail') record.lastChild.classList.add('send-fail');
+                    if (scenario === 'text-late-fail') setTimeout(() => record.lastChild.classList.add('send-error'), 650);
+                    if (scenario === 'attachment-declined' || scenario === 'text-unrelated-decline')
+                      document.body.insertAdjacentHTML('beforeend', '<div class="toast">对方拒收图片简历</div>');
                   }
                   function upload() {
                     console.log('image');
@@ -177,20 +236,33 @@ class BossChatNavigatorDomTest {
         settings.setEnableAI(false);
         settings.setSayHi("合成问候");
         settings.setSendImgResume(true);
+        boolean repeat = scenario.startsWith("text-repeat-");
+        boolean allowed = repeat || scenario.equals("text-first-permitted");
+        settings.setAllowRepeatChat(allowed);
         worker.setConfig(settings);
         var row = new JobMatchCandidateEntity();
         row.setId(9L);
         row.setPlatform("boss");
         row.setDelivered(0);
         row.setJobUrl(url);
-        if ("selected".equals(scenario) || "stale-image".equals(scenario)) {
+        boolean textOnly = scenario.startsWith("text-");
+        if ("suppressed-fail".equals(scenario))
+            ReflectionTestUtils.setField(worker, "safetyGuard", DeliverySafetyGuard.fromPreset("recovery", 1));
+        if (textOnly || List.of("selected", "stale-image", "post-text-refusal", "suppressed-fail",
+                "attachment-declined", "first-with-image", "first-late-plain-image", "first-late-pulse-image").contains(scenario)) {
+            row.setSelectedBatchId("synthetic");
             var image = images.snapshot().orElseThrow();
-            row.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("a".repeat(64), settings.getSayHi(),
+            row.setDeliveryReview(textOnly
+                    ? new JobMatchCandidateEntity.DeliveryReview("a".repeat(64), settings.getSayHi(),
+                            allowed ? "核对过的后续话术" : null, null, 0, null, null)
+                    : new JobMatchCandidateEntity.DeliveryReview("a".repeat(64), settings.getSayHi(),
                     null, image.name(), image.bytes().length, image.digest(), null));
             when(pool.isSelectionCurrent(row)).thenReturn(true);
             when(pool.isAttachmentCurrent(row)).thenReturn(!"stale-image".equals(scenario));
         }
         when(pool.reserveDelivery("boss", List.of(row))).thenReturn(new ResumeMatchService.DeliveryReservation("hold", java.util.Map.of()));
+        if (repeat) when(pool.reserveRepeatChat(List.of(row)))
+                .thenReturn(new ResumeMatchService.DeliveryReservation("hold", java.util.Map.of()));
         when(pool.markCandidateAction(row)).thenReturn(true);
         var waits = mockStatic(PlaywrightUtil.class);
         try (waits; var pacer = mockStatic(HumanBehaviorPacer.class)) {
@@ -203,17 +275,251 @@ class BossChatNavigatorDomTest {
                 });
             }
             pacer.when(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()))
-                    .thenAnswer(call -> { call.<Locator>getArgument(1).fill(call.getArgument(2)); return null; });
-            Boolean sent = ReflectionTestUtils.invokeMethod(worker, "deliverOnDetailPage", "合成", new Job(), url, null, page, row);
+                    .thenAnswer(call -> {
+                        call.<Locator>getArgument(1).fill(call.getArgument(2));
+                        if (scenario.contains("late-pulse")) {
+                            page.waitForTimeout(700);
+                            assertEquals(true, page.evaluate("() => window.pulseShown && window.pulseGone"));
+                            assertEquals(0, page.locator(".chat-record > *").count());
+                        }
+                        return null;
+                    });
+            boolean existing = "text-preexisting".equals(scenario);
+            boolean hasDraft = existing || "text-draft".equals(scenario);
+            Page detail = page;
+            if (hasDraft) {
+                // 导航器退出时会关闭详情页；在真正关闭前核对原内容，不在已销毁的页面上查询。
+                detail = mock(Page.class, org.mockito.AdditionalAnswers.delegatesTo(page));
+                doAnswer(call -> {
+                    assertEquals(existing ? "先前的会话" : "人工草稿", page.locator("textarea").inputValue());
+                    page.close();
+                    return null;
+                }).when(detail).close();
+            }
+            Boolean sent = ReflectionTestUtils.invokeMethod(worker, "deliverOnDetailPage", "合成", new Job(), url, null, detail, row);
+            boolean outgoing = scenario.startsWith("text-first-") || scenario.startsWith("first-");
+            if (hasDraft || scenario.startsWith("text-switch-") || outgoing) {
+                assertEquals(Boolean.FALSE, sent);
+                assertEquals(existing ? List.of() : List.of("entry"), events);
+                if (hasDraft) verify(detail).close();
+                if (hasDraft || outgoing) {
+                    pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()),
+                            times(scenario.contains("first-late") ? 1 : 0));
+                }
+                verify(pool).reserveDelivery("boss", List.of(row));
+                verify(pool, never()).reserveRepeatChat(anyList());
+                verify(pool, times(existing ? 1 : 0)).cancelBeforeClick(any());
+                verify(pool, never()).markCandidateAction(row);
+                verify(pool, never()).noteSelectedSignal(any(), any());
+                verify(pool, never()).finishDelivery(any());
+                verify(pool, never()).finishRefused(any(), any());
+                assertNotNull(worker.report("deliver", null).stopReason());
+                return;
+            }
             assertEquals(Boolean.TRUE, sent, "已经点击文字发送");
+            if (repeat) pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), eq("核对过的后续话术"), any()));
         }
         assertEquals(uploaded ? List.of("entry", "text", "image") : List.of("entry", "text"), events);
-        verify(pool).reserveDelivery("boss", List.of(row));
+        verify(pool, times(repeat ? 0 : 1)).reserveDelivery("boss", List.of(row));
+        verify(pool, times(repeat ? 1 : 0)).reserveRepeatChat(List.of(row));
         verify(pool).markCandidateAction(row);
         verify(pool, never()).cancelBeforeClick(any());
-        verify(pool, times(confirmed ? 1 : 0)).finishDelivery("hold");
+        boolean declined = "attachment-declined".equals(scenario);
+        boolean safeToFinish = confirmed || declined || List.of("text-ok", "text-incoming", "text-repeat-authorized",
+                "text-late-pulse-incoming").contains(scenario);
+        verify(pool, times(safeToFinish ? 1 : 0)).finishDelivery("hold");
+        if (row.getSelectedBatchId() != null) {
+            verify(pool).noteSelectedSignal(row, Reason.TEXT);
+            verify(pool, times(confirmed ? 1 : 0)).noteSelectedSignal(row, Reason.IMAGE);
+            verify(pool, times(declined ? 1 : 0)).noteSelectedSignal(row, Reason.ATTACHMENT_DECLINED);
+            verify(pool, never()).finishRefused(any(), any());
+        }
         assertEquals(confirmed ? 1 : 0, worker.report("deliver", null).imageConfirmed());
-        if (!confirmed) assertNotNull(worker.report("deliver", null).stopReason());
+        if (!safeToFinish) assertNotNull(worker.report("deliver", null).stopReason());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"inline,1,true", "linked,1,true", "unlinked,1,false", "wrong-header,1,false",
+            "duplicate-links,1,false", "other-job,1,false", "two-inputs,1,false", "two-popups,1,false",
+            "preexisting,0,false", "duplicate-entry,0,false", "history,0,false", "automatic-notice,1,false",
+            "repeat-old,1,false", "repeat-hash,1,false", "repeat-transition,1,true", "repeat-unlinked,1,false"})
+    void selectedChatRequiresUniqueBindingBeforeTyping(String scenario, int expectedEntries, boolean accepted) {
+        String url = "https://www.zhipin.com/job_detail/fixture.html";
+        String html = """
+                <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                <script>
+                  let attempts = 0;
+                  const scenario = '%s';
+                  const input = '<textarea class="input-area"></textarea>';
+                  const add = content => document.body.insertAdjacentHTML('beforeend',content);
+                  if (scenario.startsWith('repeat-')) document.querySelector('a').textContent = '继续沟通';
+                  if (scenario === 'preexisting') add(input);
+                  if (scenario === 'history') add('<div class="chat-record">其他会话</div>');
+                  if (scenario === 'duplicate-entry') document.body.append(document.querySelector('a').cloneNode(true));
+                  function enter() {
+                    attempts++;
+                    if (scenario === 'two-popups') { window.open('about:blank'); window.open('about:blank'); }
+                    if (scenario === 'other-job') history.replaceState(null,'','/job_detail/other.html');
+                    if (['linked','unlinked','duplicate-links'].includes(scenario)) history.replaceState(null,'','/web/geek/chat');
+                    const link = '<div class="chat-header"><a href="/job_detail/fixture.html">本岗</a></div>';
+                    if (scenario === 'repeat-hash') history.replaceState(null, '', '#unrelated');
+                    if (scenario === 'repeat-unlinked') history.replaceState(null, '', '/web/geek/chat');
+                    if (scenario === 'repeat-transition') setTimeout(() => {
+                      document.querySelector('textarea').remove();
+                      history.replaceState(null, '', '/web/geek/chat');
+                      add(link + '<textarea id="bound" class="input-area"></textarea>');
+                    }, 320);
+                    if (scenario === 'linked') add(link);
+                    if (scenario === 'duplicate-links') add(link+link);
+                    if (scenario === 'wrong-header') add(link.replace('fixture','other'));
+                    if (scenario === 'automatic-notice') add('<div role="alert">已向BOSS发送消息</div>');
+                    if (scenario === 'two-inputs') add(input);
+                    add(input);
+                  }
+                </script>
+                """.formatted(scenario);
+        context.setOffline(true);
+        context.route("**/*", route -> {
+            if (url.equals(route.request().url())) route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8").setBody(html));
+            else route.abort();
+        });
+        page.navigate(url);
+        var row = new JobMatchCandidateEntity();
+        row.setPlatform("boss");
+        row.setJobUrl(url);
+        try (var navigator = new BossChatNavigator(page)) {
+            navigator.monitorSelection(row, DeliverySafetyGuard.fromPreset("balanced", 2));
+            boolean repeat = scenario.startsWith("repeat-");
+            var chat = navigator.open(page.locator("a.btn-startchat:visible"), repeat, repeat, null, 1_500);
+            assertEquals(accepted, chat != null);
+            if (accepted && repeat) assertEquals("bound", chat.input().getAttribute("id"));
+            assertEquals(expectedEntries, page.evaluate("attempts"));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"refused,true", "chat,false", "changed,false", "contradiction,false", "unknown,false", "verification,false",
+            "second-input,false", "wrong-action,false", "outgoing,false", "changed-button,false", "transient-chat,false"})
+    void selectedEntryRequiresBoundVisibleAndUnambiguousNoSend(String scenario, boolean definitive) {
+        String url = "https://www.zhipin.com/job_detail/fixture.html";
+        String html = """
+                <div>工作经历与岗位不符，无法发起沟通</div>
+                <div role="alert" hidden>登录失效</div>
+                <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                <script>
+                  function enter() {
+                    const scenario = '%s';
+                    const message = scenario === 'unknown' ? '请先阅读说明' : scenario === 'wrong-action'
+                      ? '工作经历与岗位不符，无法投递简历' : '工作经历与岗位不符，无法发起沟通';
+                    document.body.insertAdjacentHTML('beforeend', '<div role="alert">'+message+'</div>');
+                    if (scenario === 'chat') document.body.insertAdjacentHTML('beforeend','<textarea class="input-area"></textarea>');
+                    if (scenario === 'second-input') document.body.insertAdjacentHTML('beforeend',
+                      '<textarea class="input-area" hidden></textarea><textarea class="input-area"></textarea>');
+                    if (scenario === 'outgoing') document.body.insertAdjacentHTML('beforeend',
+                      '<li class="message-item item-myself">已发消息</li>');
+                    if (scenario === 'changed-button') document.querySelector('a').textContent = '继续沟通';
+                    if (scenario === 'transient-chat') {
+                      document.body.insertAdjacentHTML('beforeend','<textarea class="input-area"></textarea>');
+                      setTimeout(() => document.querySelector('textarea').remove(), 230);
+                    }
+                    if (scenario === 'changed') history.replaceState(null,'','/job_detail/other.html');
+                    if (scenario === 'contradiction') document.body.insertAdjacentHTML('beforeend','<div class="toast">投递成功</div>');
+                    if (scenario === 'verification') document.body.insertAdjacentHTML('beforeend','<div class="toast">请完成安全验证</div>');
+                  }
+                </script>
+                """.formatted(scenario);
+        context.setOffline(true);
+        context.route("**/*", route -> {
+            if (url.equals(route.request().url())) route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8").setBody(html));
+            else route.abort();
+        });
+        page.navigate(url);
+        var row = new JobMatchCandidateEntity();
+        row.setPlatform("boss");
+        row.setJobUrl(url);
+        var guard = DeliverySafetyGuard.fromPreset("balanced", 2);
+        try (var navigator = new BossChatNavigator(page)) {
+            navigator.monitorSelection(row, guard);
+            assertEquals(PlatformFeedback.Signal.CLEAR, PlatformFeedback.inspect(page, "boss"));
+            if (definitive) assertThrows(PlatformFeedback.Refused.class,
+                    () -> navigator.open(page.locator("a"), false, false, null, 3_000));
+            else assertNull(navigator.open(page.locator("a"), false, false, null, 3_000));
+            assertEquals(!definitive, guard.isTripped());
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"职位已关闭", "该岗位已关闭\n关闭", "该职位已下线\n我知道了"})
+    void closingAFeedbackLayerIsNotPartOfThePostingStatus(String status) {
+        page.setContent("<div role=\"alert\"></div>");
+        page.locator("[role=alert]").evaluate("(el, status) => el.innerText = status", status);
+        assertEquals(PlatformFeedback.Signal.CLOSED, PlatformFeedback.inspect(page, "boss"));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"51job,denied", "zhilian,denied", "51job,conflict", "zhilian,wrong-action",
+            "51job,verification", "zhilian,unknown", "51job,success", "zhilian,success",
+            "51job,silent", "zhilian,silent", "liepin,silent", "liepin,success", "liepin,irrelevant",
+            "liepin,wrong-action", "liepin,denied"})
+    void applicationFeedbackMustMatchTheSelectedAction(String platform, String scenario) {
+        String url = switch (platform) {
+            case "51job" -> "https://jobs.51job.com/shanghai/123.html";
+            case "liepin" -> "https://www.liepin.com/job/100.shtml";
+            default -> "https://www.zhaopin.com/jobdetail/abc123.htm";
+        };
+        String html = """
+                <button onclick="apply(this)">申请职位</button>
+                <script>
+                  let attempts = 0;
+                  const contact = '%s' === 'liepin';
+                  if (contact) document.querySelector('button').textContent = '聊一聊';
+                  function apply(button) {
+                    attempts++;
+                    const scenario = '%s';
+                    if (scenario === 'silent') return;
+                    if (scenario === 'irrelevant') {
+                      document.body.insertAdjacentHTML('beforeend','<div contenteditable=true>无关正文</div>');
+                      return;
+                    }
+                    const text = scenario === 'wrong-action' ? (contact ? '工作经历与岗位不符，无法投递简历' : '工作经历与岗位不符，无法发起沟通')
+                      : scenario === 'success' ? (contact ? '已发起沟通' : '申请成功') : scenario === 'unknown' ? '请仔细阅读提示'
+                      : contact ? '学历不符合该岗位要求，不能发起沟通' : '学历不符合该岗位要求，不能投递简历';
+                    document.body.insertAdjacentHTML('beforeend', '<div role="alert">'+text+'</div>');
+                    if (scenario === 'conflict') button.textContent = '已申请';
+                    if (scenario === 'verification') document.title = '安全验证';
+                  }
+                </script>
+                """.formatted(platform, scenario);
+        context.setOffline(true);
+        context.route("**/*", route -> {
+            if (url.equals(route.request().url())) route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8").setBody(html));
+            else route.abort();
+        });
+        page.navigate(url);
+        var pool = mock(ResumeMatchService.class);
+        var row = new JobMatchCandidateEntity();
+        row.setId(1L);
+        row.setPlatform(platform);
+        row.setJobUrl(url);
+        row.setSelectedBatchId("synthetic");
+        var guard = DeliverySafetyGuard.fromPreset("balanced", 2);
+        when(pool.reserveDelivery(platform, List.of(row))).thenReturn(
+                new ResumeMatchService.DeliveryReservation("hold", java.util.Map.of()));
+        when(pool.markCandidateAction(row)).thenReturn(true);
+        boolean success = scenario.equals("success");
+        boolean refused = scenario.equals("denied");
+        assertEquals(success, DeliveryAttempt.clickSelected(pool, guard, row, () -> false, () -> true,
+                page, page.locator("button"), () -> false));
+        assertEquals(1, page.evaluate("attempts"));
+        assertEquals(!success && !refused, guard.isTripped());
+        verify(pool, times(refused ? 1 : 0)).finishRefused("hold", Reason.EDUCATION);
+        verify(pool, times(success && !"liepin".equals(platform) ? 1 : 0)).noteSelectedSignal(row, Reason.APPLICATION);
+        verify(pool, times(success ? 1 : 0)).markCandidateAction(row);
+        verify(pool, times(success ? 1 : 0)).finishDelivery("hold");
+        verify(pool, never()).cancelBeforeClick(any());
     }
 
     @Test void onlyVisibleExplicitPostingStatusCanCloseAJob() {
@@ -291,12 +597,115 @@ class BossChatNavigatorDomTest {
         assertTrue(context.pages().isEmpty());
     }
 
-    @Test void confirmationDoesNotChangeFirstContactIntoRepeatChat() {
+    @Test void firstContactWithPlatformSentNoticeMustNotChangeIntoRepeatChat() {
         fixture(false, true, true, true);
         try (var navigator = new BossChatNavigator(page)) {
-            var chat = navigator.open(page.locator("#job-button"), false, true, null, 5_000);
+            assertNull(navigator.open(page.locator("#job-button"), false, true, null, 5_000));
+            assertTrue(page.locator("#confirm-dialog").isVisible());
+            assertEquals("http://getjobs.test/job", page.url());
+        }
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"plain-dialog", "status-message"})
+    void firstContactNeverContinuesFromAnUnstyledSentNotice(String kind) {
+        page.setContent("""
+                <button id="start" onclick="openChat()">立即沟通</button>
+                <script>
+                  function openChat() {
+                    const text = '%s' === 'plain-dialog'
+                      ? '<div><strong>已向BOSS发送消息</strong><span>留在此页</span><button onclick="window.clicked=true">继续沟通</button></div>'
+                      : '<div role="alert">已向BOSS发送消息</div>';
+                    document.body.insertAdjacentHTML('beforeend', text+'<textarea class="input-area"></textarea>');
+                  }
+                </script>
+                """.formatted(kind));
+        try (var navigator = new BossChatNavigator(page)) {
+            assertNull(navigator.open(page.locator("#start"), false, true, null, 1500));
+            assertEquals(1, page.locator("textarea").count());
+            assertNotEquals(true, page.evaluate("() => window.clicked === true"));
+        }
+    }
+
+    @Test void firstContactObservationStartsBeforeEntryClick() {
+        var events = new ArrayList<String>();
+        page.setContent("""
+                <strong>已向BOSS发送消息</strong>
+                <button id="start" onclick="console.log('entry')">立即沟通</button>
+                """);
+        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        try (var navigator = new BossChatNavigator(page)) {
+            assertNull(navigator.open(page.locator("#start"), false, false, null, 1_500));
+        }
+        assertEquals(List.of(), events);
+    }
+
+    @Test void firstContactNavigationLosesObservationAndKeepsQuotaPaused() {
+        String url = "https://www.zhipin.com/job_detail/fixture.html";
+        context.setOffline(true);
+        context.route("**/*", route -> {
+            if (url.equals(route.request().url())) route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8")
+                    .setBody("<button id='start' onclick=\"console.log('entry');location.href='/web/geek/chat'\">立即沟通</button>"));
+            else if (route.request().url().equals("https://www.zhipin.com/web/geek/chat")) route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8")
+                    .setBody("<textarea class='input-area'></textarea>"));
+            else route.abort();
+        });
+        page.navigate(url);
+        var events = new ArrayList<String>();
+        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        var row = new JobMatchCandidateEntity();
+        row.setPlatform("boss");
+        row.setJobUrl(url);
+        var guard = DeliverySafetyGuard.fromPreset("balanced", 2);
+        try (var navigator = new BossChatNavigator(page)) {
+            navigator.monitorSelection(row, guard);
+            assertNull(navigator.open(page.locator("#start"), false, false, null, 2_000));
+        }
+        assertEquals(List.of("entry"), events);
+        assertTrue(guard.isTripped());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"persistent", "origin-pulse", "popup-pulse"})
+    void lateUnstyledNoticeOnOriginalPageAlsoBlocksItsChatPopup(String kind) {
+        String url = "https://www.zhipin.com/job_detail/fixture.html";
+        context.setOffline(true);
+        context.route("**/*", route -> {
+            if (url.equals(route.request().url())) route.fulfill(new Route.FulfillOptions()
+                    .setContentType("text/html; charset=utf-8").setBody("""
+                            <button id="start" onclick="window.open('/web/geek/chat')">立即沟通</button>
+                            """));
+            else if (route.request().url().equals("https://www.zhipin.com/web/geek/chat"))
+                route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                        <div class="chat-header"><a href="/job_detail/fixture.html">原岗位</a></div>
+                        <textarea class="input-area"></textarea>
+                        """));
+            else route.abort();
+        });
+        page.navigate(url);
+        var row = new JobMatchCandidateEntity();
+        row.setPlatform("boss");
+        row.setJobUrl(url);
+        var guard = DeliverySafetyGuard.fromPreset("balanced", 2);
+        try (var navigator = new BossChatNavigator(page)) {
+            navigator.monitorSelection(row, guard);
+            var chat = navigator.open(page.locator("#start"), false, true, null, 3_000);
             assertNotNull(chat);
-            assertFalse(chat.repeat());
+            assertNotSame(page, chat.page());
+            assertFalse(navigator.pauseForOutgoing(chat.page(), false));
+            var surface = kind.equals("popup-pulse") ? chat.page() : page;
+            surface.evaluate("""
+                    document.body.insertAdjacentHTML('beforeend',
+                      '<div id="transient"><strong>已向BOSS发送消息</strong><span>留在此页</span><button>继续沟通</button></div>')
+                    """);
+            if (kind.endsWith("-pulse")) {
+                surface.locator("#transient").evaluate("el => el.remove()");
+                assertEquals(0, surface.locator("#transient").count());
+            }
+            assertTrue(navigator.pauseForOutgoing(chat.page(), false));
+            assertTrue(guard.isTripped());
         }
     }
 

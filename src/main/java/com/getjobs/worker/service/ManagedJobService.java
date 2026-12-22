@@ -71,6 +71,7 @@ public abstract class ManagedJobService implements JobPlatformService {
         var run = reserve(() -> false);
         if (run == null) return false;
         try {
+            if (selection != null) resumeMatchService.beginSelection(selection);
             CompletableFuture.runAsync(() -> execute(run, true, scanOnly, null, scanLimit, selection, callback))
                     .exceptionally(failure -> {
                         log.error("{} 任务回调异常：{}", platform, failure.getClass().getSimpleName());

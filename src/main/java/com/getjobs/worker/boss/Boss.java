@@ -8,6 +8,8 @@ import com.getjobs.application.service.BossResumeImageService;
 import com.getjobs.application.service.BossService;
 import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.worker.common.DeliveryAttempt;
+import com.getjobs.worker.common.PlatformFeedback;
+import com.getjobs.application.service.SelectedDeliveryQueue.Reason;
 import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.JobUtils;
@@ -273,6 +275,10 @@ public class Boss {
             if (id == null || !"boss".equals(item.getPlatform())
                     || (isValidString(item.getEncryptId()) && !id.equals(item.getEncryptId()))) {
                 filter("链接无效或岗位编号不一致");
+                if (item != null && item.getSelectedBatchId() != null) {
+                    stopRun("岗位编号已变化，请重新核对本批");
+                    break;
+                }
                 log.warn("候选岗位缺少有效的 Boss 详情链接，跳过: id={}", item != null ? item.getId() : null);
                 continue;
             }
@@ -288,6 +294,7 @@ public class Boss {
             if (deliveryBlocked()) break;
             if (!seenPostings.add(id)) {
                 filter("本轮已检查");
+                if (item.getSelectedBatchId() != null) resumeMatchService.skipSelected(item, Reason.ALREADY);
                 continue;
             }
             if (resumeMatchService != null && resumeMatchService.findDeliveredPlatformCrossPlatform(
@@ -303,17 +310,20 @@ public class Boss {
             bossService.attachBossFacts(List.of(item));
             if (bossService.isPostingClosed(id) || (item.getBossFacts() != null && item.getBossFacts().closed())) {
                 filter("岗位已关闭");
+                resumeMatchService.skipSelected(item, Reason.CLOSED);
                 continue;
             }
             if (!"MATCH".equals(item.getDecision()) || !Integer.valueOf(0).equals(item.getDelivered())
                     || (item.getBossFacts() != null && item.getBossFacts().blocked())) {
                 filter("已操作或命中过滤规则");
+                resumeMatchService.skipSelected(item, Reason.FILTERED);
                 continue;
             }
             com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
                     safetyGuard.checkBeforeDelivery(item.getCompanyName(), item.getJobName(), blackCompanyRoles);
             if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
                 filter("同公司同类拒投");
+                resumeMatchService.skipSelected(item, Reason.FILTERED);
                 log.info("被过滤：{}", guard.reason());
                 continue;
             }
@@ -332,10 +342,18 @@ public class Boss {
                 progressCallback.accept("精准投递已选岗位：" + job.getJobName(), i + 1, total);
             }
             String preferredMsg = item.getDeliveryReview().message();
+            resumeMatchService.checkSelectedItem(item);
             if (!recordDetailAttempt()) break;
             if (deliverOnDetailPage(item.getKeyword() != null ? item.getKeyword() : "", job, item.getJobUrl(), preferredMsg, null, item)) {
                 delivered++;
                 if (!limitReached) safetyGuard.humanPacedWaitAndMaybeBreak(this::isStopRequested, this::emitStatus);
+            } else if (item.getSelectedBatchId() != null && !limitReached && !safetyGuard.isTripped()
+                    && !isStopRequested()) {
+                if (!resumeMatchService.selectionSettled(List.of(item))) {
+                    stopRun("当前岗位或页面结果不明确，已暂停本批，请核实");
+                } else {
+                    safetyGuard.humanPacedWaitAndMaybeBreak(this::isStopRequested, this::emitStatus);
+                }
             }
             if (limitReached || safetyGuard.isTripped()) break;
         }
@@ -1526,6 +1544,8 @@ public class Boss {
         if (existingPopup == null && chatBlocked()) return false;
         Page detailPage = existingPopup != null ? existingPopup : page.context().newPage();
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
+            boolean selected = candidate != null && candidate.getSelectedBatchId() != null;
+            if (selected) navigator.monitorSelection(candidate, safetyGuard);
             // 已产生的弹窗仍归本轮清理；停止或接管后不再发起导航，也不等待页面加载。
             if (chatBlocked()) return false;
             if (existingPopup == null) {
@@ -1548,7 +1568,11 @@ public class Boss {
             }
             String id = extractEncryptId(detailUrl);
             if (id == null || !id.equals(extractEncryptId(detailPage.url()))) return note("详情跳转不符，待核实");
-            if (blockClosedPage(detailPage, id)) return false;
+            if (selected && PlatformFeedback.before(detailPage, candidate, resumeMatchService, safetyGuard)) return false;
+            if (blockClosedPage(detailPage, id)) {
+                if (selected) resumeMatchService.skipSelected(candidate, Reason.CLOSED);
+                return false;
+            }
             // 进入详情页后先自然停顿阅读并温和下滑，避免秒点「立即沟通」
             com.getjobs.worker.common.HumanBehaviorPacer.dwellOnJobCard(
                     detailPage, "div.job-sec-text, .job-detail-section",
@@ -1556,7 +1580,8 @@ public class Boss {
                     safetyGuard.getPreset(), this::isStopRequested);
 
             // 3. 根据开关选择是否允许对已沟通过的Boss再次发送消息
-            Locator chatBtn = detailPage.locator("a.btn-startchat, a.op-btn-chat");
+            Locator chatBtn = selected ? detailPage.locator("a.btn-startchat:visible, a.op-btn-chat:visible")
+                    : detailPage.locator("a.btn-startchat, a.op-btn-chat").first();
             boolean foundChatBtn = false;
             boolean repeatChat = false;
             String repeatMessage = null;
@@ -1567,11 +1592,17 @@ public class Boss {
                 if (checkDetailPageRiskAndTrip(detailPage) || !id.equals(extractEncryptId(detailPage.url()))) {
                     return note("详情状态变化，待核实");
                 }
-                if (blockClosedPage(detailPage, id)) return false;
-                if (chatBtn.count() > 0 && chatBtn.first().isVisible() && !chatBtn.first().isDisabled()) {
-                    String buttonText = chatBtn.first().textContent();
+                if (selected && PlatformFeedback.before(detailPage, candidate, resumeMatchService, safetyGuard)) return false;
+                if (blockClosedPage(detailPage, id)) {
+                    if (selected) resumeMatchService.skipSelected(candidate, Reason.CLOSED);
+                    return false;
+                }
+                if (selected && chatBtn.count() > 1) return note("存在多个沟通入口，未点击，请核对原岗位");
+                if (chatBtn.count() == 1 && chatBtn.isVisible() && !chatBtn.isDisabled()) {
+                    String buttonText = chatBtn.textContent();
                     if (buttonText != null && buttonText.contains("继续沟通")
                             && !allowRepeat) {
+                        if (selected) resumeMatchService.skipSelected(candidate, Reason.ALREADY);
                         return note("已沟通，未开启重复沟通");
                     }
                     if (buttonText != null && (buttonText.contains("立即沟通")
@@ -1597,12 +1628,18 @@ public class Boss {
                 stopRun("未能核实本机岗位记录，未发起沟通");
                 return false;
             }
+            if (!selected && resumeMatchService.protectedFromAutomaticDelivery(candidate.getId())) {
+                filter("定向任务已保护该岗位，未自动重试");
+                return false;
+            }
             if (candidate.isArchivedForDelivery()) {
                 filter("岗位已手动归档");
+                if (selected) resumeMatchService.skipSelected(candidate, Reason.FILTERED);
                 return false;
             }
             if (bossService.isPostingClosed(id)) {
                 filter("岗位已关闭");
+                if (selected) resumeMatchService.skipSelected(candidate, Reason.CLOSED);
                 return false;
             }
             if (review != null && (!resumeMatchService.isSelectionCurrent(candidate)
@@ -1639,9 +1676,10 @@ public class Boss {
             boolean repeat = repeatChat;
             initiated = DeliveryAttempt.perform(resumeMatchService, safetyGuard, "boss", List.of(candidate),
                     this::isStopRequested, () -> DeliverySelection.matchesTarget(candidate, detailPage.url())
-                            && !chatBtn.first().isDisabled() && !bossService.isPostingClosed(id)
+                            && !chatBtn.isDisabled() && !bossService.isPostingClosed(id)
+                            && (!selected || navigator.readyForSelectedEntry(chatBtn, repeat))
                             && (review == null || resumeMatchService.isSelectionCurrent(candidate)),
-                    () -> sendGreeting(navigator, chatBtn.first(), repeat, allowRepeat, candidate, id, message),
+                    () -> sendGreeting(navigator, chatBtn, repeat, allowRepeat, candidate, id, message),
                     repeat && allowRepeat, target -> {
                         String hrId = encryptIdToUserId.get(id);
                         if (hrId != null) bossService.updateDeliveryStatus(id, hrId, "已投递");
@@ -1660,7 +1698,7 @@ public class Boss {
         }
     }
 
-    private record ChatTarget(Page page, String url, JSHandle thread) {}
+    private record ChatTarget(Page page, String url, JSHandle thread, BossChatNavigator selectedNavigator) {}
 
     private boolean wantsAttachment(JobMatchCandidateEntity candidate) {
         var review = candidate.getDeliveryReview();
@@ -1680,40 +1718,95 @@ public class Boss {
         String chatUrl = target.url();
         if (!ResumeMatchService.isAllowedPlatformJobUrl("boss", chatUrl)
                 || (chatUrl.contains("/job_detail/") && !DeliverySelection.matchesTarget(candidate, chatUrl))) return null;
-        Locator input = chat.input().first();
+        Locator input = chat.input();
+        boolean selected = candidate.getSelectedBatchId() != null;
+        // 输入前固定同一文档、输入框与消息列表，不能把一份旧草稿或切换后的聊天当成本岗。
+        JSHandle thread = selected || wantsAttachment(candidate) && !safetyGuard.shouldSuppressFirstImgResume()
+                ? captureChatThread(input, message) : null;
+        var current = new ChatTarget(target, chatUrl, thread, selected ? navigator : null);
+        if (selected && (!chatStillActive(current) || !sameComposer(input, thread)
+                || PlatformFeedback.inspect(target, "boss") != PlatformFeedback.Signal.CLEAR
+                || !Boolean.TRUE.equals(input.evaluate("el => !(el.value ?? el.innerText ?? '').trim()")))) return null;
+        if (navigator.pauseForOutgoing(target, repeat)) return null;
         com.getjobs.worker.common.HumanBehaviorPacer.typeGreetingNaturally(target, input, message, this::isStopRequested);
         if (isStopRequested()) return null;
         Locator send = target.locator("div.send-message, button[type='send'].btn-send, button.btn-send");
-        if (send.count() != 1 || send.first().isDisabled()) return null;
-        // 在文字点击前固定输入框、消息列表和已有消息。页面关闭时释放，不能换窗口或换会话补发。
-        JSHandle thread = wantsAttachment(candidate) && !safetyGuard.shouldSuppressFirstImgResume()
-                ? captureChatThread(input, message) : null;
+        if (send.count() != 1 || send.isDisabled()) return null;
         Object actual = input.evaluate("el => typeof el.value === 'string' ? el.value : el.innerText");
         if (!(actual instanceof String text) || !message.replace("\r\n", "\n").equals(text.replace("\r\n", "\n"))
                 || (candidate.getDeliveryReview() != null && !resumeMatchService.isSelectionCurrent(candidate))
-                || !chatUrl.equals(target.url()) || bossService.isPostingClosed(id)
-                || chatBlocked()) {
+                || bossService.isPostingClosed(id) || !chatStillActive(current)
+                || selected && (PlatformFeedback.inspect(target, "boss") != PlatformFeedback.Signal.CLEAR
+                        || !sameComposer(input, thread))) {
             note("发送前岗位、输入内容或材料已变化，未点击文字发送");
             return null;
         }
-        send.first().click();
+        if (navigator.pauseForOutgoing(target, repeat)) return null;
+        send.click();
+        if (candidate.getSelectedBatchId() != null) resumeMatchService.noteSelectedSignal(candidate, Reason.TEXT);
         if (!Integer.valueOf(1).equals(candidate.getDelivered())) candidate.setGreetingDraft(message);
-        return new ChatTarget(target, chatUrl, thread);
+        return current;
+    }
+
+    private static boolean sameComposer(Locator input, JSHandle thread) {
+        return thread != null && Boolean.TRUE.equals(input.evaluate("""
+                (el, chat) => !!chat && chat.input === el && chat.record() === chat.root
+                    && chat.mine().length === chat.previous.size && chat.mine().every(node => chat.previous.has(node))
+                """, thread));
     }
 
     private void sendAttachmentIfRequested(ChatTarget target, JobMatchCandidateEntity candidate) {
-        if (!wantsAttachment(candidate)) return;
-        if (safetyGuard.shouldSuppressFirstImgResume()) {
-            note("当前节奏暂不发图片简历");
+        boolean selected = candidate.getSelectedBatchId() != null;
+        boolean requested = wantsAttachment(candidate);
+        boolean suppressed = requested && safetyGuard.shouldSuppressFirstImgResume();
+        if (!requested || suppressed) {
+            if (suppressed) note("当前节奏暂不发图片简历");
+            if (selected && !observedOwnText(target))
+                safetyGuard.tripForHumanTakeover("boss", "文字已点击，聊天记录未获确认，额度已保留，请在原平台核实", null);
             return;
         }
+        if (selected) {
+            target.page().waitForTimeout(450);
+            if (blockedAfterText(target, candidate)) return;
+        }
         com.getjobs.worker.common.HumanBehaviorPacer.preImageUploadPause(safetyGuard.getPreset(), this::isStopRequested);
+        if (selected && blockedAfterText(target, candidate)) return;
         if (!sendImageResume(target, candidate)) {
             note("图片简历未获确认");
             safetyGuard.tripForHumanTakeover("boss", "文字已点击，图片未获确认，额度已保留，请在原平台核实", null);
             return;
         }
+        if (selected) resumeMatchService.noteSelectedSignal(candidate, Reason.IMAGE);
         imageConfirmed++;
+    }
+
+    /** 无图也需确认同一会话内本次文字已稳定出现；这不是对方已收件的证明。 */
+    private boolean observedOwnText(ChatTarget target) {
+        if (target.thread() == null) return false;
+        boolean seen = false;
+        for (int i = 0; i < 5 && chatStillActive(target); i++) {
+            target.page().waitForTimeout(i == 0 ? 450 : 350);
+            if (!chatStillActive(target) || PlatformFeedback.inspect(target.page(), "boss") != PlatformFeedback.Signal.CLEAR)
+                return false;
+            String state = attachmentState(target);
+            if ("lost".equals(state) || "image".equals(state)) return false;
+            if (seen && "ready".equals(state)) return chatStillActive(target);
+            seen = "ready".equals(state);
+        }
+        return false;
+    }
+
+    private boolean blockedAfterText(ChatTarget target, JobMatchCandidateEntity candidate) {
+        var signal = chatStillActive(target) ? PlatformFeedback.inspect(target.page(), "boss") : PlatformFeedback.Signal.UNKNOWN;
+        if (signal == PlatformFeedback.Signal.CLEAR) return false;
+        if (signal == PlatformFeedback.Signal.ATTACHMENT_DECLINED && target.thread() != null
+                && "ready".equals(attachmentState(target)) && chatStillActive(target)) {
+            resumeMatchService.noteSelectedSignal(candidate, Reason.ATTACHMENT_DECLINED);
+            note("文字已出现，对方明确不接收图片简历");
+            return true;
+        }
+        safetyGuard.tripForHumanTakeover("boss", "文字已点击，平台反馈未确认，额度已保留，请在原平台核实", null);
+        return true;
     }
 
     static String closedStatus(Page detail) {
@@ -1866,7 +1959,8 @@ public class Boss {
     }
 
     private boolean chatStillActive(ChatTarget target) {
-        return !target.page().isClosed() && target.url().equals(target.page().url()) && !chatBlocked();
+        return !target.page().isClosed() && target.url().equals(target.page().url()) && !chatBlocked()
+                && (target.selectedNavigator() == null || target.selectedNavigator().boundToSelection(target.page()));
     }
 
     private boolean sendImageResume(ChatTarget target, JobMatchCandidateEntity candidate) {
@@ -1893,20 +1987,22 @@ public class Boss {
             String id = extractEncryptId(candidate.getJobUrl());
             if (id == null || bossService.isPostingClosed(id) || closedStatus(target.page()) != null
                     || checkDetailPageRiskAndTrip(target.page()) || inputs.count() != 1
+                    || candidate.getSelectedBatchId() != null && PlatformFeedback.inspect(target.page(), "boss") != PlatformFeedback.Signal.CLEAR
                     || !Boolean.TRUE.equals(upload.evaluate("el => el.isConnected && !el.disabled"))
                     || !"ready".equals(attachmentState(target)) || !chatStillActive(target)) return false;
             upload.setInputFiles(new FilePayload(image.name(), image.contentType(), image.bytes()));
-            return waitForImageMessageSent(target);
+            return waitForImageMessageSent(target, candidate.getSelectedBatchId() != null);
         } catch (java.io.IOException | RuntimeException error) {
             log.warn("图片简历未获确认：{}", error.getClass().getSimpleName());
             return false;
         }
     }
 
-    private boolean waitForImageMessageSent(ChatTarget target) {
+    private boolean waitForImageMessageSent(ChatTarget target, boolean selected) {
         int stableSeconds = 0;
         for (int second = 0; second < IMAGE_SEND_CONFIRM_TIMEOUT_SECONDS; second++) {
             if (!chatStillActive(target)) return false;
+            if (selected && PlatformFeedback.inspect(target.page(), "boss") != PlatformFeedback.Signal.CLEAR) return false;
             String state = attachmentState(target);
             if ("lost".equals(state)) return false;
             // 连续三次读到同一会话的新图片，避免把刚插入的临时消息当成完成。

@@ -43,6 +43,11 @@ public class JobMatchCandidateEntity {
     @TableField(exist = false)
     private DeliveryReview deliveryReview;
 
+    /** 只由受理时写入内存，防止普通抓岗误推进本人的定向清单。 */
+    @JsonIgnore
+    @TableField(exist = false)
+    private String selectedBatchId;
+
     /** 仅在读取时关联本机岗位观察，不再存一份 HR 资料或改变原始评分。 */
     public record BossFacts(String activity, String observedAt, String status, boolean closed,
                             String blacklistReason, String outsourcingReason) {

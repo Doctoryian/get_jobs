@@ -3,6 +3,8 @@ package com.getjobs.worker.liepin;
 import com.getjobs.worker.utils.PlaywrightUtil;
 import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.worker.common.DeliveryAttempt;
+import com.getjobs.worker.common.PlatformFeedback;
+import com.getjobs.application.service.SelectedDeliveryQueue.Reason;
 import com.getjobs.worker.service.StandardJobService;
 import com.getjobs.application.service.LiepinService;
 import com.getjobs.application.entity.LiepinEntity;
@@ -187,6 +189,7 @@ public class Liepin implements StandardJobService.Worker {
             com.getjobs.worker.common.DeliverySafetyGuard.CheckResult guard =
                     safetyGuard.checkBeforeDelivery(item.getCompanyName(), item.getJobName(), rejectedRoles);
             if (guard.decision() == com.getjobs.worker.common.DeliverySafetyGuard.Decision.SKIP_COMPANY_ROLE_REJECTED) {
+                resumeMatchService.skipSelected(item, Reason.FILTERED);
                 log.info("[猎聘] {}", guard.reason());
                 continue;
             }
@@ -197,9 +200,14 @@ public class Liepin implements StandardJobService.Worker {
             }
             Page detailPage = null;
             try {
+                resumeMatchService.checkSelectedItem(item);
                 info(String.format("正在定向投递 (%d/%d)：%s · %s", idx + 1, candidates.size(), item.getCompanyName(), item.getJobName()));
                 detailPage = page.context().newPage();
-                detailPage.navigate(item.getJobUrl().trim(), new Page.NavigateOptions().setTimeout(30000));
+                var response = detailPage.navigate(item.getJobUrl().trim(), new Page.NavigateOptions().setTimeout(30000));
+                if (response != null && !response.ok()) {
+                    safetyGuard.tripForHumanTakeover("liepin", "岗位页面加载失败，未点击，请核实登录和网络", null);
+                    break;
+                }
                 com.getjobs.worker.common.HumanBehaviorPacer.dwellOnJobCard(
                         detailPage, ".job-intro-container, .paragraph-box",
                         item.getJdSummary() != null ? item.getJdSummary().length() : 160,
@@ -207,32 +215,36 @@ public class Liepin implements StandardJobService.Worker {
                 if (checkPageRiskAndTrip(detailPage)) {
                     break;
                 }
-                Locator chatBtn = detailPage.locator("button:has-text('聊一聊'), a:has-text('聊一聊'), button:has-text('立即沟通')").first();
-                if (chatBtn.count() > 0 && chatBtn.isVisible()) {
+                if (PlatformFeedback.before(detailPage, item, resumeMatchService, safetyGuard)) {
+                    if (safetyGuard.isTripped()) break;
+                    continue;
+                }
+                Locator chatBtn = detailPage.locator("button:has-text('聊一聊'):visible, a:has-text('聊一聊'):visible, button:has-text('立即沟通'):visible");
+                if (chatBtn.count() == 1 && chatBtn.isVisible()) {
                     if (shouldStop() || safetyGuard.isTripped() || !resumeMatchService.isSelectionCurrent(item)
                             || !DeliverySelection.matchesTarget(item, detailPage.url()) || chatBtn.isDisabled() || shouldStop()) {
                         info("岗位或材料已变化、按钮不可用或任务已停止，未点击，暂停本批");
                         break;
                     }
                     Page target = detailPage;
-                    boolean clicked = DeliveryAttempt.click(resumeMatchService, safetyGuard, "liepin", List.of(item),
+                    boolean clicked = DeliveryAttempt.clickSelected(resumeMatchService, safetyGuard, item,
                             this::shouldStop, () -> DeliverySelection.matchesTarget(item, target.url())
-                                    && !chatBtn.isDisabled() && resumeMatchService.isSelectionCurrent(item), chatBtn::click);
+                                    && !chatBtn.isDisabled() && resumeMatchService.isSelectionCurrent(item),
+                            target, chatBtn, () -> checkPageRiskAndTrip(target));
                     if (clicked) sent++;
-                    if (!clicked || safetyGuard.isTripped()) {
+                    if (safetyGuard.isTripped() || !clicked && !resumeMatchService.selectionSettled(List.of(item))) {
                         if (safetyGuard.isTripped()) info(safetyGuard.getTrippedReason());
                         break;
                     }
-                    PlaywrightUtil.sleep(2);
                     safetyGuard.humanPacedWaitAndMaybeBreak(this::shouldStop, this::info);
                 } else {
-                    log.warn("[猎聘] 定向投递未找到聊一聊按钮: {}", item.getJobUrl());
-                }
-            } catch (Exception e) {
-                log.warn("[猎聘] 定向投递失败 ({} - {}): {}", item.getCompanyName(), item.getJobName(), e.getMessage());
-                if (safetyGuard.recordErrorAndCheckBreaker("猎聘", e.getMessage(), notificationService)) {
+                    safetyGuard.tripForHumanTakeover("liepin", "未找到唯一可见的聊一聊按钮，请核对岗位状态", null);
                     break;
                 }
+            } catch (Exception e) {
+                log.warn("[猎聘] 定向操作中断：{}", e.getClass().getSimpleName());
+                safetyGuard.tripForHumanTakeover("liepin", "页面或本机记录不可用，请先核对当前岗位", null);
+                break;
             } finally {
                 if (detailPage != null) {
                     try {
@@ -782,7 +794,9 @@ public class Liepin implements StandardJobService.Worker {
                     info(String.format("[猎聘] 抓岗达标(%d分)：%s · %s", aiScore.score(), companyName, jobName));
                     continue;
                 }
-                if (candidate == null || candidate.getId() == null || candidate.isArchivedForDelivery() || Integer.valueOf(1).equals(candidate.getDelivered())) continue;
+                if (candidate == null || candidate.getId() == null || candidate.isArchivedForDelivery()
+                        || Integer.valueOf(1).equals(candidate.getDelivered())
+                        || resumeMatchService.protectedFromAutomaticDelivery(candidate.getId())) continue;
                 com.getjobs.worker.common.HumanBehaviorPacer.interruptibleSleepMillis(
                         com.getjobs.worker.common.HumanBehaviorPacer.sampleHumanDelayMillis(280L, 760L), this::shouldStop);
                 Locator chat = button;

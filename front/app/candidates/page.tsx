@@ -33,10 +33,11 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { API_BASE } from '@/lib/api'
-import { bossDetailBlock, deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
+import { bossDetailBlock, deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus, type SelectedBatch } from '@/lib/delivery-status'
 import { BossCapacity, BossLastRun, OperationUsage, bossBlock, type BossQuota, type BossReport } from '@/app/components/BossStatus'
 import CompanyDossierDrawer from '@/app/components/CompanyDossierDrawer'
 import DeliveryReviewDialog from '@/app/components/DeliveryReviewDialog'
+import SelectedDeliveryPanel from '@/app/components/SelectedDeliveryPanel'
 import PageHeader from '@/app/components/PageHeader'
 import JevReview from './JevReview'
 import CandidateDecision from './CandidateDecision'
@@ -298,7 +299,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     return params
   }, [platform, lane, view, target, decision, minScoreFilter, queryText, onlyDoubleRest, hideRedFlags, prefs])
 
-  const loadAll = useCallback(async function refresh(manual = false) {
+  const loadAll = useCallback(async function refresh(manual = false): Promise<DeliveryStatus | null | undefined> {
     // 保存结束后由下方 effect 按最新筛选重读，期间不让焦点或轮询带回旧门槛。
     if (savingPolicy || prefs === null) return
     currentRequest.current?.abort()
@@ -325,7 +326,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       ])
       if (signal.aborted) return
       // 保存期间发出的旧列表不能覆盖刚写入的草稿。
-      if (revision !== draftRevision.current) return void refresh(manual)
+      if (revision !== draftRevision.current) return refresh(manual)
       if (!pool?.success || !Array.isArray(pool.items) || !Number.isSafeInteger(pool.total)) {
         throw new Error('候选池响应不完整')
       }
@@ -358,6 +359,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       }
       setRiskStatus(risk?.data ?? null)
       setBossStatus(boss)
+      return current
     } catch (failure) {
       if (signal.aborted) return
       setMinimum(null)
@@ -429,6 +431,9 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const scanLabel = platform === 'all' ? '全平台抓岗预览' : `${scopeLabel} 抓岗预览`
   const executing = !!(schedStatus?.busy || schedStatus?.running || bossStatus?.isRunning)
   const pending = !executing ? schedStatus?.pendingDelivery : null
+  const batch = schedStatus?.selectedBatch
+  const unfinished = batch?.items.filter(item => item.state === 'WAITING' || item.state === 'CHECKING')
+  const clearBlocked = unfinished?.some(item => platform === 'all' || item.platform === platform)
   const requestBlock = uncertain ? '上次请求结果不明，请先刷新岗位和额度并核实记录' :
     executing ? '已有任务在运行，请等待退出' : riskStatus?.activeAlert ? '请先处理人工接管提醒' : ''
   const sharedBlock = requestBlock || deliveryBlock(schedStatus)
@@ -464,14 +469,39 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     refreshCurrent()
   }
 
-  const acknowledge = async () => {
-    if (!pending || sending || uncertain || !window.confirm(`已在${PLATFORM_META[pending.platform].label}逐项核实这 ${pending.candidateIds.length} 个岗位？\n只解除本次暂停，不退还已用额度，不标记为成功，也不会重试。已开启的定时规则将在后续时段继续生效。`)) return
+  const acknowledge = async (continueAfter = false) => {
+    const next = continueAfter ? '解除后仅打开剩余岗位核对单，确认前不会启动。' : '只解除本次暂停，不启动任务。'
+    if (!pending || sending || uncertain || !window.confirm(`已在${PLATFORM_META[pending.platform].label}逐项核实这 ${pending.candidateIds.length} 个岗位？\n${next}不退还已用额度，不标记为成功，也不会重试。已开启的定时规则将在后续时段继续生效。`)) return
     setQueueBusy(true)
     const reply = await postTask(`${API_BASE}/api/match/ack-delivery`, '解除暂停', { id: pending.id, reviewed: true })
     setUncertain(reply.kind === 'unknown')
     showNotice(reply.text, reply.kind !== 'accepted')
     setQueueBusy(false)
-    refreshCurrent()
+    const current = await activeLoader.current?.()
+    return reply.kind === 'accepted' ? current : null
+  }
+
+  const recoveryBlock = (items: CandidateItem[]) => {
+    const bosses = items.filter(item => item.platform === 'boss').length
+    return requestBlock || deliveryBlock(schedStatus, items.length) ||
+      (items.some(item => greetingDrafts[item.id] || savingGreetingId === item.id || insightBusyId === item.id)
+        ? '有未保存或正在生成的开场白，请返回处理后重新核对' : '') ||
+      (bosses ? bossBlock(riskStatus) || bossDetailBlock(bosses, riskStatus) : '')
+  }
+
+  const handleRecovery = async (action: 'resume' | 'end', source: SelectedBatch, chosen: CandidateItem[]) => {
+    if (!batch || pending || sending || executing || uncertain || batch.id !== source.id || batch.version !== source.version ||
+      (action === 'resume' && (!chosen.length || recoveryBlock(chosen)))) return
+    setQueueBusy(true)
+    const reply = await postTask(`${API_BASE}/api/match/selected-batch/${action}`, action === 'resume' ? '继续本批' : '结束本批', {
+      batchId: source.id, version: source.version, confirmed: true,
+      ...(action === 'resume' ? { sameAccount: true, ...deliveryRequest(chosen) } : {}),
+    })
+    setUncertain(reply.kind === 'unknown')
+    if (action === 'resume' && reply.kind !== 'rejected') setSelectedDrafts(new Map())
+    showNotice(reply.text, reply.kind !== 'accepted')
+    setQueueBusy(false)
+    await activeLoader.current?.()
   }
 
   const visibleCandidates = candidates
@@ -481,6 +511,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     function onKeyDown(event: KeyboardEvent) {
       if (event.ctrlKey || event.metaKey || event.altKey || dossierTarget || reviewing || editingPrefs || conditionTarget || choiceBusy !== null) return
       const el = event.target as HTMLElement | null
+      // 续投核对单在独立面板中打开，列表快捷键不能改变遮罩后的勾选或再弹出企业档案。
+      if (document.querySelector('dialog[open]')) return
       const isTextInput = !!el && (
         el.tagName === 'TEXTAREA' ||
         el.tagName === 'SELECT' ||
@@ -540,7 +572,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   }
   const blockedDraft = selection.find(draftIssue)
   const bossBusy = bossStatus?.isRunning ? 'BOSS 正在运行，请等待任务结束' : ''
-  const sharedSelectionBlock = requestBlock || deliveryBlock(schedStatus, selectedDrafts.size)
+  const sharedSelectionBlock = requestBlock || deliveryBlock(schedStatus, selectedDrafts.size) ||
+    (unfinished?.length ? '请先在上方「最近定向任务」处理余项或结束本批，再启动新清单' : '')
   const bossCount = selection.filter(item => item.platform === 'boss').length
   const selectionBlock = selectedDrafts.size ? sharedSelectionBlock ||
     (bossCount ? bossBlock(riskStatus) || bossDetailBlock(bossCount, riskStatus) : '') : ''
@@ -856,7 +889,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   }
 
   const handleClearPool = async () => {
-    if (cannotClear) return
+    if (cannotClear || clearBlocked) return
     const scope = platform === 'all' ? '全部平台' : PLATFORM_META[platform].label
     if (!window.confirm(clearPoolPrompt(scope))) return
     try {
@@ -1014,7 +1047,10 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         </div>
       )}
 
-      {pending && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+      {batch && schedStatus && <SelectedDeliveryPanel key={batch.id} batch={batch} status={schedStatus}
+        minimum={minimum} disabled={sending || executing || uncertain || !!reviewing} blockFor={recoveryBlock}
+        onVerify={acknowledge} onAction={handleRecovery} refresh={refreshCurrent} />}
+      {pending && !pending.batchId && <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900 dark:border-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
         <div className="space-y-1">
           <strong>结果待核实 · {PLATFORM_META[pending.platform].label} · {pending.startedAt.replace('T', ' ')}</strong>
           <p>已保留 {pending.candidateIds.length} 个岗位的额度。请对照原平台的沟通或申请记录，系统不会自动重试。</p>
@@ -1280,7 +1316,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                 <FileText className="mr-1 h-3.5 w-3.5" />
                 导出本页 MD
               </Button>
-              {lane !== 'EXCLUDED' && <Button type="button" size="sm" variant="ghost" disabled={cannotClear} onClick={() => void handleClearPool()}>
+              {lane !== 'EXCLUDED' && <Button type="button" size="sm" variant="ghost" disabled={cannotClear || clearBlocked}
+                title={clearBlocked ? '请先处理余项或结束本批，再清空候选记录' : undefined} onClick={() => void handleClearPool()}>
                 <Trash2 className="mr-1 h-3.5 w-3.5" />
                 清空当前池
               </Button>}

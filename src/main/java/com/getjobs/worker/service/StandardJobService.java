@@ -98,7 +98,8 @@ public abstract class StandardJobService extends ManagedJobService {
                 return items == null ? worker.execute() : worker.deliverCandidates(items);
             });
             if (worker.pauseReason() != null) run.pause(worker.pauseReason());
-            if (items != null && count < items.size()) run.pause("部分岗位未操作，请重新核对");
+            if (items != null && count < items.size() && !run.getAsBoolean() && !resumeMatchService.selectionSettled(items))
+                run.pause("部分岗位未操作，请重新核对");
             return count;
         } catch (RuntimeException failure) {
             log.warn("{} 任务中断：{}", platform, failure.getClass().getSimpleName());

@@ -748,6 +748,190 @@ def check_closure(page, helpers, recorded, origin):
     assert helpers["state"](page) == fixture
 
 
+def check_selected_queue(page, helpers, origin, pictures):
+    """Recover only explicitly reviewed, never-started rows. Every external operation is a stub."""
+    button = helpers["button"]
+    batch_id = "ca5ee071-6195-4e3a-83e4-aba38349ed1b"
+    started = "2026-12-22T11:30:01"
+    rows = [{"candidateId": i, "platform": "boss" if i <= 2 else "liepin", "state": "WAITING",
+             "reason": "NONE", "jobName": f"分析工程师 {i}", "companyName": f"合成伙伴 {i}"} for i in range(1, 6)]
+    rows[0].update(state="REJECTED", reason="EXPERIENCE")
+    rows[1].update(state="TEXT_UNCERTAIN", reason="TEXT")
+    batch = {"id": batch_id, "version": 6, "startedAt": started, "items": rows}
+    pending = {"id": "text-hold", "batchId": batch_id, "startedAt": "2026-12-23T09:15:42",
+               "platform": "boss", "candidateIds": [2]}
+    state = {"enabled": False, "timesText": "09:30", "dailyLimit": 8, "todayDeliveredCount": 1,
+             "deliverySlots": 0, "deliveryBlockedReason": "结果待核实", "previewBlockedReason": None,
+             "busy": False, "running": False, "pendingDelivery": pending, "selectedBatch": batch}
+    candidates = [{"id": i, "platform": "liepin", "companyName": f"合成伙伴 {i}", "jobName": f"分析工程师 {i}",
+                   "delivered": 0, "decision": "MATCH", "score": 88, "jdSummary": "数据建模与 SQL 分析",
+                   "jobUrl": f"https://www.liepin.com/job/10{i}.shtml", "deliveryReview": {"revision": str(i) * 64}}
+                  for i in (3, 5)]
+    writes = []
+    previews = []
+    page.add_init_script("""window.EventSource = class extends EventTarget {
+      constructor() { super(); queueMicrotask(() => this.dispatchEvent(new MessageEvent('connected',
+        {data:JSON.stringify({bossLoggedIn:true,liepinLoggedIn:true,job51LoggedIn:true,zhilianLoggedIn:true})}))) }
+      close() {}
+    }""")
+
+    def reply(route):
+        req = route.request
+        path = urlsplit(req.url).path
+        if req.method == "GET":
+            if path == "/api/match/schedule":
+                return route.fulfill(json={"success": True, "data": state})
+            if path == "/api/match/profile":
+                return route.fulfill(json={"success": True, "data": {"minScore": 70, "versions": []}})
+            if path == "/api/match/candidates":
+                return route.fulfill(json={"success": True, "items": candidates, "total": len(candidates),
+                                           "page": 1, "minScore": 70})
+            if path == "/api/liepin/config":
+                return route.fulfill(json={"config": {}, "options": {"city": []}})
+            if path in ("/api/boss/status", "/api/liepin/status"):
+                return route.fulfill(json={"isRunning": False})
+            return route.fallback()
+        data = req.post_data_json
+        if path == "/api/match/selected-batch/review":
+            assert data == {"batchId": batch_id, "version": batch["version"]} and not state["pendingDelivery"]
+            previews.append(data)
+            return route.fulfill(json={"success": True, "data": {**data, "items": candidates, "blockedIds": [4]}})
+        writes.append((path, data))
+        if path == "/api/match/ack-delivery":
+            assert data == {"id": "text-hold", "reviewed": True}
+            state.update(pendingDelivery=None, deliverySlots=1, deliveryBlockedReason=None)
+            rows[1]["state"] = "REVIEWED"
+            batch["version"] += 1
+            return route.fulfill(json={"success": True, "message": "已核实，未重新发送"})
+        if path == "/api/match/selected-batch/resume":
+            assert data == {"batchId": batch_id, "version": 7, "confirmed": True, "sameAccount": True,
+                            "candidateIds": [5], "expectedGreetings": {"5": ""}, "expectedReviews": {"5": "5" * 64}}
+            rows[4].update(state="INITIATED")
+            batch["version"] += 1
+            # 已受理但丢失响应，不能由页面自动重放。
+            return route.abort("connectionreset")
+        if path == "/api/match/selected-batch/end":
+            assert batch["version"] in (8, 11)
+            assert data == {"batchId": batch_id, "version": batch["version"], "confirmed": True}
+            for item in rows:
+                if item["state"] in ("WAITING", "CHECKING"):
+                    item["state"] = "ENDED"
+            batch["version"] += 1
+            return route.fulfill(json={"success": True, "message": "本批已结束"})
+        return route.fallback()
+
+    page.route(origin + "/api/**", reply)
+    page.goto(origin + "/candidates#selected-delivery")
+    panel = page.get_by_role("region", name="最近定向任务")
+    start = button(panel, "核实并继续剩余 3 岗")
+    expect(start).to_be_enabled()
+    expect(panel.get_by_text("待核实 1", exact=True)).to_be_visible()
+    expect(panel).to_contain_text("本批开始 2026-12-22 11:30:01")
+    expect(panel.get_by_role("alert")).to_contain_text("本次操作 2026-12-23 09:15:42")
+    expect(panel.get_by_role("alert").locator("time")).to_have_attribute("datetime", pending["startedAt"])
+    expect(panel.get_by_text("文字已点击，后续结果不明", exact=False)).to_be_visible()
+    panel.get_by_text("查看逐岗结果与原因").press("Enter")
+    expect(panel.get_by_text("工作经历不符", exact=False)).to_be_visible()
+    for theme, width, height in (("light", 1366, 900), ("dark", 1366, 900), ("dark", 390, 844), ("light", 390, 844)):
+        page.set_viewport_size({"width": width, "height": height})
+        if page.locator("html").evaluate("el => el.classList.contains('dark')") != (theme == "dark"):
+            button(page, "切换深色主题" if theme == "dark" else "切换浅色主题").click()
+        page.wait_for_function("dark => document.documentElement.classList.contains('dark') === dark", arg=theme == "dark")
+        helpers["assert_width"](page)
+        assert panel.evaluate("el => el.scrollWidth <= el.clientWidth")
+        if pictures:
+            panel.screenshot(path=pictures / f"queue-{theme}-{width}.png", animations="disabled")
+    page.once("dialog", lambda d: d.dismiss())
+    start.click()
+    assert not writes and not previews
+    page.once("dialog", lambda d: d.accept())
+    start.press("Enter")
+    dialog = page.get_by_role("dialog", name="核对剩余岗位")
+    expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text("本次已排除 1 岗")
+    expect(dialog).to_contain_text("合成伙伴 4")
+    expect(dialog).not_to_contain_text("合成伙伴 2")
+    expect(button(dialog, "确认继续（2）")).to_be_disabled()
+    expect(dialog.get_by_role("alert")).to_contain_text("最多可操作 1 个岗位")
+    background = page.locator("#candidate-card-3 input[type=checkbox]")
+    expect(background).not_to_be_checked()
+    for key in ("j", "y", "b", "e"):
+        page.keyboard.press(key)
+    expect(page.locator("dialog[open]")).to_have_count(1)
+    expect(dialog).to_be_visible()
+    expect(background).not_to_be_checked()
+    assert len(writes) == 1 and len(previews) == 1
+    page.keyboard.press("Escape")
+    expect(dialog).to_have_count(0)
+    page.reload()
+    button(panel, "核对剩余 3 岗").click()
+    expect(dialog).to_be_visible()
+    assert len(writes) == 1 and len(previews) == 2
+    pick = dialog.get_by_role("checkbox", name="合成伙伴 3", exact=False)
+    pick.press("Space")
+    account = dialog.get_by_role("checkbox", name="我已核对所选平台", exact=False)
+    submit = button(dialog, "确认继续（1）")
+    expect(submit).to_be_disabled()
+    account.check()
+    expect(submit).to_be_enabled()
+    pick.check()
+    pick.uncheck()
+    expect(account).not_to_be_checked()
+    account.press("Space")
+    expect(submit).to_be_enabled()
+    assert dialog.evaluate("el => el.scrollWidth <= el.clientWidth")
+    if pictures:
+        dialog.screenshot(path=pictures / "queue-review-mobile.png", animations="disabled")
+    submit.press("Enter")
+    expect(page.get_by_text("上次请求结果不明。", exact=False)).to_be_visible()
+    expect(button(panel, "核对剩余 2 岗")).to_be_disabled()
+    button(page, "刷新岗位和额度").click()
+    expect(button(panel, "核对剩余 2 岗")).to_be_enabled()
+    assert len(writes) == 2
+    page.set_viewport_size({"width": 1366, "height": 900})
+    for path in ("/liepin", "/liepin/analysis"):
+        page.goto(origin + path)
+        link = page.get_by_role("link", name="查看本批", exact=False)
+        expect(link).to_have_attribute("href", "/candidates#selected-delivery")
+        expect(link).to_contain_text("未开始 2")
+        expect(link).to_contain_text("已发起 1")
+    link.click()
+    expect(panel).to_be_visible()
+    page.once("dialog", lambda d: d.dismiss())
+    button(panel, "结束本批").click()
+    assert len(writes) == 2
+    page.once("dialog", lambda d: d.accept())
+    button(panel, "结束本批").click()
+    expect(panel).to_contain_text("没有未开始的岗位")
+    expect(panel).to_contain_text("已结束 2")
+    expect(button(panel, "结束本批")).to_have_count(0)
+    rows.extend([
+        {"candidateId": 6, "platform": "boss", "state": "CONFIRMED", "reason": "IMAGE"},
+        {"candidateId": 7, "platform": "zhilian", "state": "CONFIRMED", "reason": "APPLICATION"},
+    ])
+    batch["version"] += 1
+    state["todayDeliveredCount"] = 5
+    page.reload()
+    expect(panel.get_by_text("已发起 3", exact=True)).to_be_visible()
+    expect(panel.get_by_text("同会话已见图片 1", exact=True)).to_be_visible()
+    expect(panel.get_by_text("平台提示申请成功 1", exact=True)).to_be_visible()
+    expect(panel).not_to_contain_text("其中有回执")
+    assert len(writes) == 3 and len(previews) == 2
+    rows[:] = [{**rows[2], "state": "CHECKING", "reason": "NONE"}]
+    batch["version"] += 1
+    page.reload()
+    expect(panel).to_contain_text("核对中断 1")
+    expect(panel).to_contain_text("不随本批续投")
+    expect(button(panel, "核对剩余 1 岗")).to_have_count(0)
+    expect(button(page, "清空当前池")).to_be_disabled()
+    page.once("dialog", lambda d: d.accept())
+    button(panel, "结束本批").click()
+    expect(panel).to_contain_text("已结束 1")
+    expect(button(panel, "结束本批")).to_have_count(0)
+    assert len(writes) == 4 and len(previews) == 2
+    print("Selected queue: reviewed hold, subset, account, lost reply, reload, end, platform links, themes and keyboard passed")
+
+
 def check_delivery_recovery(page, helpers, origin):
     """Only local receipts: quota, unknown results, stop and schedule confirmation."""
     button = helpers["button"]
@@ -1671,6 +1855,10 @@ def main():
             delivery.on("pageerror", lambda error: errors.append(str(error)))
             check_delivery_recovery(delivery, helpers, origin)
             delivery.close()
+            queue_page = context.new_page()
+            queue_page.on("pageerror", lambda error: errors.append(str(error)))
+            check_selected_queue(queue_page, helpers, origin, args.screenshots)
+            queue_page.close()
             care = context.new_page()
             care.on("pageerror", lambda error: errors.append(str(error)))
             check_preferences(care, helpers, origin, args.screenshots)
