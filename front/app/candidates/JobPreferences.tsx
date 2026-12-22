@@ -1,13 +1,13 @@
 'use client'
 
 import { useState } from 'react'
-import { ArrowRight, Check, ChevronRight, Clock3, SlidersHorizontal } from 'lucide-react'
+import { ArrowRight, Check, Clock3, SlidersHorizontal } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { API_BASE } from '@/lib/api'
 import { JD_SOURCES } from '@/lib/workspace'
 import {
-  conditionNames, confirmedConditions, isClosedCandidate, parseMinutes,
+  conditionNames, isClosedCandidate, parseMinutes,
   type CandidateCare, type CandidateItem, type ConditionKey, type Preferences,
 } from '@/lib/candidate-pool'
 import { CopyButton, Dialog } from '../workspace/ui'
@@ -16,7 +16,8 @@ const lanes = {
   READY: ['可核对投递', '仅显示通过当前门槛、岗位与材料核对的记录。启动前仍会检查额度。'],
   VERIFY: ['需核实', '查看未评分、未达标、缺少材料或命中过滤规则的岗位，原记录不会被删除。'],
   STALE: ['长期未观察', '超过 30 天没有新观察，暂停投递。重新抓到后再判断，不等于岗位已关闭。'],
-  ARCHIVED: ['已归档', '包括手动归档和已确认关闭的未操作岗位。手动恢复不会解除闭岗限制。'],
+  ARCHIVED: ['已归档', '包括普通归档、不再投递和明确关闭的岗位。恢复不会解除闭岗限制。'],
+  EXCLUDED: ['不再投递', '仅跳过同一平台的这个岗位编号，直到你主动恢复。这里不套用已保存的偏好。'],
   ACTED: ['已有操作', '本机曾发起沟通或申请；到原平台核实结果，再转入求职进度。'],
   ALL: ['全部记录', '包含暂不可选的岗位。使用右侧条件核实福利和通勤，不影响既有评分。'],
 } as const
@@ -33,16 +34,22 @@ export function CandidateLanes({ lane, prefs, onLane, edit }: {
   return <div className="space-y-2 border-b pb-3">
     <div className="flex flex-wrap items-center justify-between gap-3">
       <fieldset aria-label="岗位去向" className="flex min-w-0 flex-wrap gap-1 rounded-xl bg-muted/70 p-1">
-        {(Object.keys(lanes) as Lane[]).map(key => <button key={key} type="button" aria-pressed={key === lane}
+        {(Object.keys(lanes) as Lane[]).filter(key => key !== 'EXCLUDED').map(key => <button key={key} type="button"
+          aria-pressed={key === lane || (key === 'ARCHIVED' && lane === 'EXCLUDED')}
           className="min-h-8 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition hover:text-primary aria-pressed:bg-background aria-pressed:text-primary aria-pressed:shadow-sm"
           onClick={() => onLane(key)}>{lanes[key][0]}</button>)}
       </fieldset>
-      <Button variant={labels.length ? 'default' : 'outline'} size="sm" onClick={edit}>
+      {lane !== 'EXCLUDED' && <Button variant={labels.length ? 'default' : 'outline'} size="sm" onClick={edit}>
         <SlidersHorizontal className="mr-1 size-3.5" />我在意的条件{labels.length > 0 && ' · ' + labels.length}
-      </Button>
+      </Button>}
     </div>
+    {(lane === 'ARCHIVED' || lane === 'EXCLUDED') && <fieldset aria-label="归档范围" className="flex flex-wrap gap-2">
+      {(['ARCHIVED', 'EXCLUDED'] as const).map(key => <button key={key} type="button" aria-pressed={key === lane}
+        className="min-h-8 rounded-full border px-3 text-xs font-medium hover:text-primary aria-pressed:border-primary/40 aria-pressed:bg-primary/10 aria-pressed:text-primary"
+        onClick={() => onLane(key)}>{key === 'ARCHIVED' ? '全部归档' : '不再投递'}</button>)}
+    </fieldset>}
     <p className="text-xs leading-5 text-muted-foreground">{lanes[lane][1]}</p>
-    {labels.length > 0 && <p className="text-xs leading-5 text-primary">
+    {lane !== 'EXCLUDED' && labels.length > 0 && <p className="text-xs leading-5 text-primary">
       {prefs.strict ? '只看全部明确满足' : '符合项多的优先'} · {labels.join('、')}。只筛选候选列表，不改变自动找岗规则。
     </p>}
   </div>
@@ -84,18 +91,6 @@ export function PreferenceDialog({ value, close, apply }: { value: Preferences; 
       </div>
     </div>
   </Dialog>
-}
-
-export function CareSummary({ care, edit }: { care: CandidateCare; edit: () => void }) {
-  const highlights = confirmedConditions(care)
-  const shown = highlights.slice(0, 3).map(k => conditionNames[k]).join(' · ')
-  return <button type="button" onClick={edit}
-    className="flex max-w-full flex-wrap items-center gap-x-2 gap-y-1 rounded-lg bg-primary/[.06] px-2.5 py-1.5 text-left text-xs text-primary hover:bg-primary/10">
-    <strong>{care.requested ? '符合 ' + care.matched + '/' + care.requested : '核实岗位条件'}</strong>
-    {shown && <span>{shown}{highlights.length > 3 && ' 等'}</span>}
-    {care.commuteMinutes != null && <span>单程 {care.commuteMinutes} 分钟</span>}
-    <span className="inline-flex items-center">{care.archived ? '查看与恢复' : '查看依据'}<ChevronRight className="size-3.5" /></span>
-  </button>
 }
 
 export function ConditionsDialog({ item, care, prefs, disabled, close, saved }: {
@@ -176,10 +171,14 @@ export function ConditionsDialog({ item, care, prefs, disabled, close, saved }: 
         <summary className="cursor-pointer text-sm font-medium text-primary">核实其他条件（{others.length} 项未提及）</summary>
         <div className="mt-3 grid gap-2 md:grid-cols-2">{others.map(conditionRow)}</div>
       </details>}
-      {!item.delivered && !item.deliveryTrace && !item.radar?.actionPending && (!isClosedCandidate(item) || care.archived) &&
+      {care.excluded && <p className="rounded-xl bg-muted/60 p-3 text-sm">此岗已设为不再投递。编辑条件不会恢复采集，请在卡片上选择「恢复此岗」。</p>}
+      {!care.excluded && !item.delivered && !item.deliveryTrace && !item.radar?.actionPending && (!isClosedCandidate(item) || care.archived) &&
         <label className="flex items-start gap-2 rounded-xl bg-muted/60 p-3 text-sm">
           <input type="checkbox" className="mt-1 accent-primary" disabled={busy} checked={archive} onChange={e => setArchive(e.target.checked)} />
-          <span>手动归档此岗位<span className="mt-1 block text-xs text-muted-foreground">保留记录，重新抓到也不会自动投递。取消勾选并保存可恢复；仍需满足原有投递条件。</span></span>
+          <span>手动归档此岗位<span className="mt-1 block text-xs text-muted-foreground">
+            {care.canExclude === false && (care.stale ? '长期未观察，只能普通归档。' : '岗位编号不可靠，只能普通归档。')}
+            仍会采集岗位变化，但不自动投递。取消勾选并保存可恢复。
+          </span></span>
         </label>}
       {disabled && <p role="status" className="text-sm">任务进行中或状态尚未核实，暂不能修改。</p>}
       {error && <p role="alert" className="text-sm text-destructive">{error}</p>}

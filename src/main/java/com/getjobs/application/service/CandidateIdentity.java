@@ -44,6 +44,15 @@ final class CandidateIdentity {
         return id == null || id.length() > 128 ? null : "id:" + id;
     }
 
+    /** 永久排除不能依赖城市指纹、公司名或搜索页中的 jobId；详情与已存编号冲突时也不猜。 */
+    static String verifiedKey(JobMatchCandidateEntity job) {
+        String key = detailKey(job.getPlatform(), job.getJobUrl());
+        if (key == null || job.getPostingKey() != null && !key.equals(job.getPostingKey())) return null;
+        if ("boss".equals(job.getPlatform()) && job.getEncryptId() != null && !job.getEncryptId().isBlank()
+                && !key.equals("id:" + job.getEncryptId())) return null;
+        return key;
+    }
+
     static String key(JobMatchCandidateEntity job, String platformId) {
         String id = "boss".equals(job.getPlatform()) ? job.getEncryptId() : platformId;
         if (id != null && id.trim().matches("[\\w-]{1,128}")) return "id:" + id.trim();

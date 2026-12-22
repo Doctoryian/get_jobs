@@ -50,7 +50,7 @@ class BossChatNavigatorDomTest {
     @AfterEach void cleanup() { context.close(); }
 
     @ParameterizedTest
-    @CsvSource({"ok,1", "write-failed,0", "stop-during-write,0"})
+    @CsvSource({"ok,1", "write-failed,0", "stop-during-write,0", "excluded,0"})
     void detailQuotaMustBeRecordedBeforeAnAutomaticClick(String scenario, int clicks) {
         var events = new ArrayList<String>();
         var stopped = new AtomicBoolean();
@@ -59,7 +59,8 @@ class BossChatNavigatorDomTest {
             if (route.request().url().startsWith("https://www.zhipin.com/web/geek/jobs?")) {
                 route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
                         <ul class="rec-job-list"><li class="job-card-box"
-                          onclick="console.log('click'); fetch('/wapi/zpgeek/job/detail.json')">合成岗位</li></ul>
+                          onclick="console.log('click'); fetch('/wapi/zpgeek/job/detail.json')">
+                          <a href="/job_detail/skip_this.html" onclick="event.preventDefault()">合成岗位</a></li></ul>
                         """));
             } else if (route.request().url().endsWith("/wapi/zpgeek/job/detail.json")) {
                 route.fulfill(new Route.FulfillOptions().setContentType("application/json").setBody("{\"code\":-1}"));
@@ -73,6 +74,8 @@ class BossChatNavigatorDomTest {
             if ("stop-during-write".equals(scenario)) stopped.set(true);
         });
         when(pool.createSafetyGuard(null)).thenReturn(guard);
+        when(pool.isPostingExcluded(eq("boss"), eq("skip_this"), anyString()))
+                .thenReturn("excluded".equals(scenario));
         var worker = new Boss(mock(BossService.class), null, null);
         ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
         var config = new BossConfig();
@@ -89,10 +92,14 @@ class BossChatNavigatorDomTest {
             pacer.when(() -> HumanBehaviorPacer.shuffledCopy(config.getKeywords())).thenReturn(config.getKeywords());
             assertEquals(0, worker.execute());
         }
-        assertEquals(clicks == 1 ? List.of("reserve", "click") : List.of("reserve"), events);
+        boolean excluded = "excluded".equals(scenario);
+        assertEquals(excluded ? List.of() : clicks == 1 ? List.of("reserve", "click") : List.of("reserve"), events);
         var report = worker.report("scan", null);
         assertEquals(clicks, report.details());
-        if (clicks == 0) assertNotNull(report.stopReason());
+        if (excluded) {
+            verify(pool).isPostingExcluded(eq("boss"), eq("skip_this"), anyString());
+            verify(pool, never()).recordCandidate(any());
+        } else if (clicks == 0) assertNotNull(report.stopReason());
         verify(pool, never()).reserveDelivery(anyString(), anyList());
     }
 

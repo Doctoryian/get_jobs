@@ -28,7 +28,7 @@ public record CandidateView(String radar, String sort, String signal, Long round
         return Set.of("ALL", "ROUND", "NEW", "CHANGED", "REPEAT", "CLOSED", "REOPENED", "UNKNOWN", "REPOST", "ACTION")
                 .contains(radar) && Set.of("SCORE", "SEEN", "HR", "BLIND").contains(sort)
                 && Set.of("ALL", "ACTIVE", "BLOCKED", "OUTSOURCE", "CLEAR").contains(signal)
-                && Set.of("ALL", "READY", "VERIFY", "ACTED", "STALE", "ARCHIVED").contains(lane)
+                && Set.of("ALL", "READY", "VERIFY", "ACTED", "STALE", "ARCHIVED", "EXCLUDED").contains(lane)
                 && (commuteMax == null || commuteMax >= 0 && commuteMax <= 360)
                 && preferences.size() <= CandidateCare.KEYS.size() && CandidateCare.KEYS.containsAll(preferences)
                 && preferences.stream().distinct().count() == preferences.size() && (round == null || round >= 0);

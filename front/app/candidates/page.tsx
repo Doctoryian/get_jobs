@@ -8,6 +8,7 @@ import {
   Ban,
   BookmarkPlus,
   Building2,
+  CircleMinus,
   Copy,
   Download,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   Loader2,
   Play,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Send,
@@ -25,24 +27,26 @@ import {
   Sparkles,
   Square,
   Trash2,
+  X,
 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { API_BASE } from '@/lib/api'
 import { bossDetailBlock, deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
-import { BossCapacity, BossLastRun, BossSignals, OperationUsage, bossBlock, type BossQuota, type BossReport } from '@/app/components/BossStatus'
-import CompanyDossierDrawer, { companyStanceLabel } from '@/app/components/CompanyDossierDrawer'
+import { BossCapacity, BossLastRun, OperationUsage, bossBlock, type BossQuota, type BossReport } from '@/app/components/BossStatus'
+import CompanyDossierDrawer from '@/app/components/CompanyDossierDrawer'
 import DeliveryReviewDialog from '@/app/components/DeliveryReviewDialog'
 import PageHeader from '@/app/components/PageHeader'
 import JevReview from './JevReview'
-import { CandidateLanes, CareSummary, ConditionsDialog, PreferenceDialog, type Lane } from './JobPreferences'
+import CandidateDecision from './CandidateDecision'
+import { CandidateLanes, ConditionsDialog, PreferenceDialog, type Lane } from './JobPreferences'
 import BlindComparison from './BlindComparison'
 import DeliveryAnalyticsPanel, { type DeliveryAnalyticsData } from './DeliveryAnalyticsPanel'
-import { initialView, ObservationDetail, ObservationRadar, type RoundSummary } from './ObservationRadar'
+import { initialView, ObservationRadar, type RoundSummary } from './ObservationRadar'
 import {
-  applyPreferences, emptyPreferences, preferenceKey, readPreferences, type Preferences,
-  actionLabel, candidateLink, canReviewCandidate, clearPoolPrompt, clearPoolReceipt, currentMinimum, deliveryRequest, isClosedCandidate, jdLabel,
+  applyPreferences, emptyPreferences, exclusionReceipt, preferenceKey, readPreferences, type Preferences,
+  actionLabel, candidateLink, canReviewCandidate, clearPoolPrompt, clearPoolReceipt, currentMinimum, deliveryRequest, isClosedCandidate,
   matchIssue, sameSelection, scoreLabel, transferCandidate, unscoredLabels, verifiedBenefits, type CandidateItem,
 } from '@/lib/candidate-pool'
 import { workspaceJobHash } from '@/lib/job-advice'
@@ -126,14 +130,7 @@ const PACE_OPTIONS: Array<{ value: PacePreset; label: string; desc: string }> = 
   { value: 'fast', label: '高效冲刺', desc: '4–10s · 详情≤110/时 · 35条/时' },
 ]
 
-function splitTags(raw?: string): string[] {
-  if (!raw) return []
-  return raw
-    .split(/[,，]/)
-    .map((s) => s.trim())
-    .filter(Boolean)
-}
-
+type PostingChoice = { id: number; revision: number; name: string }
 
 function exportStatus(item: CandidateItem, minimum: number | null) {
   if (item.delivered === 1) return actionLabel(item)
@@ -184,6 +181,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const [prefs, setPrefs] = useState<Preferences | null>(null)
   const [editingPrefs, setEditingPrefs] = useState(false)
   const [conditionTarget, setConditionTarget] = useState<CandidateItem | null>(null)
+  const [choiceBusy, setChoiceBusy] = useState<number | null>(null)
+  const [choiceResult, setChoiceResult] = useState<{ text: string; undo?: PostingChoice; failed?: boolean } | null>(null)
   const [minScoreFilter, setMinScoreFilter] = useState<number>(0)
   const [queryText, setQueryText] = useState('')
   const [onlyDoubleRest, setOnlyDoubleRest] = useState(false)
@@ -273,6 +272,13 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     changePage()
     setLane(next)
     setDecision('all')
+    if (next === 'EXCLUDED') {
+      setPlatform('all')
+      setQueryText('')
+      setOnlyDoubleRest(false)
+      setHideRedFlags(false)
+      setMinScoreFilter(0)
+    }
     setView({ ...view, radar: 'ALL', roundId: '', signal: 'ALL' })
   }
 
@@ -288,7 +294,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     if (queryText.trim()) params.set('q', queryText.trim())
     if (onlyDoubleRest) params.set('onlyDoubleRest', 'true')
     if (hideRedFlags) params.set('hideRedFlags', 'true')
-    if (prefs) applyPreferences(params, prefs)
+    if (prefs && lane !== 'EXCLUDED') applyPreferences(params, prefs)
     return params
   }, [platform, lane, view, target, decision, minScoreFilter, queryText, onlyDoubleRest, hideRedFlags, prefs])
 
@@ -430,8 +436,9 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     (platform === 'boss' ? bossBlock(riskStatus, true, profile.previewReserve) : '')
   const autoBlock = sharedBlock || (platform === 'boss' ? bossBlock(riskStatus) : '')
   const bossSkip = platform === 'all' && !sharedBlock ? bossBlock(riskStatus) : ''
-  const sending = queueBusy || delivering || savingPolicy || loading
+  const sending = queueBusy || delivering || savingPolicy || loading || choiceBusy !== null
   const cannotClear = sending || executing || uncertain || !schedStatus || !!pending
+  const choiceDisabled = cannotClear || insightBusyId !== null || savingGreetingId !== null || !!reviewing
 
   const handleRunAll = async (mode: 'scan' | 'deliver') => {
     if (sending || (mode === 'scan' ? previewBlock : selectedDrafts.size || autoBlock)) return
@@ -472,7 +479,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
-      if (event.ctrlKey || event.metaKey || event.altKey || dossierTarget || reviewing || editingPrefs || conditionTarget) return
+      if (event.ctrlKey || event.metaKey || event.altKey || dossierTarget || reviewing || editingPrefs || conditionTarget || choiceBusy !== null) return
       const el = event.target as HTMLElement | null
       const isTextInput = !!el && (
         el.tagName === 'TEXTAREA' ||
@@ -519,7 +526,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [visibleCandidates, activeIndex, dossierTarget, reviewing, editingPrefs, conditionTarget, minimum, delivering, loading, savingPolicy])
+  }, [visibleCandidates, activeIndex, dossierTarget, reviewing, editingPrefs, conditionTarget, choiceBusy, minimum, delivering, loading, savingPolicy])
   const selection = deliverableItems.filter(item => selectedDrafts.has(item.id))
   const incomplete = selection.length !== selectedDrafts.size
   const draftIssue = (item: CandidateItem) => {
@@ -811,6 +818,43 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     }
   }
 
+  const changeExclusion = async (choice: PostingChoice, excluded: boolean) => {
+    if (choiceDisabled) return
+    const { id, revision, name } = choice
+    if (greetingDrafts[id]) {
+      setExpandedId(id)
+      setChoiceResult({ failed: true, text: '还有未保存的开场白。先保存或放弃草稿，再修改这个岗位。' })
+      return
+    }
+    setChoiceBusy(id)
+    setChoiceResult(null)
+    try {
+      const response = await fetch(API_BASE + '/api/match/candidates/' + id + '/exclusion', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision, excluded }),
+      })
+      if (response.status === 409) {
+        setChoiceResult({ failed: true, text: '岗位或任务状态已变化，未覆盖其他操作。请核对刷新后的记录。' })
+      } else {
+        if (!response.ok) throw new Error('未收到选择回执')
+        const archived = exclusionReceipt(await response.json(), revision, excluded)
+        setChoiceResult(excluded
+          ? { text: name + ' 已移至「已归档 → 不再投递」，重抓会跳过此岗。', undo: { id, revision: revision + 1, name } }
+          : { text: name + ' 已恢复采集。' + (archived ? '仍保留原有的普通归档。' : '投递前仍需核对岗位与材料。') })
+        setExpandedId(prev => prev === id ? null : prev)
+      }
+    } catch {
+      setChoiceResult({ failed: true, text: '未能确认修改结果。请检查「已归档 → 不再投递」，不要重复提交。' })
+    } finally {
+      setSelectedDrafts(prev => {
+        const next = new Map(prev)
+        next.delete(id)
+        return next
+      })
+      await activeLoader.current?.()
+      setChoiceBusy(null)
+    }
+  }
+
   const handleClearPool = async () => {
     if (cannotClear) return
     const scope = platform === 'all' ? '全部平台' : PLATFORM_META[platform].label
@@ -834,12 +878,22 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
 
   return (
     <div className="space-y-4">
+      {choiceResult && <div role={choiceResult.failed ? 'alert' : 'status'}
+        className="fixed inset-x-3 bottom-4 z-40 mx-auto flex max-w-lg items-center gap-2 rounded-2xl border border-primary/25 bg-card p-3 text-sm shadow-xl">
+        <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{choiceResult.text}</span>
+        {choiceResult.undo && <Button type="button" size="sm" disabled={choiceDisabled}
+          onClick={() => { if (choiceResult.undo) void changeExclusion(choiceResult.undo, false) }}>
+          <RotateCcw className="mr-1 size-3.5" />撤销</Button>}
+        <Button size="sm" variant="ghost" aria-label="关闭岗位提示" onClick={() => setChoiceResult(null)}><X className="size-4" /></Button>
+      </div>}
       {editingPrefs && prefs && <PreferenceDialog value={prefs} close={() => setEditingPrefs(false)} apply={savePreferences} />}
       {conditionTarget?.care && prefs && <ConditionsDialog item={conditionTarget} care={conditionTarget.care} prefs={prefs}
         disabled={cannotClear} close={() => setConditionTarget(null)} saved={archived => {
           setConditionTarget(null)
           setSelectedDrafts(new Map())
-          showNotice(archived ? '已保存并归档，可在「已归档」恢复。' : '核实结果已保存，正在按最新条件刷新。')
+          if (choiceResult?.undo?.id === conditionTarget.id) setChoiceResult(null)
+          showNotice(conditionTarget.care?.excluded ? '核实结果已保存。此岗仍不再投递。'
+            : archived ? '已保存并归档，可在「已归档」恢复。' : '核实结果已保存，正在按最新条件刷新。')
           refreshCurrent()
         }} />}
       {reviewing && <DeliveryReviewDialog items={reviewing} disabled={!canConfirm}
@@ -1226,10 +1280,10 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                 <FileText className="mr-1 h-3.5 w-3.5" />
                 导出本页 MD
               </Button>
-              <Button type="button" size="sm" variant="ghost" disabled={cannotClear} onClick={() => void handleClearPool()}>
+              {lane !== 'EXCLUDED' && <Button type="button" size="sm" variant="ghost" disabled={cannotClear} onClick={() => void handleClearPool()}>
                 <Trash2 className="mr-1 h-3.5 w-3.5" />
                 清空当前池
-              </Button>
+              </Button>}
             </div>
           </div>
           {!loading && minimum === null && <p role="status" className="text-xs">未能核实当前门槛，定向操作已暂停，请刷新。</p>}
@@ -1284,16 +1338,9 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             const conflict = edit && edit.original !== saved
             const draftBusy = insightBusyId === item.id || savingGreetingId === item.id || (delivering && checked)
             const excess = draftVal.length - GREETING_LIMIT
-            const bTags = item.care ? [] : splitTags(item.benefitTags)
-            const rTags = splitTags(item.redFlagTags)
-            const brief = item.companyBrief
-            const stanceTag = companyStanceLabel(brief?.stance)
-            const riskBadgeCls = brief?.riskLevel === 'HIGH'
-              ? 'border-rose-300 bg-rose-100 text-rose-800 dark:border-rose-700/60 dark:bg-rose-950/70 dark:text-rose-200'
-              : brief?.riskLevel === 'MEDIUM'
-                ? 'border-amber-300 bg-amber-100 text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/70 dark:text-amber-200'
-                : 'border-emerald-300 bg-emerald-100 text-emerald-800 dark:border-emerald-700/60 dark:bg-emerald-950/70 dark:text-emerald-200'
-            const riskLabelText = brief?.riskLevel === 'HIGH' ? '高风险' : brief?.riskLevel === 'MEDIUM' ? '需核实' : '低风险'
+            const choice = item.care && item.delivered === 0 && !item.deliveryTrace && !item.radar?.actionPending
+              ? { id: item.id, revision: item.care.revision, name: item.companyName + ' · ' + item.jobName } : null
+            const excluded = !!item.care?.excluded
 
             return (
               <Card
@@ -1301,192 +1348,75 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
                 id={`candidate-card-${item.id}`}
                 className={checked ? 'border-primary ring-1 ring-primary/30' : isKeyboardActive ? 'border-primary/70 ring-2 ring-primary/25' : ''}
               >
-                <CardContent className="p-4 text-xs">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex min-w-0 items-start gap-3">
-                      {canSelect && (
-                        <input
-                          type="checkbox"
-                          aria-label={`选择 ${item.companyName} · ${item.jobName}`}
-                          disabled={delivering || loading || savingPolicy}
-                          checked={checked}
-                          onChange={() => setSelectedDrafts(prev => {
-                            const next = new Map(prev)
-                            if (next.has(item.id)) next.delete(item.id)
-                            else next.set(item.id, item)
-                            return next
-                          })}
-                          className="mt-1 h-4 w-4 cursor-pointer accent-primary"
-                        />
-                      )}
-                      <div className="min-w-0 space-y-1.5 [overflow-wrap:anywhere]">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className={`rounded px-1.5 py-0.5 text-[11px] font-bold ${canSelect ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'}`}>
-                            {scoreLabel(item)}
-                          </span>
-                          <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${pMeta.cls}`}>
-                            {pMeta.label}
-                          </span>
-                          <span className={`rounded px-1.5 py-0.5 text-[11px] font-medium ${issue ? 'bg-muted text-muted-foreground' : dMeta.cls}`}>
-                            {issue || dMeta.label}
-                          </span>
-                          {brief && (
-                            <button
-                              type="button"
-                              onClick={() => setDossierTarget({ companyName: item.companyName, candidateId: item.id })}
-                              className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold transition hover:opacity-85 ${riskBadgeCls}`}
-                              title="点击展开站内企业档案与五维风险测评"
-                            >
-                              企业{riskLabelText} {brief.riskScore}
-                            </button>
-                          )}
-                          {stanceTag && (
-                            <span className="rounded-full border border-primary/25 bg-primary/10 px-2 py-0.5 text-[10px] font-semibold text-primary">
-                              {stanceTag}
-                            </span>
-                          )}
-                          {item.resumeLabel && (
-                            <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[11px] text-primary">
-                              命中简历：{item.resumeLabel}
-                            </span>
-                          )}
-                          {item.delivered === 1 && (
-                            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] font-medium">
-                              {actionLabel(item)}
-                            </span>
-                          )}
-                          {bTags.map((tag) => (
-                            <span key={`b-${tag}`} className="rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
-                              {tag}
-                            </span>
-                          ))}
-                          {rTags.map((tag) => (
-                            <span key={`r-${tag}`} className="rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-medium text-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
-                              风险:{tag}
-                            </span>
-                          ))}
-                        </div>
-                        <div className="flex flex-wrap items-baseline gap-2">
-                          <h2 className="text-base font-semibold text-foreground">{item.jobName}</h2>
-                          {item.salary && <span className="text-base font-semibold text-primary">{item.salary}</span>}
-                          <span className="text-muted-foreground">
-                            {item.companyName}
-                            {item.location ? ` · ${item.location}` : ''}
-                            {brief && (brief.industry || brief.scale || brief.financingStage)
-                              ? ` · ${[brief.industry, brief.scale, brief.financingStage].filter(Boolean).join(' / ')}`
-                              : ''}
-                            {brief?.insuredCount ? ` · 参保 ${brief.insuredCount}` : ''}
-                            {item.keyword ? ` · 搜索词：${item.keyword}` : ''}
-                          </span>
-                        </div>
-                        {item.care && <CareSummary care={item.care} edit={() => setConditionTarget(item)} />}
-                        <ObservationDetail item={item} />
-                        <BossSignals item={item} />
-                        {item.deliveryReview?.blockedReason && !isClosedCandidate(item) &&
-                          <p className="text-xs text-amber-800 dark:text-amber-300">暂停定向操作：{item.deliveryReview.blockedReason}</p>}
-                        <details className="max-w-2xl text-muted-foreground">
-                          <summary className="cursor-pointer text-primary">
-                            {jdLabel(item)}{item.jdSource !== 'DETAIL' && ' · 建议核实原文'}
-                          </summary>
-                          <p className="mt-2 max-h-48 overflow-y-auto whitespace-pre-wrap break-words">{item.jdSummary || '可在求职进度中补充职位描述。'}</p>
-                          {item.deliveryTrace && <p className="mt-2">{actionLabel(item)} · 匹配简历：{item.deliveryTrace.resumeLabel || '未记录'}</p>}
-                        </details>
-                        {item.matchedEvidence && (
-                          <p className="text-emerald-700 dark:text-emerald-400">
-                            <strong>匹配亮点：</strong>{item.matchedEvidence}
-                          </p>
-                        )}
-                        {item.riskReason && item.riskReason !== '无' && (
-                          <p className="text-rose-600 dark:text-rose-400">
-                            <strong>风险/拦截原因：</strong>{item.riskReason}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex max-w-full flex-wrap items-center gap-1.5">
-                      {item.companyName?.trim() && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          onClick={() => setDossierTarget({ companyName: item.companyName, candidateId: item.id })}
-                          title="在当前页直接查看企业画像、五维风险测评、工商档案与避坑备注"
-                        >
-                          <Building2 className="mr-1 h-3.5 w-3.5 text-primary" />
-                          企业档案与风险
-                        </Button>
-                      )}
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={() => handleAddToPipeline(item)}
-                        disabled={isClosedCandidate(item) && item.delivered !== 1}
-                        title="一键写入本地求职进度看板"
-                      >
-                        <BookmarkPlus className="mr-1 h-3.5 w-3.5 text-teal-600" />
-                        转入进度
-                      </Button>
-                      {handoff?.candidateId === item.id && (
-                        <a href={`/${workspaceJobHash(handoff.jobId)}`} className="px-2 font-medium text-primary underline underline-offset-4">
-                          查看进度
-                        </a>
-                      )}
-
-                      <Link
-                        href={`/assistant?candidateId=${item.id}`}
-                        prefetch={false}
-                        className="inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs font-medium text-foreground hover:bg-muted"
-                        title="带入该岗位至 AI 改简历 / 模拟面试"
-                      >
-                        <Sparkles className="h-3.5 w-3.5 text-orange-500" />
-                        改简历/面试
-                      </Link>
-
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        disabled={insightBusyId !== null || savingGreetingId !== null}
-                        aria-expanded={expanded}
-                        onClick={() => setExpandedId(expanded ? null : item.id)}
-                      >
-                        {insightBusyId === item.id ? (
-                          <Loader2 className="mr-1 h-3.5 w-3.5 animate-spin" />
-                        ) : (
-                          <Sparkles className="mr-1 h-3.5 w-3.5 text-primary" />
-                        )}
-                        {expanded ? '收起诊断' : 'AI 诊断与话术'}
-                      </Button>
-
+                <CardContent className="min-w-0 p-3.5 text-xs sm:p-5">
+                  <CandidateDecision item={item} minimum={minimum} selectable={canSelect} platform={pMeta}
+                    sourceLabel={issue || dMeta.label} commuteMax={lane === 'EXCLUDED' ? null : prefs?.commuteMax ?? null}
+                    editCare={() => setConditionTarget(item)}
+                    openCompany={() => setDossierTarget({ companyName: item.companyName, candidateId: item.id })}
+                    checkbox={canSelect && <label className="flex min-h-9 min-w-9 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-xl border px-2 py-1.5 text-xs font-medium hover:border-primary/50 has-checked:border-primary/40 has-checked:bg-primary/10 has-checked:text-primary sm:px-3">
+                      <input type="checkbox" aria-label={`选择 ${item.companyName} · ${item.jobName}`}
+                        disabled={delivering || loading || savingPolicy || choiceBusy !== null}
+                        checked={checked} className="size-4 cursor-pointer accent-primary"
+                        onChange={() => setSelectedDrafts(prev => {
+                          const next = new Map(prev)
+                          if (next.has(item.id)) next.delete(item.id)
+                          else next.set(item.id, item)
+                          return next
+                        })} />
+                      <span className="hidden sm:inline">{checked ? '已选' : '勾选'}</span>
+                    </label>}>
+                    {minimum !== null && <JevReview key={`${item.id}:${item.updatedAt ?? ''}`} item={item} threshold={minimum} />}
+                    <div className="flex flex-wrap items-center gap-2 border-t pt-2">
+                      {candidateLink(item) && <a href={candidateLink(item)} target="_blank" rel="noreferrer"
+                        className="inline-flex h-8 items-center gap-1 rounded-lg px-2 text-primary hover:bg-primary/5">
+                        原JD <ExternalLink className="size-3" />
+                      </a>}
                       {item.delivered === 0 && item.decision !== 'SKIP_BLACKLIST' && (
-                        <Button
-                          type="button"
-                          size="sm"
-                          variant="outline"
-                          className="border-rose-200 text-rose-600 hover:bg-rose-50 hover:text-rose-700"
-                          onClick={() => void handleBlacklistCompany(item.companyName)}
-                        >
-                          <Ban className="mr-1 h-3.5 w-3.5" />
-                          拉黑公司
+                        <Button type="button" size="sm" variant="ghost" className="text-destructive"
+                          onClick={() => void handleBlacklistCompany(item.companyName)}>
+                          <Ban className="mr-1 size-3.5" />拉黑公司
                         </Button>
                       )}
-
-                      {candidateLink(item) && (
-                        <a
-                          href={candidateLink(item)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex h-8 items-center gap-1 rounded-md border px-2.5 text-xs text-primary hover:bg-primary/5"
-                        >
-                          原JD <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
                     </div>
-                  </div>
+                  </CandidateDecision>
 
-                  {minimum !== null && <JevReview key={`${item.id}:${item.updatedAt ?? ''}`} item={item} threshold={minimum} />}
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5 border-t border-border/70 pt-3">
+                    <Link href={`/assistant?candidateId=${item.id}`} prefetch={false}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-primary/10 px-2.5 text-xs font-medium text-primary hover:bg-primary/15"
+                      title="带入该岗位至 AI 改简历 / 模拟面试">
+                      <Sparkles className="size-3.5" />改简历/面试
+                    </Link>
+                    <Button type="button" size="sm" variant="ghost"
+                      disabled={insightBusyId !== null || savingGreetingId !== null || choiceBusy !== null}
+                      aria-expanded={expanded} onClick={() => setExpandedId(expanded ? null : item.id)}>
+                      {insightBusyId === item.id ? <Loader2 className="mr-1 size-3.5 animate-spin" /> : <FileText className="mr-1 size-3.5 text-primary" />}
+                      {expanded ? '收起诊断' : 'AI 诊断与话术'}
+                    </Button>
+                    <Button type="button" size="sm" variant="ghost" onClick={() => handleAddToPipeline(item)}
+                      disabled={(excluded || isClosedCandidate(item)) && item.delivered !== 1} title="一键写入本地求职进度看板">
+                      <BookmarkPlus className="mr-1 size-3.5 text-primary" />转入进度
+                    </Button>
+                    {handoff?.candidateId === item.id && (
+                      <a href={`/${workspaceJobHash(handoff.jobId)}`} className="px-2 font-medium text-primary underline underline-offset-4">
+                        查看进度
+                      </a>
+                    )}
+                    {choice && item.care && (item.care.canExclude || excluded
+                      ? <Button type="button" size="sm" className="ml-auto" variant={excluded ? 'default' : 'outline'}
+                          title={excluded ? '解除本机排除，不会立即投递' : '只跳过这一个岗位，重抓不再记录。可在已归档中恢复。'}
+                          disabled={choiceDisabled}
+                          onClick={() => void changeExclusion(choice, !excluded)}>
+                          {choiceBusy === item.id ? <Loader2 className="mr-1 size-3.5 animate-spin" /> :
+                            excluded ? <RotateCcw className="mr-1 size-3.5" /> : <CircleMinus className="mr-1 size-3.5" />}
+                          {excluded ? '恢复此岗' : '不投此岗'}
+                        </Button>
+                      : item.care.canExclude === false && !item.care.archived && !isClosedCandidate(item) &&
+                        <Button type="button" size="sm" variant="outline" className="ml-auto"
+                          title={item.care.stale ? '长期未观察，重新采集后再判断是否排除' : '无法核对稳定的岗位编号，归档后仍可能再次采集'}
+                          onClick={() => setConditionTarget(item)}>
+                          仅可普通归档
+                        </Button>)}
+                  </div>
                   {/* 展开的 AI 深度诊断与可编辑定制开场白 */}
                   {expanded && (
                     <div className="mt-3 space-y-3 rounded-lg border bg-muted/30 p-3.5 [overflow-wrap:anywhere]">

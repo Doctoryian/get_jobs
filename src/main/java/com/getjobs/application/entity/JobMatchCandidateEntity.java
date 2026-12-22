@@ -26,7 +26,8 @@ public class JobMatchCandidateEntity {
     public record Condition(String state, String source, String evidence) {}
 
     public record Care(int revision, boolean archived, boolean stale, Integer commuteMinutes,
-                       Map<String, Boolean> answers, Map<String, Condition> conditions, int matched, int requested) {}
+                       Map<String, Boolean> answers, Map<String, Condition> conditions, int matched, int requested,
+                       boolean excluded, boolean canExclude) {}
 
     @TableField(exist = false)
     private Care care;

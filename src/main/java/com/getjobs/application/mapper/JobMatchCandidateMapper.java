@@ -60,9 +60,9 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
         if ("ACTED".equals(lane)) query.eq(JobMatchCandidateEntity::getDelivered, 1);
         else if (!"ALL".equals(lane)) {
             query.eq(JobMatchCandidateEntity::getDelivered, 0);
-            String archived = "(id IN (SELECT candidate_id FROM gj_candidate_care WHERE archived=1) OR "
-                    + READ_DECISION + "='SKIP_CLOSED')";
-            if ("ARCHIVED".equals(lane)) query.apply(archived);
+            String archived = "(" + ARCHIVED + " OR " + READ_DECISION + "='SKIP_CLOSED')";
+            if ("EXCLUDED".equals(lane)) query.apply(EXCLUDED);
+            else if ("ARCHIVED".equals(lane)) query.apply(archived);
             else {
                 query.apply("NOT " + archived);
                 query.apply(("STALE".equals(lane) ? "" : "NOT ") + STALE);
@@ -72,6 +72,7 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
 
     static void filterClearable(LambdaQueryWrapper<JobMatchCandidateEntity> query) {
         query.eq(JobMatchCandidateEntity::getDelivered, 0).isNull(JobMatchCandidateEntity::getDeliveryTrace)
+                .apply("NOT " + EXCLUDED)
                 .apply("id NOT IN (SELECT candidate_id FROM gj_candidate_observation WHERE action_pending=1)");
     }
 

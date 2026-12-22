@@ -176,6 +176,18 @@ public class ResumeMatchController {
         }
     }
 
+    @PutMapping("/candidates/{id}/exclusion")
+    public ResponseEntity<Map<String, Object>> setExclusion(@PathVariable("id") long id, @RequestBody Map<String, Object> body) {
+        try {
+            return ResponseEntity.ok(Map.of("success", true, "care", scheduledDeliveryService.setExclusion(id, body)));
+        } catch (IllegalArgumentException invalid) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "岗位选择无效，请刷新后重试。"));
+        } catch (IllegalStateException conflict) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message",
+                    "岗位或任务状态已变化，请刷新核对。已有操作、待确认或编号不明的岗位不能排除。"));
+        }
+    }
+
     @GetMapping("/candidates/{id}/review-image")
     public ResponseEntity<byte[]> reviewImage(@PathVariable("id") long id, @RequestParam("revision") String revision) {
         var image = resumeMatchService.reviewedImage(id, revision);

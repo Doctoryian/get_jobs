@@ -260,13 +260,14 @@ public class Liepin implements StandardJobService.Worker {
                 return;
             }
             lastApiEntities.clear();
+            var excluded = resumeMatchService == null ? java.util.Set.<String>of() : resumeMatchService.excludedPostingIds("liepin");
             for (JsonNode item : cardList) {
                 JsonNode job = item.path("job");
                 JsonNode comp = item.path("comp");
                 JsonNode recruiter = item.path("recruiter");
 
                 Long jobId = readLong(job.path("jobId"));
-                if (jobId == null) {
+                if (jobId == null || excluded.contains(jobId.toString())) {
                     continue;
                 }
 
@@ -557,6 +558,8 @@ public class Liepin implements StandardJobService.Worker {
             Locator currentJobCard = page.locator(JOB_CARDS).nth(i);
             // 广告、置顶或刷新会改变卡片顺序；只接受同一职位 ID 的唯一元数据。
             Long jobIdForUpdate = extractJobIdFromCard(currentJobCard);
+            if (jobIdForUpdate != null && resumeMatchService != null
+                    && resumeMatchService.isPostingExcluded("liepin", jobIdForUpdate.toString(), null)) continue;
             LiepinEntity apiMeta = metadataFor(lastApiEntities, jobIdForUpdate);
             if (apiMeta == null || apiMeta.getJobTitle() == null || apiMeta.getJobTitle().isBlank()
                     || apiMeta.getCompName() == null || apiMeta.getCompName().isBlank()) {

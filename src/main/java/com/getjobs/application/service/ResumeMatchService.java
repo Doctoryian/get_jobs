@@ -153,6 +153,7 @@ public class ResumeMatchService {
             candidateMapper.ensureRounds();
             candidateMapper.ensureObservations();
             candidateMapper.ensureCare();
+            candidateMapper.ensureExclusions();
             candidateMapper.ensureRoundIndex();
             candidateMapper.ensureSimilarIndex();
             backfillMissingJobTags();
@@ -1262,6 +1263,7 @@ public class ResumeMatchService {
             return null;
         }
         incoming.setPostingKey(CandidateIdentity.key(incoming, platformId));
+        if (PostingExclusions.contains(candidateMapper, incoming.getPlatform(), incoming.getPostingKey())) return null;
         JobMatchCandidateEntity existing = findPosting(candidateMapper, incoming);
         String beforeSalary = existing == null ? null : existing.getSalary();
         String beforeJd = existing == null ? null : existing.getJdSummary();
@@ -1381,7 +1383,20 @@ public class ResumeMatchService {
     }
 
     public void noteUnavailableDetail(String id) {
+        if (isPostingExcluded("boss", id, null)) return;
         CandidateRadar.observeBoss(candidateMapper, id, "UNKNOWN", false);
+    }
+
+    /** 列表有独立编号时优先使用；只有链接的平台必须能定位到一条真实详情。 */
+    public boolean isPostingExcluded(String platform, String platformId, String detailUrl) {
+        String key = platformId != null && platformId.matches("[\\w-]{1,128}")
+                ? "id:" + platformId : CandidateIdentity.detailKey(platform, detailUrl);
+        return PostingExclusions.contains(candidateMapper, platform, key);
+    }
+
+    /** 搜索结果按批写快照，每个响应只查一次；不跨任务缓存用户选择。 */
+    public Set<String> excludedPostingIds(String platform) {
+        return Set.copyOf(candidateMapper.excludedPostingIds(platform));
     }
 
     public Map<String, Object> roundSummary(Long requested) {
@@ -1494,7 +1509,9 @@ public class ResumeMatchService {
             String message = null;
             String repeat = null;
             String blocked = null;
-            if (row.getCare() != null && row.getCare().archived()) {
+            if (row.getCare() != null && row.getCare().excluded()) {
+                blocked = "已选择不投此岗，恢复后再核对";
+            } else if (row.getCare() != null && row.getCare().archived()) {
                 blocked = "已手动归档，恢复后再核对";
             } else if (row.getCare() != null && row.getCare().stale()) {
                 blocked = "超过 30 天没有新观察，请重新抓岗核实";
@@ -1582,11 +1599,20 @@ public class ResumeMatchService {
     }
 
     @org.springframework.transaction.annotation.Transactional
+    public synchronized JobMatchCandidateEntity.Care setExclusion(long id, Map<String, Object> body) {
+        if (pendingDelivery() != null) throw new IllegalStateException("请先核实待确认操作");
+        return PostingExclusions.change(candidateMapper, id, body);
+    }
+
+    @org.springframework.transaction.annotation.Transactional
     public synchronized JobMatchCandidateEntity.Care saveCare(long id, Map<String, Object> body) {
         var input = CandidateCare.input(id, body);
         if (pendingDelivery() != null) throw new IllegalStateException("请先核实待确认操作");
         var row = candidateMapper.selectById(id);
         if (row == null) throw new IllegalStateException("候选记录已变化");
+        if (!input.archived() && candidateMapper.candidateCare(List.of(id)).getFirst().excluded()) {
+            throw new IllegalStateException("请在不再投递列表中恢复岗位");
+        }
         if (input.archived()) {
             var last = candidateMapper.lastObservation(id);
             if (!Integer.valueOf(0).equals(row.getDelivered()) || row.getDeliveryTrace() != null || last != null && last.actionPending()) {

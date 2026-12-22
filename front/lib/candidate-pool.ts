@@ -15,6 +15,7 @@ export const emptyPreferences: Preferences = { keys: [], strict: false, commuteM
 export const preferenceKey = 'getjob.candidate-preferences.v1'
 export type CandidateCare = {
   revision: number; archived: boolean; stale: boolean; commuteMinutes: number | null
+  excluded?: boolean; canExclude?: boolean
   answers: Partial<Record<ConditionKey, boolean>>
   conditions: Partial<Record<ConditionKey, {
     state: 'YES' | 'NO' | 'VERIFY' | 'CONFLICT'; source: keyof typeof JD_SOURCES | 'JD' | 'SALARY' | 'TITLE' | 'AI' | 'USER' | 'MIXED'; evidence: string
@@ -34,7 +35,7 @@ export function verifiedBenefits(item: CandidateItem) {
 }
 
 export function clearPoolPrompt(scope: string) {
-  return '清空' + scope + '所有未操作的候选、归档及核实信息？不限于本页或筛选结果，不能撤销。已有操作及求职进度保留。'
+  return '清空' + scope + '未操作的候选、普通归档及核实信息？不限于本页或筛选结果，不能撤销。已有操作、求职进度及「不再投递」的岗位保留。'
 }
 
 export function clearPoolReceipt(scope: string, result: { success?: boolean; removed?: number } | null) {
@@ -42,7 +43,16 @@ export function clearPoolReceipt(scope: string, result: { success?: boolean; rem
   if (result?.success !== true || removed == null || !Number.isSafeInteger(removed) || removed < 0) {
     throw new Error('未收到有效清空回执')
   }
-  return scope + '已清空 ' + removed + ' 条未操作的候选记录，已有操作保留。'
+  return scope + '已清空 ' + removed + ' 条未操作的候选记录，已有操作保留。「不再投递」的岗位不会清空。'
+}
+
+export function exclusionReceipt(reply: { success?: boolean; care?: Partial<CandidateCare> } | null, revision: number, excluded: boolean) {
+  const care = reply?.care
+  if (reply?.success !== true || care?.revision !== revision + 1 || care.excluded !== excluded ||
+      typeof care.archived !== 'boolean' || (excluded && !care.archived)) {
+    throw new Error('未收到有效的单岗选择回执')
+  }
+  return care.archived
 }
 
 export function parseMinutes(text: string) {
@@ -162,7 +172,9 @@ function validScore(score: number) {
 
 // 历史 MATCH 不随设置改写，展示、导出和勾选都要再用本次查询的门槛判断。
 export function matchIssue(item: CandidateItem, minimum: number | null) {
+  if (item.care?.excluded) return '不再投递'
   if (isClosedCandidate(item)) return '岗位已关闭'
+  if (item.radar?.actionPending) return '操作结果待核实'
   if (item.care?.archived) return '已手动归档'
   if (item.care?.stale) return '超过 30 天未观察'
   if (item.decision !== 'MATCH') return ''
@@ -201,6 +213,33 @@ export function scoreLabel(item: CandidateItem) {
   if (!validScore(item.score)) return '未评分'
   if (isClosedCandidate(item)) return item.score > 0 ? `历史 ${item.score} 分` : '不再评分'
   return item.decision === 'MATCH' || item.decision === 'SKIP_AI' ? `${item.score} 分` : '未评分'
+}
+
+// 只解释现有证据。材料可核对不等于额度足够，也不把企业、活跃度或偏好折算成新的匹配分。
+export function cardDecision(item: CandidateItem, minimum: number | null) {
+  const issue = matchIssue(item, minimum)
+  if (item.care?.excluded) return { label: issue, hint: '已跳过这个岗位编号。恢复后才会重新采集和核对。' }
+  if (item.radar?.actionPending) return { label: '操作结果待核实', hint: '请先到原平台核实上次操作，不要重复提交。' }
+  if (item.delivered === 1) return { label: '已有操作', hint: actionLabel(item) + '。到原平台核实结果。' }
+  if (isClosedCandidate(item)) return { label: issue, hint: '暂停投递和跟进，等待平台明确恢复招聘。' }
+  if (item.care?.archived) return { label: issue, hint: '仍会更新岗位变化。可在岗位条件中恢复。' }
+  if (item.care?.stale) return { label: issue, hint: '重新抓岗核实在招情况，未观察不等于已关闭。' }
+  const blocked = item.bossFacts?.blacklistReason || item.bossFacts?.outsourcingReason || item.deliveryReview?.blockedReason
+  const evidence = (text?: string) => text?.trim().replace(/^(无|暂无|无明显风险|无明显缺口|无明显不足|无缺失技能)[。.]?$/, '')
+  const risk = evidence(item.riskReason)
+  const missing = evidence(item.missingSkills)
+  const next = missing ? '核对简历是否体现：' + missing : risk ? '重点核实：' + risk : ''
+  if (issue) return { label: issue, hint: blocked || next || (issue === '低于当前门槛'
+    ? '当前门槛为 ' + minimum + ' 分，先对照岗位要求检查简历。' : '刷新后重新核对当前评分与门槛。') }
+  if (item.decision !== 'MATCH') return {
+    label: unscoredLabels[item.decision] || (item.decision === 'SKIP_AI' ? 'AI 未达标' : '暂不可投递'),
+    hint: blocked || next || '查看岗位原文和匹配依据，核实后再决定。',
+  }
+  if (!canReviewCandidate(item, minimum)) return { label: '暂停投递', hint: blocked || '岗位或材料尚未核对，请刷新并核实原岗位。' }
+  const caution = item.companyBrief?.riskLevel === 'HIGH' || item.companyBrief?.stance === 'BLOCKED'
+  const hit = evidence(item.matchedEvidence)
+  return { label: '可核对投递', hint: caution ? '先核实企业风险：' + (item.companyBrief?.topAlert || '打开企业档案查看本机线索。')
+    : next || (hit ? '匹配亮点：' + hit : '核对岗位原文和实际使用的材料，再决定是否投递。') }
 }
 
 export function jdLabel(item: CandidateItem) {

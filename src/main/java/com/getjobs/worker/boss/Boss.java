@@ -601,8 +601,10 @@ public class Boss {
 
                 // 点击前 DOM 预过滤：直接读左侧卡片标题/公司/薪资，明显外包/黑名单/超薪资/实习/已投直接跳过，不触发 detail.json！
                 CardPreview preview = readCardPreview(currentCard);
-                inspected++;
                 String previewId = preview == null ? null : extractEncryptId(preview.url());
+                if (resumeMatchService != null && resumeMatchService.isPostingExcluded("boss", previewId,
+                        preview == null ? null : preview.url())) continue;
+                inspected++;
                 if (previewId != null && seenPostings.contains(previewId)) {
                     filter("本轮重复岗位");
                     continue;
@@ -702,6 +704,9 @@ public class Boss {
                         note("详情编号不符，待核实");
                         continue;
                     }
+                    // 列表缺少链接时，到这里才能核对编号；已经发生的详情访问仍照常计入额度。
+                    if (previewId == null && resumeMatchService != null
+                            && resumeMatchService.isPostingExcluded("boss", jobEncryptId, null)) continue;
                     boolean closed = observeDetail(zpData);
                     safetyGuard.recordCardClickSuccess();
                     if (!seenPostings.add(jobEncryptId)) {
@@ -889,6 +894,7 @@ public class Boss {
                         candidateScore, scoring ? "MATCH" : "NO_AI", matchedEvidence, riskReason,
                         isValidString(preGeneratedAiMessage) ? preGeneratedAiMessage : config.getSayHi(), false,
                         routedVersionId, routedResumeLabel);
+                if (candidate == null && resumeMatchService != null) continue;
 
                 if (scanOnlyMode) {
                     eligible++;
@@ -1752,9 +1758,6 @@ public class Boss {
                     }
                     if (body == null || body.isEmpty()) return;
 
-                    // 保存原始 JSON 到 target/job.txt
-                    appendRawJson(body);
-
                     // 仅记录映射与原始 JSON；入库逻辑已移动到点击卡片时
                     JSONObject root = new JSONObject(body);
                     JSONObject zpData = root.optJSONObject("zpData");
@@ -1762,6 +1765,8 @@ public class Boss {
                     JSONObject jobInfo = zpData.optJSONObject("jobInfo");
                     if (jobInfo == null) return;
                     String encryptId = jobInfo.optString("encryptId", null);
+                    if (resumeMatchService != null && resumeMatchService.isPostingExcluded("boss", encryptId, null)) return;
+                    appendRawJson(body);
                     String encryptUserId = jobInfo.optString("encryptUserId", null);
                     if (encryptId != null && encryptUserId != null) {
                         encryptIdToUserId.put(encryptId, encryptUserId);

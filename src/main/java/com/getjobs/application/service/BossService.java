@@ -617,6 +617,9 @@ public class BossService {
     public synchronized boolean observeBossJob(BossJobDataEntity entity) {
         String id = entity.getEncryptId();
         if (id == null || !id.matches("[\\w-]{1,128}")) throw new IllegalArgumentException("岗位编号无效");
+        if (candidateMapper != null && PostingExclusions.contains(candidateMapper, "boss", "id:" + id)) {
+            return isPostingClosed(id);
+        }
         LocalDateTime now = LocalDateTime.now();
         String status = entity.getRecruitmentStatus() == null ? null : entity.getRecruitmentStatus().strip();
         entity.setRecruitmentStatus(status);

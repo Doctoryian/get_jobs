@@ -3,7 +3,7 @@
 
 在本机核对简历，比较四个平台的候选岗位，跟进每一次沟通、投递和面试。
 
-**[下载 Windows x64 安装包 · v2.8.0][latest]** · [版本说明与 SHA-256][notes] ·
+**[下载 Windows x64 安装包 · v2.8.1][latest]** · [版本说明与 SHA-256][notes] ·
 [界面预览](#界面预览) · [工作台指南](doc/workspace.md)
 
 ![Get Job 的「今天」页：导入简历、AI 匹配与优化、核对候选与投递](doc/imgs/workspace-today.png)
@@ -11,8 +11,8 @@
 > 本仓库是 [Doctoryian/get_jobs][fork]，基于 [loks666/get_jobs][upstream]。
 > 沿用 **PolyForm Noncommercial 1.0.0**，仅供个人非商业使用。
 
-[latest]: https://github.com/Doctoryian/get_jobs/releases/download/v2.8.0/GetJob-2.8.0-full-windows-x64.msi
-[notes]: https://github.com/Doctoryian/get_jobs/releases/tag/v2.8.0
+[latest]: https://github.com/Doctoryian/get_jobs/releases/download/v2.8.1/GetJob-2.8.1-full-windows-x64.msi
+[notes]: https://github.com/Doctoryian/get_jobs/releases/tag/v2.8.1
 [fork]: https://github.com/Doctoryian/get_jobs
 [upstream]: https://github.com/loks666/get_jobs
 
@@ -103,7 +103,7 @@
 
 ## 📦 方式一：下载 Windows x64 全功能桌面安装包（推荐）
 
-1. 下载 [GetJob-2.8.0-full-windows-x64.msi][latest]。普通用户只需这一份文件。
+1. 下载 [GetJob-2.8.1-full-windows-x64.msi][latest]。普通用户只需这一份文件。
    **安装包未做 Authenticode 签名**。请先对照[正式版说明][notes]核对 SHA-256；
    若系统提示未知发布者，不要关闭系统保护或在校验不一致时继续安装。
 2. 升级前先在工作台导出 JSON，从托盘退出旧版，备份 `%APPDATA%\GetJob`。
@@ -265,7 +265,7 @@ $inputs = @{
 .\packaging\windows\package-full-msi.ps1 @inputs
 ```
 
-本版默认输出到 `build/desktop-full/package-2.8.0/msi/`。脚本校验版本、驱动、运行时和空白模板，
+本版默认输出到 `build/desktop-full/package-2.8.1/msi/`。脚本校验版本、驱动、运行时和空白模板，
 不覆盖旧产物，不签名或发布。更换依赖后应先复核来源、许可和内容，再更新脚本的校验值。
 构建时需要 Windows 自带的 cscript 与 MSXML 6；打包脚本检查最终 MSI，拒绝递归删除规则。
 发版前在隔离环境验证升级后只有一条安装记录，取消时不丢自启，卸载和重装保留资料，并运行上述冒烟测试。

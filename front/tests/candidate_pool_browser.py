@@ -595,6 +595,8 @@ def check_boss_review(page, helpers, origin):
     page.route(origin + "/api/match/jev/*", jev)
     page.set_viewport_size({"width": 1440, "height": 920})
     page.goto(origin + "/candidates?platform=boss")
+    for card_id in (405, 406):
+        page.locator(f"#candidate-card-{card_id} summary").filter(has_text="展开依据").click()
     expect(page.get_by_text("HR 采集时：刚刚活跃")).to_be_visible()
     nav = page.get_by_role("navigation", name="应用导航", exact=True)
     expect(nav.locator("a[aria-current]")).to_have_count(1)
@@ -677,6 +679,7 @@ def check_boss_review(page, helpers, origin):
     assert calls == ["status", "preview", "preview", "review"]
     job.update(score=79, decision="SKIP_AI")
     page.goto(origin + "/candidates")
+    page.locator("#candidate-card-405 summary").filter(has_text="展开依据").click()
     button(page, "Jev 独立复评").click()
     criteria.fill("希望做报表，熟悉 SQL")
     button(page, "本机预览外发内容").click()
@@ -1027,6 +1030,146 @@ def check_platform_status(page, helpers, origin):
             expect(trigger).to_have_attribute("aria-expanded", "false")
 
 
+def check_posting_choices(page, helpers, origin, pictures):
+    """An exclusion targets a posting, never the employer. Only a confirmed receipt offers undo."""
+    button = helpers["button"]
+    care = {"revision": 0, "archived": False, "excluded": False, "canExclude": True, "commuteMinutes": 28,
+            "answers": {}, "matched": 1, "requested": 1, "stale": False,
+            "conditions": {"month13": {"state": "YES", "source": "SALARY", "evidence": "20-35K·13薪"}}}
+    row = {"id": 901, "platform": "boss", "jobName": "前线部署工程师", "companyName": "青岚科技",
+           "salary": "20-35K·13薪", "location": "深圳 · 1-3 年 · 本科", "score": 86, "decision": "MATCH",
+           "jobUrl": "https://www.zhipin.com/job_detail/fixture_one.html", "jdSource": "DETAIL",
+           "jdSummary": "负责企业应用的现场实施、接口联调和流程自动化。", "delivered": 0,
+           "matchedEvidence": "企业应用交付、数据迁移、接口联调", "missingSkills": "跨部门交付的量化成果",
+           "resumeLabel": "应用开发工程师", "care": care,
+           "companyBrief": {"riskLevel": "LOW", "riskScore": 0, "stance": "NONE", "scale": "100-499 人"},
+           "bossFacts": {"activity": "刚刚活跃", "observedAt": "2026-12-22T09:42:00", "closed": False},
+           "radar": {"roundId": 6, "observedAt": "2026-12-22T09:42:00", "lastOpenAt": "2026-12-22T09:42:00",
+                     "kind": "REPEAT"}, "deliveryReview": {"revision": "a" * 64, "message": "合成问候"}}
+    other = dict(row, id=902, jobName="数据应用工程师", score=82, salary="18-28K", missingSkills=None,
+                 jobUrl="https://www.zhipin.com/job_detail/fixture_two.html", companyBrief=None, radar=None, bossFacts=None,
+                 care=dict(care, commuteMinutes=None, requested=0, matched=0, conditions={}))
+    unknown = dict(other, id=903, jobName="待核实岗位", decision="NO_AI", score=0, jobUrl=None, deliveryReview=None,
+                   care=dict(other["care"], canExclude=False))
+    aged = dict(other, id=904, jobName="过期岗位", deliveryReview=None,
+                care=dict(other["care"], canExclude=False, stale=True))
+    writes, queries = [], []
+
+    def query(route):
+        assert route.request.method == "GET"
+        params = parse_qs(urlsplit(route.request.url).query)
+        queries.append(params)
+        lane = params["lane"][0]
+        if lane == "EXCLUDED":
+            assert not {"prefer", "strict", "commuteMax", "q", "decision", "minScore", "signal", "radar"} & params.keys()
+        if lane in ("ARCHIVED", "EXCLUDED"):
+            items = [row] if care["excluded"] else []
+        elif lane == "VERIFY":
+            items = [unknown]
+        elif lane == "STALE":
+            items = [aged]
+        else:
+            items = [other] if care["excluded"] else [row, other]
+        route.fulfill(json={"success": True, "items": items, "total": len(items), "page": 1, "minScore": 70})
+
+    def update(route):
+        body = route.request.post_data_json
+        assert route.request.method == "PUT" and body == {"revision": care["revision"], "excluded": not care["excluded"]}
+        writes.append(body)
+        if len(writes) == 1:
+            return route.fulfill(status=409, json={"success": False})
+        if len(writes) == 2:
+            return route.fulfill(json={"success": True, "care": care})  # stale reply, not a receipt
+        care.update(revision=care["revision"] + 1, archived=body["excluded"], excluded=body["excluded"])
+        route.fulfill(json={"success": True, "care": care})
+
+    page.route(origin + "/api/match/candidates?*", query)
+    page.route(origin + "/api/match/candidates/901/exclusion", update)
+    page.add_init_script("""localStorage.setItem('theme','light');
+        localStorage.setItem('getjob.candidate-preferences.v1', JSON.stringify({keys:['month13'], strict:true, commuteMax:null}))""")
+    page.set_viewport_size({"width": 1440, "height": 950})
+    page.goto(origin + "/candidates")
+    item = page.locator("#candidate-card-901")
+    second = page.locator("#candidate-card-902")
+    lanes = page.get_by_role("group", name="岗位去向")
+    expect(item.get_by_text("86 分", exact=True)).to_be_visible()
+    assert queries[-1]["strict"] == ["true"]
+    expect(item.get_by_text("可核对投递", exact=True)).to_be_visible()
+    expect(item.get_by_text("核对简历是否体现：跨部门交付的量化成果", exact=True)).to_be_visible()
+    expect(item.get_by_text("本机风险分", exact=False)).not_to_be_visible()
+    for value in ("符合 1/1", "28 分钟", "低风险", "刚刚活跃", "2026-12-22"):
+        expect(item.get_by_text(value, exact=True)).to_be_visible()
+    expect(second.get_by_text("待核实", exact=True)).to_have_count(5)
+    for theme, width in (("light", 1440), ("dark", 1440), ("dark", 390), ("light", 390), ("light", 320)):
+        page.set_viewport_size({"width": width, "height": 960})
+        if page.locator("html").evaluate("el => el.classList.contains('dark')") != (theme == "dark"):
+            page.evaluate("localStorage.setItem('theme', '" + theme + "')")
+            button(page, "切换深色主题" if theme == "dark" else "切换浅色主题").click()
+        page.wait_for_function("dark => document.documentElement.classList.contains('dark') === dark", arg=theme == "dark")
+        helpers["assert_width"](page)
+        assert item.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
+        if pictures:
+            item.screenshot(path=pictures / f"decision-{theme}-{width}.png", animations="disabled")
+    page.set_viewport_size({"width": 1280, "height": 960})
+    item.locator("summary").filter(has_text="展开依据").press("Enter")
+    expect(item.get_by_text("本机风险分 0", exact=False)).to_be_visible()
+    expect(item.get_by_text("最近明确在招", exact=False)).to_be_visible()
+    expect(item.get_by_text("HR 采集时：刚刚活跃")).to_be_visible()
+    if pictures:
+        item.screenshot(path=pictures / "decision-evidence.png", animations="disabled")
+    item.locator("summary").filter(has_text="收起依据").click()
+    skip = button(item, "不投此岗")
+    for error in ("岗位或任务状态已变化", "未能确认修改结果"):
+        skip.click()
+        expect(page.get_by_role("alert").filter(has_text=error)).to_be_visible()
+        expect(button(page, "撤销")).to_have_count(0)
+        expect(item).to_be_visible()
+        button(page, "关闭岗位提示").click()
+    item.get_by_role("checkbox").check()
+    second.get_by_role("checkbox").check()
+    skip.click()
+    expect(item).to_have_count(0)
+    expect(second.get_by_role("checkbox")).to_be_checked()
+    button(page, "撤销").click()
+    expect(item.get_by_role("checkbox")).not_to_be_checked()
+    expect(second.get_by_role("checkbox")).to_be_checked()
+    button(page, "关闭岗位提示").click()
+    skip.click()
+    expect(item).to_have_count(0)
+    page.reload()
+    expect(second).to_be_visible()
+    expect(item).to_have_count(0)
+    button(lanes, "已归档").click()
+    button(page.get_by_role("group", name="归档范围"), "不再投递").click()
+    expect(button(item, "恢复此岗")).to_be_visible()
+    expect(item.get_by_role("checkbox")).to_have_count(0)
+    expect(button(page, "清空当前池")).to_have_count(0)
+    assert queries[-1]["lane"] == ["EXCLUDED"] and exported_row(page)["状态"] == "不再投递"
+    button(item, "核实岗位条件", False).click()
+    expect(page.get_by_role("dialog").get_by_text("此岗已设为不再投递", exact=False)).to_be_visible()
+    expect(page.get_by_label("手动归档此岗位", exact=False)).to_have_count(0)
+    button(page.get_by_role("dialog"), "取消").click()
+    button(item, "恢复此岗").click()
+    expect(item).to_have_count(0)
+    button(lanes, "可核对投递").click()
+    expect(item).to_be_visible()
+    assert queries[-1]["strict"] == ["true"] and care["revision"] == 4
+    button(lanes, "需核实").click()
+    expect(button(page, "不投此岗")).to_have_count(0)
+    button(page, "仅可普通归档").click()
+    expect(page.get_by_role("dialog").get_by_text("岗位编号不可靠", exact=False)).to_be_visible()
+    button(page.get_by_role("dialog"), "取消").click()
+    button(lanes, "长期未观察").click()
+    aged_card = page.locator("#candidate-card-904")
+    expect(aged_card.get_by_role("checkbox")).to_have_count(0)
+    button(aged_card, "仅可普通归档").click()
+    expect(page.get_by_role("dialog").get_by_text("长期未观察，只能普通归档", exact=False)).to_be_visible()
+    expect(page.get_by_role("dialog").get_by_text("岗位编号不可靠", exact=False)).to_have_count(0)
+    assert len(writes) == 6
+    page.evaluate("localStorage.removeItem('getjob.candidate-preferences.v1')")
+    print("Posting choices: evidence, themes, narrow screens, conflicts, undo, persistence, filters and fallback passed")
+
+
 def check_preferences(page, helpers, origin, pictures):
     button = helpers["button"]
     care = {"revision": 0, "answers": {}, "archived": False, "stale": False, "commuteMinutes": None,
@@ -1212,6 +1355,7 @@ def check_upgrades(page, helpers, origin, pictures):
         page.get_by_label("招聘信号").select_option("ACTIVE")
     assert requests[-1]["radar"] == ["CHANGED"] and requests[-1]["sort"] == ["HR"]
     assert requests[-1]["signal"] == ["ACTIVE"] and requests[-1]["page"] == ["1"]
+    page.locator("summary").filter(has_text="展开依据").first.click()
     page.get_by_text("对照本轮 JD 变化").click()
     expect(page.get_by_text("仅负责 SQL 报表", exact=True)).to_be_visible()
     expect(page.get_by_text("疑似重发 · 与更早的", exact=False)).to_be_visible()
@@ -1531,6 +1675,10 @@ def main():
             care.on("pageerror", lambda error: errors.append(str(error)))
             check_preferences(care, helpers, origin, args.screenshots)
             care.close()
+            choices = context.new_page()
+            choices.on("pageerror", lambda error: errors.append(str(error)))
+            check_posting_choices(choices, helpers, origin, args.screenshots)
+            choices.close()
             check_platform_status(page, helpers, origin)
             assert not blocked and not errors, (blocked, errors)
             browser.close()

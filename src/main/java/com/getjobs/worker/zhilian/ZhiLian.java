@@ -463,6 +463,8 @@ public class ZhiLian implements StandardJobService.Worker {
                 String companyName = safeGetText(card, "div.companyinfo__name, a.companyinfo__name, .company-name, [class*='companyinfo__name']");
 
                 String jobId = extractJobIdFromLink(jobLink);
+                if (resumeMatchService != null
+                        && resumeMatchService.isPostingExcluded("zhilian", jobId, normalizeZhilianUrl(jobLink))) continue;
 
                 try {
                     String jid = jobId == null ? "" : jobId.trim();

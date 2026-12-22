@@ -366,7 +366,9 @@ export default function CompanyDossierDrawer({
       role="dialog"
       aria-modal="true"
       aria-label={`企业档案与风险测评：${companyName}`}
+      tabIndex={-1}
       onClick={(e) => { if (e.target === e.currentTarget) onClose() }}
+      onKeyDown={(e) => { if (e.key === 'Escape') onClose() }}
     >
       <div className="flex h-full w-full max-w-2xl flex-col border-l border-border bg-card/95 text-foreground shadow-2xl backdrop-blur-xl">
         {/* 顶栏 */}
@@ -569,9 +571,14 @@ export default function CompanyDossierDrawer({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="flex items-center gap-1.5 text-sm font-semibold">
                     <FileSearch className="size-4 text-primary" aria-hidden />
-                    工商背调档案（站内持久化缓存）
+                    工商档案
                   </h3>
                   <div className="flex flex-wrap items-center gap-1.5">
+                    <Button type="button" size="sm" variant={data.registryApiConfigured ? 'outline' : 'default'}
+                      aria-expanded={pasteOpen} onClick={() => setPasteOpen(prev => !prev)}>
+                      <ClipboardPaste className="mr-1 size-3" />
+                      {pasteOpen ? '收起粘贴解析' : '粘贴企查查文本解析'}
+                    </Button>
                     {data.registryApiConfigured && (
                       <Button type="button" size="sm" variant="outline" disabled={apiBusy} onClick={() => void handleFetchOfficialRegistry()}>
                         {apiBusy ? <Loader2 className="mr-1 size-3 animate-spin" /> : <RefreshCw className="mr-1 size-3" />}
@@ -585,13 +592,10 @@ export default function CompanyDossierDrawer({
                     >
                       配置工商 API ↗
                     </ServiceSettingsLink>
-                    <Button type="button" size="sm" variant="outline" onClick={() => setPasteOpen(prev => !prev)}>
-                      <ClipboardPaste className="mr-1 size-3" />
-                      {pasteOpen ? '收起粘贴解析' : '粘贴企查查文本解析'}
-                    </Button>
                   </div>
                 </div>
 
+                <p className="text-xs leading-5 text-muted-foreground">手填或粘贴无需密钥。先核对企业全称，再归档到「{companyName}」。外部网站可能要求登录。</p>
                 <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
                   <span className="text-muted-foreground">快速核查源：</span>
                   {externalLinks.map(l => (
@@ -611,7 +615,7 @@ export default function CompanyDossierDrawer({
                 {pasteOpen && (
                   <div className="space-y-2 rounded-lg border border-primary/30 bg-primary/5 p-3">
                     <p className="text-muted-foreground">
-                      在企查查 / 天眼查 / 国家企业信用公示页面直接复制企业概况文字粘贴到下方，本机 0-Token 自动提取成立时间、参保人数、注册资本与涉诉线索并永久归档：
+                      粘贴有权使用的企业概况，不要包含账号、联系方式或密钥。点击下方按钮后，本机将提取并保存成立时间、参保人数、注册资本等字段。保存后请核对结果。
                     </p>
                     <textarea
                       rows={4}

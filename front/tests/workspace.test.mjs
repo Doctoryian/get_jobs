@@ -891,6 +891,39 @@ test('过久未观察和手动归档保留记录，但旧页面核对版本不�
   assert.equal(canReviewCandidate({ ...row, care: { archived: false, stale: false } }, 75), true)
 })
 
+test('不投此岗独立于普通归档和评分，旧核对版本也不能勾选或误报已恢复', async () => {
+  const row = { ...candidate, delivered: 0, deliveryTrace: null, deliveryReview: { revision: 'a'.repeat(64) },
+    care: { revision: 6, archived: false, excluded: true, canExclude: true } }
+  assert.equal(matchIssue(row, 75), '不再投递')
+  assert.equal(canReviewCandidate(row, 75), false)
+  assert.equal(canReviewCandidate({ ...row, care: {}, radar: { actionPending: true } }, 75), false)
+  assert.match(clearPoolPrompt('本机'), /不再投递.*保留/)
+  const { exclusionReceipt } = await import('../lib/candidate-pool.ts')
+  const reply = { success: true, care: { revision: 7, excluded: false, archived: true } }
+  assert.equal(exclusionReceipt(reply, 6, false), true, '恢复前的普通归档不应被抹掉')
+  for (const invalid of [{}, null, { ...reply, success: false }, { ...reply, care: { revision: 6, excluded: false } }]) {
+    assert.throws(() => exclusionReceipt(invalid, 6, false))
+  }
+  assert.throws(() => exclusionReceipt(reply, 6, true))
+  assert.throws(() => exclusionReceipt({ success: true, care: { revision: 7, excluded: true, archived: false } }, 6, true))
+})
+
+test('卡片优先说明真实阻断，再按证据提示改简历或核对，不生成新分数', async () => {
+  const { cardDecision } = await import('../lib/candidate-pool.ts')
+  const row = { ...candidate, delivered: 0, deliveryTrace: null, deliveryReview: { revision: 'a'.repeat(64) },
+    missingSkills: '项目交付经验', matchedEvidence: '自动化报表' }
+  assert.equal(cardDecision(row, 75).label, '可核对投递')
+  assert.match(cardDecision(row, 75).hint, /简历.*项目交付经验/)
+  assert.equal(cardDecision(row, 90).label, '低于当前门槛')
+  assert.match(cardDecision({ ...row, deliveryReview: { blockedReason: '材料有变' } }, 75).hint, /材料有变/)
+  assert.equal(cardDecision({ ...row, care: { excluded: true, archived: true } }, 75).label, '不再投递')
+  assert.equal(cardDecision({ ...row, decision: 'SKIP_CLOSED' }, 75).label, '岗位已关闭')
+  assert.equal(cardDecision({ ...row, decision: 'NO_AI', score: 0 }, 75).label, '未开启评分')
+  assert.equal(cardDecision({ ...row, delivered: 1 }, 75).label, '已有操作')
+  assert.match(cardDecision({ ...row, companyBrief: { riskLevel: 'HIGH' } }, 75).hint, /企业/)
+  assert.match(cardDecision({ ...row, missingSkills: '无', riskReason: '无' }, 75).hint, /自动化报表/)
+})
+
 test('候选导出使用核实后的福利，不回填被本人否认的原标签或通勤', () => {
   const row = { benefitTags: '双休,年终奖', care: { commuteMinutes: 28, conditions: {
     rest: { state: 'NO', source: 'USER' }, bonus: { state: 'VERIFY', source: 'AI' },

@@ -427,6 +427,33 @@ public class LocalAccessIntegration {
                 "GET", null, null);
         check(saved.statusCode() == 200 && JSON.readTree(saved.body()).at("/items/0/care/matched").asInt() == 3
                 && !saved.body().contains(SYNTHETIC_VALUE), "authorized saved preferences are effective and do not disclose config");
+
+        var skip = new JobMatchCandidateEntity();
+        skip.setPlatform("zhilian");
+        skip.setCompanyName("示例公司");
+        skip.setJobName("合成岗");
+        skip.setJobUrl("https://jobs.zhaopin.com/jobdetail/opt_out.htm");
+        skip.setDecision("NO_AI");
+        long skipId = service.recordCandidate(skip).getId();
+        String exclusion = "/api/match/candidates/" + skipId + "/exclusion";
+        String request = "{\"revision\":0,\"excluded\":true}";
+        check(send(anonymous, base, exclusion, "PUT", base, request).statusCode() == 401
+                && send(browser, base, exclusion, "PUT", "https://outside.invalid", request).statusCode() == 403
+                && send(browser, base, exclusion, "PUT", null, request).statusCode() == 403,
+                "posting exclusions require session and trusted origin");
+        check(send(browser, base, exclusion, "PUT", base, "{\"revision\":0,\"excluded\":true,\"platform\":\"boss\"}").statusCode() == 400
+                && send(browser, base, "/api/match/candidates/" + stored.getId() + "/exclusion", "PUT", base,
+                "{\"revision\":1,\"excluded\":true}").statusCode() == 409, "no identity injection or exclusion of acted items");
+        var choice = send(browser, base, exclusion, "PUT", base, request);
+        check(choice.statusCode() == 200 && JSON.readTree(choice.body()).at("/care/excluded").asBoolean()
+                && send(browser, base, exclusion, "PUT", base, request).statusCode() == 409
+                && service.recordCandidate(skip) == null, "authorized exclusion blocks rescans and stale writers");
+        var hidden = send(browser, base, "/api/match/candidates?lane=EXCLUDED", "GET", null, null);
+        check(hidden.statusCode() == 200 && JSON.readTree(hidden.body()).at("/items/0/id").asLong() == skipId
+                && !hidden.body().contains("postingKey"), "excluded posting remains recoverable without exposing internal key");
+        var undo = send(browser, base, exclusion, "PUT", base, "{\"revision\":1,\"excluded\":false}");
+        check(undo.statusCode() == 200 && !JSON.readTree(undo.body()).at("/care/excluded").asBoolean(true)
+                && !service.isPostingExcluded("zhilian", "opt_out", null), "explicit restoration removes posting rule");
     }
 
     private static void verifyUnifiedChannels(HttpClient browser, String base, ConfigService config) throws Exception {

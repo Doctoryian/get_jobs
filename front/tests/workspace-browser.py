@@ -1098,7 +1098,7 @@ def notify_save(browser, origin, portable=False):
     print("✓ 通知配置：分别保留与清除两个渠道，不触发发送", flush=True)
 
 
-def service_settings(browser, origin, portable=False):
+def service_settings(browser, origin, portable=False, pictures=None):
     context = browser.new_context(service_workers="block", viewport={"width": 390, "height": 844})
     calls, blocked, actions, errors = [], [], [], []
     local_route(context, origin, calls, blocked)
@@ -1226,6 +1226,32 @@ def service_settings(browser, origin, portable=False):
     expect(page.get_by_role("link", name="返回简历材料")).to_be_visible()
     url = page.locator("#company-api-url")
     expect(url).to_be_editable()
+    help_panel = page.get_by_role("region", name="免密钥核查")
+    expect(help_panel.get_by_text("不用 API，也能核查公司")).to_be_visible()
+    expect(help_panel.get_by_role("link", name="去候选池")).to_have_attribute("href", "/candidates")
+    expect(page.get_by_text("未配置 · 可跳过", exact=False)).to_be_visible()
+    expect(url).to_have_value("")
+    instructions = page.locator("summary").filter(has_text="从哪里申请 API")
+    instructions.press("Enter")
+    expect(page.get_by_text("限企业实名", exact=False)).to_be_visible()
+    for name, address in (("企查查企业工商信息", "https://openapi.qcc.com/dataApi/410"),
+                          ("官方 AppCode 指引", "https://support.huaweicloud.com/ug-marketplace/zh-cn_topic_0203254658.html")):
+        link = page.get_by_role("link", name=name)
+        expect(link).to_have_attribute("href", address)
+        expect(link).to_have_attribute("referrerpolicy", "no-referrer")
+        expect(link).to_have_attribute("target", "_blank")
+    for theme, width in (("light", 390), ("dark", 390), ("dark", 1360), ("light", 1360)):
+        page.set_viewport_size({"width": width, "height": 960})
+        if page.locator("html").evaluate("el => el.classList.contains('dark')") != (theme == "dark"):
+            button(page, "切换深色主题" if theme == "dark" else "切换浅色主题").click()
+        page.wait_for_function("dark => document.documentElement.classList.contains('dark') === dark", arg=theme == "dark")
+        assert_width(page)
+        if pictures:
+            page.get_by_role("tabpanel", name="工商 API").screenshot(
+                path=pictures / f"registry-{theme}-{width}.png", animations="disabled")
+    instructions.click()
+    page.set_viewport_size({"width": 390, "height": 844})
+    assert not registry_writes and not blocked
     url.fill("https://example.invalid/company?name={company}")
     page.locator("#company-api-key").fill("bound-to-previous-header")
     page.locator("#company-api-header").fill("X-Registry-Key")
@@ -1382,10 +1408,15 @@ def settings_shortcuts(browser, origin):
     note = drawer.get_by_placeholder("记录面试体验", exact=False)
     note.fill("尚未保存的企业备注")
     expect(button(drawer, "拉取工商 API")).to_have_count(0)
+    button(drawer, "粘贴企查查文本解析").click()
+    expect(drawer.get_by_text("粘贴有权使用的企业概况", exact=False)).to_be_visible()
+    expect(button(drawer, "解析并归档到本公司")).to_be_disabled()
+    button(drawer, "收起粘贴解析").click()
     visit("registry", drawer.get_by_role("link", name="配置工商 API", exact=False), "工商 API")
     expect(button(drawer, "拉取工商 API")).to_be_enabled()
     expect(note).to_have_value("尚未保存的企业备注")
     button(drawer, "关闭企业档案").click()
+    page.locator("summary").filter(has_text="展开依据").click()
     button(page, "Jev 独立复评").click()
     criteria = page.get_by_label("目标职责与已有技能")
     criteria.fill("合成技能")
@@ -3210,7 +3241,7 @@ def main():
             delivery_analysis(browser, origin, args.screenshots)
             environment_save(browser, origin)
             authorization(browser, origin, args.screenshots)
-            service_settings(browser, origin)
+            service_settings(browser, origin, pictures=args.screenshots)
             settings_recovery(browser, origin)
             settings_shortcuts(browser, origin)
             notify_save(browser, origin)

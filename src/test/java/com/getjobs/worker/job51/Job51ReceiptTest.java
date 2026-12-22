@@ -113,6 +113,47 @@ class Job51ReceiptTest {
     }
 
     @Test
+    void exclusionFiltersRawResultIndependentlyOfTheCardList() {
+        var raw = spy(new com.getjobs.application.service.Job51Service(null, null, null));
+        doNothing().when(raw).batchInsertIfNotExists(anyList());
+        raw.parseAndPersistJob51SearchJson("""
+                {"resultbody":{"job":{"items":[{"jobId":"124","jobName":"排除岗"},
+                    {"jobId":"125","jobName":"保留岗"}]}}}
+                """, java.util.Set.of("124"));
+        verify(raw).batchInsertIfNotExists(argThat(rows -> rows.size() == 1
+                && rows.getFirst().getJobId() == 125L && "保留岗".equals(rows.getFirst().getJobTitle())));
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "BOSS_CHAT_DOM_TEST", matches = "true")
+    void exclusionSkipsFirstCardBeforeScoringAndKeepsTheNextCardsIdentity() {
+        var options = new BrowserType.LaunchOptions().setHeadless(true);
+        String chrome = System.getenv("BOSS_TEST_CHROME");
+        if (chrome != null) options.setExecutablePath(java.nio.file.Path.of(chrome));
+        try (var driver = Playwright.create(); var browser = driver.chromium().launch(options); var page = browser.newPage()) {
+            page.context().setOffline(true);
+            page.setContent("""
+                    <div class="joblist-item"><a class="jname text-cut" href="/pc/jobdetail?jobId=124">排除岗</a>
+                    <span class="cname text-cut">合成公司</span></div>
+                    <div class="joblist-item"><a class="jname text-cut" href="/pc/jobdetail?jobId=125">保留岗</a>
+                    <span class="cname text-cut">合成公司</span></div>
+                    """);
+            var pool = mock(ResumeMatchService.class);
+            when(pool.isPostingExcluded(eq("51job"), isNull(), endsWith("jobId=124"))).thenReturn(true);
+            when(pool.findDeliveredPlatformCrossPlatform(eq("51job"), anyString(), anyString())).thenReturn("boss");
+            var worker = new Job51(null);
+            worker.setPage(page);
+            worker.setScanOnlyMode(true);
+            worker.setScanMaxJobsPerKeyword(1);
+            ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
+            ReflectionTestUtils.invokeMethod(worker, "deliverCurrentPage");
+            verify(pool).recordCandidate(argThat(row -> "保留岗".equals(row.getJobName()) && row.getJobUrl().endsWith("jobId=125")));
+            verify(pool, never()).findDeliveredPlatformCrossPlatform("51job", "合成公司", "排除岗");
+            verify(pool, never()).reserveDelivery(anyString(), anyList());
+        }
+    }
+
+    @Test
     @EnabledIfEnvironmentVariable(named = "BOSS_CHAT_DOM_TEST", matches = "true")
     void actualDomSelectionMustMatchEveryPlannedIdBeforeSubmission() {
         var options = new BrowserType.LaunchOptions().setHeadless(true);

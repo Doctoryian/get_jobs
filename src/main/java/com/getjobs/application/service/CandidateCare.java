@@ -37,7 +37,7 @@ final class CandidateCare {
         if (yes.contains("month14") && no.contains("month13") || yes.contains("fullFund") && no.contains("fund")) {
             throw new IllegalArgumentException("已核实的岗位条件相互冲突");
         }
-        return new CareData(id, rev, archived, (Integer) body.get("commuteMinutes"), String.join(",", yes), String.join(",", no), false);
+        return new CareData(id, rev, archived, (Integer) body.get("commuteMinutes"), String.join(",", yes), String.join(",", no), false, null);
     }
 
     static void attach(JobMatchCandidateMapper mapper, List<JobMatchCandidateEntity> rows, CandidateView view) {
@@ -63,8 +63,11 @@ final class CandidateCare {
                 if (JobConditions.yes(conditions, key)) matched++;
             }
             if (view.commuteMax() != null && saved.commuteMinutes() != null && saved.commuteMinutes() <= view.commuteMax()) matched++;
-            row.setCare(new Care(saved.revision(), saved.archived(), saved.stale(), saved.commuteMinutes(), answers,
-                    conditions, matched, view.preferences().size() + (view.commuteMax() == null ? 0 : 1)));
+            row.setCare(new Care(saved.revision(), saved.archived() || saved.excluded(), saved.stale(), saved.commuteMinutes(), answers,
+                    conditions, matched, view.preferences().size() + (view.commuteMax() == null ? 0 : 1),
+                    saved.excluded(), Integer.valueOf(0).equals(row.getDelivered()) && row.getDeliveryTrace() == null
+                            && !saved.stale()
+                            && CandidateIdentity.verifiedKey(row) != null));
         }
     }
 

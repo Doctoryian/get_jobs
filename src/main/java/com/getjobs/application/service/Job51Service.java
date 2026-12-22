@@ -290,7 +290,7 @@ public class Job51Service {
     }
 
     /** 解析 51job 搜索接口返回 JSON，并批量保存 */
-    public void parseAndPersistJob51SearchJson(String json) {
+    public void parseAndPersistJob51SearchJson(String json, java.util.Set<String> excludedIds) {
         if (json == null || json.isEmpty()) return;
         String trimmed = json.trim();
         // 非JSON：可能是访问验证页面，直接跳过并打印诊断
@@ -318,7 +318,7 @@ public class Job51Service {
             java.util.List<Job51Entity> entities = new java.util.ArrayList<>();
             for (com.fasterxml.jackson.databind.JsonNode item : list) {
                 Long jobId = readLong(item.path("jobId"));
-                if (jobId == null) continue;
+                if (jobId == null || excludedIds.contains(jobId.toString())) continue;
 
                 Job51Entity e = new Job51Entity();
                 e.setJobId(jobId);
@@ -350,10 +350,9 @@ public class Job51Service {
 
                 entities.add(e);
             }
-            batchInsertIfNotExists(entities);
-            // 静默写库
+            if (!entities.isEmpty()) batchInsertIfNotExists(entities);
         } catch (Exception e) {
-            // 静默错误
+            log.warn("前程无忧搜索快照处理失败：{}", e.getClass().getSimpleName());
         }
     }
 

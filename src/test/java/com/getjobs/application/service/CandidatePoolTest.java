@@ -452,6 +452,177 @@ class CandidatePoolTest {
         client.perform(get("/api/match/candidates?lane=ACTED")).andExpect(jsonPath("$.total").value(1));
     }
 
+    private MockMvc candidateClient() {
+        var schedule = new ScheduledDeliveryService(null, service, null, null, null, null, null, null, null, new JobStartGate());
+        return MockMvcBuilders.standaloneSetup(new ResumeMatchController(service, schedule)).build();
+    }
+
+    @Test
+    void exclusionSkipsExactPostingAcrossRescanClearAndRestartUntilExplicitRestore(@TempDir Path dir) throws Exception {
+        var db = new DriverManagerDataSource("jdbc:sqlite:" + dir.resolve("rescan.db"));
+        connect(db);
+        var links = Map.of("boss", "https://www.zhipin.com/job_detail/901.html",
+                "liepin", "https://www.liepin.com/job/901.shtml",
+                "51job", "https://we.51job.com/pc/jobdetail?jobId=901",
+                "zhilian", "https://jobs.zhaopin.com/jobdetail/901.htm");
+        for (var platform : links.keySet()) {
+            var url = links.get(platform);
+            var row = service.recordCandidate(job(platform, "深圳", url));
+            long id = row.getId();
+            var saved = mapper.selectById(id);
+            var last = mapper.lastObservation(id);
+            String path = "/api/match/candidates/" + id + "/exclusion";
+            var client = candidateClient();
+            client.perform(put(path).contentType("application/json").content("{\"revision\":0,\"excluded\":true}"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.care.excluded").value(true))
+                    .andExpect(jsonPath("$.care.revision").value(1));
+            client.perform(get("/api/match/candidates?lane=EXCLUDED&review=true&platform=" + platform))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+                    .andExpect(jsonPath("$.items[0].deliveryReview.revision").doesNotExist());
+            assertTrue(service.findCandidatesByIds(List.of(id)).isEmpty());
+            assertThrows(IllegalStateException.class, () -> service.reserveDelivery(platform, List.of(row)));
+            var changed = job(platform, "广州", url + (url.contains("?") ? "&" : "?") + "from=another");
+            changed.setSalary("99K");
+            changed.setJobName("职位改名");
+            CandidateRadar.run(service, () -> assertNull(service.recordCandidate(changed)));
+            assertEquals(last, mapper.lastObservation(id));
+            assertEquals("深圳", mapper.selectById(id).getLocation());
+            assertNotNull(service.recordCandidate(job(platform, "深圳", url.replace("901", "902"))));
+            assertEquals(1, service.clearCandidates(platform));
+            connect(db);
+            assertEquals(java.util.Set.of("901"), service.excludedPostingIds(platform));
+            assertNull(service.recordCandidate(changed));
+            assertEquals(saved.getUpdatedAt(), mapper.selectById(id).getUpdatedAt());
+            client = candidateClient();
+            client.perform(put(path).contentType("application/json").content("{\"revision\":0,\"excluded\":false}"))
+                    .andExpect(status().isConflict());
+            client.perform(put(path).contentType("application/json").content("{\"revision\":1,\"excluded\":false}"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.care.excluded").value(false))
+                    .andExpect(jsonPath("$.care.archived").value(false));
+            assertEquals(id, service.recordCandidate(changed).getId());
+            assertEquals("广州", mapper.selectById(id).getLocation());
+        }
+    }
+
+    @Test
+    void exclusionRetainsCareAndRejectsAmbiguousIdsStalePagesAndPriorActions() throws Exception {
+        var client = candidateClient();
+        var item = service.recordCandidate(job("liepin", "深圳", "https://www.liepin.com/job/708.shtml"));
+        String root = "/api/match/candidates/" + item.getId();
+        String archive = "{\"revision\":0,\"archived\":true,\"commuteMinutes\":19,\"answers\":{\"rest\":false}}";
+        String exclude = "{\"revision\":1,\"excluded\":true}";
+        client.perform(put(root + "/care").contentType("application/json").content(archive)).andExpect(status().isOk());
+        client.perform(put(root + "/exclusion").contentType("application/json").content(exclude))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.care.answers.rest").value(false))
+                .andExpect(jsonPath("$.care.commuteMinutes").value(19));
+        client.perform(put(root + "/care").contentType("application/json")
+                .content(archive.replace(":0,", ":2,").replace("true", "false"))).andExpect(status().isConflict());
+        client.perform(put(root + "/exclusion").contentType("application/json")
+                .content("{\"revision\":2,\"excluded\":false}"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.care.archived").value(true))
+                .andExpect(jsonPath("$.care.commuteMinutes").value(19));
+        for (String invalid : List.of("{}", "{\"excluded\":true,\"revision\":1,\"platform\":\"boss\"}",
+                "{\"revision\":-1,\"excluded\":true}", "{\"revision\":1,\"excluded\":\"true\"}")) {
+            client.perform(put(root + "/exclusion").contentType("application/json").content(invalid))
+                    .andExpect(status().isBadRequest());
+        }
+        var ambiguous = service.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/web/geek/job?jobId=500"));
+        var acted = service.recordCandidate(job("51job", "武汉", "https://jobs.51job.com/shanghai/342.html"));
+        assertTrue(service.markCandidateAction(acted));
+        for (var row : List.of(ambiguous, acted)) {
+            client.perform(put("/api/match/candidates/" + row.getId() + "/exclusion")
+                    .contentType("application/json").content("{\"revision\":0,\"excluded\":true}"))
+                    .andExpect(status().isConflict());
+        }
+        assertNotNull(mapper.selectById(acted.getId()).getDeliveryTrace());
+    }
+
+    @Test
+    void exclusionDoesNotInterleaveWithAnActiveOrClosingWorker() {
+        var gate = new JobStartGate();
+        var schedule = new ScheduledDeliveryService(null, service, null, null, null, null, null, null, null, gate);
+        var row = service.recordCandidate(job("liepin", "深圳", "https://www.liepin.com/job/877.shtml"));
+        var active = gate.reserveQueue();
+        assertNotNull(active);
+        assertThrows(ScheduledDeliveryService.Rejected.class, () ->
+                schedule.setExclusion(row.getId(), Map.of("revision", 0, "excluded", true)));
+        gate.release(active);
+        assertTrue(schedule.setExclusion(row.getId(), Map.of("revision", 0, "excluded", true)).excluded());
+        assertTrue(gate.closeIfIdle(() -> false));
+        assertThrows(ScheduledDeliveryService.Rejected.class, () ->
+                schedule.setExclusion(row.getId(), Map.of("revision", 1, "excluded", false)));
+        assertTrue(service.isPostingExcluded("liepin", "877", null));
+    }
+
+    @Test
+    void restoringAnAgedExclusionAllowsRescanButNotDeliveryUntilSeenAgain() {
+        String url = "https://www.zhipin.com/job_detail/879.html";
+        var row = service.recordCandidate(job("boss", "深圳", url));
+        long id = row.getId();
+        var saved = service.setExclusion(id, Map.of("revision", 0, "excluded", true));
+        var fact = mapper.lastObservation(id);
+        mapper.saveObservation(new JobMatchCandidateEntity.RadarFact(id, fact.roundId(), "REPEAT",
+                java.time.LocalDateTime.now().minusDays(31).toString(), null, null, null,
+                row.getSalary(), row.getJdSummary(), null, false));
+        assertTrue(mapper.candidateCare(List.of(id)).getFirst().stale());
+        assertThrows(IllegalStateException.class,
+                () -> service.setExclusion(id, Map.of("revision", 0, "excluded", false)));
+        var restored = service.setExclusion(id, Map.of("revision", saved.revision(), "excluded", false));
+        assertFalse(restored.excluded());
+        assertFalse(restored.archived());
+        assertTrue(restored.stale());
+        assertFalse(restored.canExclude());
+        assertFalse(service.isPostingExcluded("boss", "879", url));
+        assertTrue(service.findCandidatesByIds(List.of(id)).isEmpty());
+        assertThrows(IllegalStateException.class, () -> service.reserveDelivery("boss", List.of(row)));
+        CandidateRadar.run(service, () -> assertEquals(id, service.recordCandidate(job("boss", "深圳", url)).getId()));
+        assertFalse(mapper.candidateCare(List.of(id)).getFirst().stale());
+    }
+
+    @Test
+    void stalePostingCanBeArchivedButCannotBecomePermanentExclusion() {
+        var row = service.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/878.html"));
+        var old = java.time.LocalDateTime.now().minusDays(31).toString();
+        var fact = mapper.lastObservation(row.getId());
+        mapper.saveObservation(new JobMatchCandidateEntity.RadarFact(row.getId(), fact.roundId(),
+                "REPEAT", old, null, null, null, row.getSalary(), row.getJdSummary(), null, false));
+        assertTrue(mapper.candidateCare(List.of(row.getId())).getFirst().stale());
+        assertThrows(IllegalStateException.class,
+                () -> service.setExclusion(row.getId(), Map.of("revision", 0, "excluded", true)));
+        assertFalse(service.isPostingExcluded("boss", "878", null));
+    }
+
+    @Test
+    void exclusionProtectsHistoricalDuplicatesAndRawBossObservationsButNotOtherPlatforms() {
+        String url = "https://www.zhipin.com/job_detail/604.html";
+        var first = service.recordCandidate(job("boss", "深圳", url));
+        var old = job("boss", "深圳", url + "?from=old");
+        mapper.insert(old);
+        var boss = new BossService(null, null, null, null, observations, null);
+        ReflectionTestUtils.setField(boss, "candidateMapper", mapper);
+        var snapshot = new BossJobDataEntity();
+        snapshot.setEncryptId("604");
+        snapshot.setRecruitmentStatus("在招");
+        assertFalse(boss.observeBossJob(snapshot));
+        var before = mapper.lastObservation(first.getId());
+
+        service.setExclusion(first.getId(), Map.of("revision", 0, "excluded", true));
+        assertTrue(mapper.candidateCare(List.of(first.getId(), old.getId())).stream().allMatch(c -> c.excluded()));
+        assertNotNull(service.recordCandidate(job("liepin", "深圳", "https://www.liepin.com/job/604.shtml")));
+        assertNotNull(service.recordCandidate(job("boss", "深圳", url.replace("604", "6040"))));
+        CandidateRadar.run(service, () -> {
+            service.noteUnavailableDetail("604");
+            snapshot.setRecruitmentStatus("已关闭");
+            assertFalse(boss.observeBossJob(snapshot));
+        });
+        assertFalse(boss.isPostingClosed("604"));
+        assertEquals(before, mapper.lastObservation(first.getId()));
+        assertNull(mapper.lastObservation(old.getId()));
+        service.setExclusion(old.getId(), Map.of("revision", 1, "excluded", false));
+        assertFalse(service.isPostingExcluded("boss", "604", null));
+        assertTrue(mapper.candidateCare(List.of(first.getId(), old.getId())).stream().noneMatch(c -> c.archived()));
+    }
+
     @Test
     void thirtyDaysWithoutObservationIsNotClosureAndEditingDoesNotRefreshIt() throws Exception {
         var item = service.recordCandidate(job("liepin", "杭州", "https://www.liepin.com/job/9931.shtml"));

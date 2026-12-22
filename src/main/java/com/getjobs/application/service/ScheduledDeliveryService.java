@@ -247,6 +247,13 @@ public class ScheduledDeliveryService {
         }
     }
 
+    public JobMatchCandidateEntity.Care setExclusion(long id, Map<String, Object> body) {
+        synchronized (jobStartGate) {
+            if (jobStartGate.busy() || jobStartGate.isClosed()) throw new Rejected("请等待任务退出后再修改投递选择");
+            return resumeMatchService.setExclusion(id, body);
+        }
+    }
+
     public int clearCandidates(String platform) {
         synchronized (jobStartGate) {
             if (jobStartGate.busy() || jobStartGate.isClosed()) throw new Rejected("请等待任务退出后再清空候选岗位");

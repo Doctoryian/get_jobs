@@ -55,18 +55,48 @@ public interface CandidateObservationQueries {
             """)
     void ensureCare();
 
+    // 一次明确的「不投此岗」才写入。旧库可能有多条指向同一编号的候选，恢复时保留各自原有的归档选择。
+    @Update("""
+            CREATE TABLE IF NOT EXISTS gj_candidate_exclusion (
+                candidate_id INTEGER PRIMARY KEY, platform TEXT NOT NULL, posting_key TEXT NOT NULL,
+                was_archived INTEGER NOT NULL, UNIQUE(platform,posting_key,candidate_id)
+            )
+            """)
+    void ensureExclusions();
+
+    @Select("SELECT EXISTS(SELECT 1 FROM gj_candidate_exclusion WHERE platform=#{platform} AND posting_key=#{key})")
+    boolean excludes(@Param("platform") String platform, @Param("key") String key);
+
+    @Select("SELECT DISTINCT substr(posting_key,4) FROM gj_candidate_exclusion WHERE platform=#{platform}")
+    List<String> excludedPostingIds(String platform);
+
+    @Insert("INSERT INTO gj_candidate_exclusion(candidate_id,platform,posting_key,was_archived) VALUES(#{id},#{platform},#{key},#{archived})")
+    int exclude(@Param("id") long id, @Param("platform") String platform, @Param("key") String key,
+                @Param("archived") boolean archived);
+
+    @Update("DELETE FROM gj_candidate_exclusion WHERE candidate_id=#{id}")
+    int restore(long id);
+
+    @Select("SELECT EXISTS(SELECT 1 FROM gj_candidate_observation WHERE candidate_id=#{id} AND action_pending=1)")
+    boolean hasAction(long id);
+
     record CareData(long id, int revision, boolean archived, Integer commuteMinutes, String yesKeys,
-                    String noKeys, boolean stale) {}
+                    String noKeys, boolean stale, Boolean archivedBeforeExclusion) {
+        public boolean excluded() { return archivedBeforeExclusion != null; }
+    }
 
     // 不用 updated_at 判定时效：改文案、改配置都不是新观察。没有观察时间的旧数据不推断过期。
     String STALE = " (delivered=0 AND coalesce(julianday('now','localtime','-30 days') > "
             + "(SELECT julianday(max(observed_at)) FROM gj_candidate_observation WHERE candidate_id=gj_job_match_candidate.id),0))";
-    String HELD = "(id IN (SELECT candidate_id FROM gj_candidate_care WHERE archived=1) OR " + STALE + ")";
+    String EXCLUDED = "id IN (SELECT candidate_id FROM gj_candidate_exclusion)";
+    String ARCHIVED = "(id IN (SELECT candidate_id FROM gj_candidate_care WHERE archived=1) OR " + EXCLUDED + ")";
+    String HELD = "(" + ARCHIVED + " OR " + STALE + ")";
     String IDS = "<foreach collection='ids' item='id' open='(' separator=',' close=')'>#{id}</foreach>";
 
     @Select("<script>SELECT id, coalesce(c.revision,0), coalesce(c.archived,0), c.commute_minutes, "
             + "coalesce(c.yes_keys,''), coalesce(c.no_keys,'')," + STALE
-            + " FROM gj_job_match_candidate LEFT JOIN gj_candidate_care c ON c.candidate_id=id WHERE id IN " + IDS + "</script>")
+            + ", e.was_archived FROM gj_job_match_candidate LEFT JOIN gj_candidate_care c ON c.candidate_id=id "
+            + "LEFT JOIN gj_candidate_exclusion e ON e.candidate_id=id WHERE id IN " + IDS + "</script>")
     List<CareData> candidateCare(@Param("ids") List<Long> ids);
 
     @Select("SELECT EXISTS(SELECT 1 FROM gj_candidate_care WHERE candidate_id=#{id} AND archived=1)")

@@ -1,7 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { Building2, Loader2, Save } from 'lucide-react'
+import { ArrowUpRight, Building2, ClipboardCheck, ExternalLink, Loader2, Save } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
@@ -82,21 +82,53 @@ export default function CompanyRegistryConfigCard() {
     <Card aria-busy={!!busy}>
       <CardHeader className="pb-4">
         <CardTitle className="flex items-center gap-2"><Building2 className="size-5 text-primary" aria-hidden />工商查询 API</CardTitle>
-        <CardDescription>可选服务，Get Job 不提供工商密钥。没有接口也能在企业档案里手动填写或粘贴企查查文本。</CardDescription>
+        <CardDescription>个人求职可以留空。Get Job 不提供工商密钥，也不会自动开通或购买第三方服务。</CardDescription>
       </CardHeader>
       <CardContent className="space-y-4 text-sm">
+        <section aria-label="免密钥核查" className="rounded-2xl border border-primary/15 bg-primary/[.045] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="flex items-center gap-2 font-semibold"><ClipboardCheck className="size-4 text-primary" aria-hidden />不用 API，也能核查公司</h3>
+            <a href="/candidates" target="_blank" rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline">
+              去候选池<ArrowUpRight aria-hidden className="size-3.5" />
+            </a>
+          </div>
+          <ol className="mt-2 list-decimal space-y-1 pl-4 text-[13px] leading-6 text-muted-foreground">
+            <li>点岗位卡片的「企业风险」，用企业全称核对主体。也可以打开企查查或国家企业信用信息公示系统。</li>
+            <li>在档案中手填，或选「粘贴企查查文本解析」。只粘贴有权使用的企业概况，核对后点「解析并归档到本公司」。</li>
+          </ol>
+          <p className="mt-2 text-xs leading-5 text-muted-foreground">手填和粘贴由本机处理，不调用 AI 或工商接口。外部网站可能要求登录或收费。</p>
+        </section>
+        <details className="rounded-xl border px-4 py-3 text-[13px] leading-6 [overflow-wrap:anywhere]">
+          <summary className="cursor-pointer font-semibold text-primary">从哪里申请 API？先核对资格与兼容性</summary>
+          <div className="mt-3 space-y-2.5 text-muted-foreground">
+            <p><strong className="text-foreground">个人能申请吗？</strong>取决于具体接口。网站会员不等于接口权限。
+              <a className="mx-1 inline-flex items-center gap-0.5 text-primary hover:underline" href="https://openapi.qcc.com/dataApi/410"
+                target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">企查查企业工商信息<ExternalLink className="size-3" aria-hidden /></a>
+              限企业实名，要求动态签名，不能只填 Key 直连。</p>
+            <p><strong className="text-foreground">从哪里拿凭据？</strong>先向服务商确认个人资格、价格和调用限额。以华为云商店为例，
+              已获授权且商家开启简易认证时，按
+              <a className="mx-1 inline-flex items-center gap-0.5 text-primary hover:underline"
+                href="https://support.huaweicloud.com/ug-marketplace/zh-cn_topic_0203254658.html"
+                target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer">官方 AppCode 指引<ExternalLink className="size-3" aria-hidden /></a>
+              创建凭据，按商品文档填写地址和请求头（如 <code>X-Apig-AppCode</code>）。</p>
+            <p><strong className="text-foreground">开通前核对：</strong>目前只支持 HTTPS GET、单个固定鉴权请求头、按公司名返回企业详情的 JSON。
+              不支持动态签名、POST 或多请求头鉴权。不要填搜索列表接口：多条结果只读取第一条，可能对应同名公司。</p>
+          </div>
+        </details>
         {!saved && (busy ? <p role="status">正在读取本机配置…</p> :
           <Button type="button" variant="outline" onClick={() => void load()}>重新读取</Button>)}
         {saved && <>
-          <div className="rounded-xl border bg-muted/40 px-3 py-2.5">
-            <strong>{saved.needsRepair ? '旧配置不可用，请重新填写' : saved.configured ? '已配置 · 按需查询' : '未完成配置'}</strong>
-            <span className="ml-2 text-muted-foreground">{saved.apiKeyConfigured ? '密钥已保存，不回显' : '未保存密钥'}</span>
+          <div className="flex flex-wrap items-center justify-between gap-1 border-t pt-4">
+            <h3 className="font-semibold">已有接口，填写服务商提供的信息</h3>
+            <span className="text-xs text-muted-foreground">{saved.needsRepair ? '旧配置不可用，请重新填写' : saved.configured ? '已配置 · 按需查询' : '未配置 · 可跳过'}
+              {' · '}{saved.apiKeyConfigured ? '密钥已保存，不回显' : '未保存密钥'}</span>
           </div>
           <fieldset disabled={!!busy} className="grid min-w-0 gap-4 md:grid-cols-2">
             <div className="space-y-2 md:col-span-2">
               <Label htmlFor="company-api-url">HTTPS 接口地址</Label>
               <Input id="company-api-url" value={form.apiUrl} autoComplete="off" spellCheck={false}
-                onChange={e => edit({ apiUrl: e.target.value })} placeholder="https://api.test/?q={company}" />
+                onChange={e => edit({ apiUrl: e.target.value })} placeholder="填写服务商提供的 HTTPS 详情接口，不是网站首页" />
               <p className="text-xs leading-5 text-muted-foreground">只在路径或查询参数中使用 <code>{'{company}'}</code>，省略时会追加 keyword 参数。不要把密钥写入地址。</p>
             </div>
             <div className="space-y-2">

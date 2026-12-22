@@ -294,7 +294,8 @@ public class Job51 implements StandardJobService.Worker {
                                         }
                                     } catch (Throwable ignored) {}
                                     if (isJson) {
-                                        job51Service.parseAndPersistJob51SearchJson(text);
+                                        job51Service.parseAndPersistJob51SearchJson(text, resumeMatchService == null
+                                                ? java.util.Set.of() : resumeMatchService.excludedPostingIds("51job"));
                                         if (requestId != null && !requestId.isBlank()) processedRequestIds.add(requestId);
                                     }
                                 }
@@ -438,10 +439,12 @@ public class Job51 implements StandardJobService.Worker {
                 if (scanOnlyMode && scannedInKeyword >= scanCapPerKeyword()) {
                     break;
                 }
-                scannedInKeyword++;
-
                 try {
                     Locator card = cards.nth(i);
+                    Locator link = card.locator("a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href]").first();
+                    String jobUrl = link.count() == 0 ? null : normalize51Url(link.getAttribute("href"));
+                    if (resumeMatchService != null && resumeMatchService.isPostingExcluded("51job", null, jobUrl)) continue;
+                    scannedInKeyword++;
                     String title = cardText(card, "[class*='jname text-cut']");
                     String company = cardText(card, "[class*='cname text-cut']");
                     if (title.isBlank() || company.isBlank()) {
@@ -450,8 +453,6 @@ public class Job51 implements StandardJobService.Worker {
                     }
                     String salary = cardText(card, "[class*='sal shrink-0'], span.sal");
                     String location = cardText(card, ".area, [class*='job-area']");
-                    Locator link = card.locator("a[href*='/pc/jobdetail'], a[href*='jobs.51job.com/'], a.jname[href]").first();
-                    String jobUrl = link.count() == 0 ? null : normalize51Url(link.getAttribute("href"));
                     String jdSummary = safeTrim(card.innerText()).replaceAll("\\s+", " ");
 
                     String outsourcingReason = com.getjobs.worker.common.JobRelevanceFilter.findOutsourcingReason(
