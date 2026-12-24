@@ -112,9 +112,8 @@ class BossRepeatChatTest {
         when(context.newPage()).thenReturn(detail);
         when(detail.url()).thenReturn("https://www.zhipin.com/job_detail/test.html?ref=fixture");
         when(detail.locator(anyString())).thenReturn(mock(Locator.class));
-        when(detail.locator("a.btn-startchat, a.op-btn-chat")).thenReturn(button);
+        when(detail.locator("a.btn-startchat:visible, a.op-btn-chat:visible")).thenReturn(button);
         when(button.count()).thenReturn(1);
-        when(button.first()).thenReturn(button);
         when(button.isVisible()).thenReturn(true);
         when(button.textContent()).thenReturn(text);
         when(detail.locator("div#chat-input.chat-input[contenteditable='true'], textarea.input-area")).thenReturn(input);
@@ -247,12 +246,11 @@ class BossRepeatChatTest {
         when(detail.url()).thenReturn("wrong-id".equals(scenario) ? job.getJobUrl().replace("fixture", "different") : job.getJobUrl());
         Locator states = mock(Locator.class), button = mock(Locator.class), input = mock(Locator.class), send = mock(Locator.class);
         when(detail.locator(anyString())).thenReturn(states);
-        when(detail.locator("a.btn-startchat, a.op-btn-chat")).thenReturn(button);
+        when(detail.locator("a.btn-startchat:visible, a.op-btn-chat:visible")).thenReturn(button);
         when(detail.locator("div.send-message, button[type='send'].btn-send, button.btn-send")).thenReturn(send);
         when(states.allTextContents()).thenReturn(java.util.List.of("closed".equals(scenario) ? "该职位已关闭" : "招聘中"));
         if ("failed".equals(scenario)) when(detail.navigate(anyString(), any())).thenReturn(mock(Response.class));
         when(button.count()).thenReturn(1);
-        when(button.first()).thenReturn(button);
         when(button.isVisible()).thenReturn(true);
         when(button.textContent()).thenReturn(repeat ? "继续沟通" : "立即沟通");
         when(input.first()).thenReturn(input);

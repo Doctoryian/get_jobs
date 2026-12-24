@@ -1653,11 +1653,21 @@ class CandidatePoolTest {
             values.putAll(queue.complete(pending, SelectedDeliveryQueue.State.REVIEWED, SelectedDeliveryQueue.Reason.NONE));
         }
         assertEquals(java.util.Set.of(first.getId(), second.getId()), queue.load().reviewedIds());
+        String key = "DELIVERY_AUTOMATIC_REVIEWED";
+        values.put(key, "[" + first.getId() + "," + second.getId() + "]");
+        when(config.getConfigValue(key)).thenAnswer(inv -> values.get(key));
+        when(config.batchUpdateConfigs(anyMap())).thenAnswer(inv -> {
+            Map<String, String> changes = inv.getArgument(0);
+            values.putAll(changes);
+            return changes.size();
+        });
         assertEquals(1, service.clearCandidates("liepin"));
         assertEquals(java.util.Set.of(second.getId()), queue.load().reviewedIds());
+        assertEquals("[" + second.getId() + "]", values.get(key));
         assertTrue(service.protectedFromAutomaticDelivery(second.getId()));
         assertEquals(1, service.clearCandidates("all"));
         assertTrue(queue.load().reviewedIds().isEmpty());
+        assertEquals("[]", values.get(key));
     }
 
     @Test

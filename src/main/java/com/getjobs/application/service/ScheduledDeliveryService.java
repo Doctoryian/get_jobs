@@ -427,6 +427,12 @@ public class ScheduledDeliveryService {
         return enqueue(mode, requestedPlatforms, dailyLimitOverride, scanMaxPerKeyword, triggerLabel, statusListener, null);
     }
 
+    private String queueBlock(boolean preview) {
+        if (preview) return resumeMatchService.takeoverBlock();
+        String block = resumeMatchService.automaticStartBlock();
+        return block != null ? block : resumeMatchService.deliveryBlock(1);
+    }
+
     private boolean enqueue(String mode, List<String> requestedPlatforms, Integer dailyLimitOverride, Integer scanMaxPerKeyword,
                             String triggerLabel, Consumer<String> statusListener, ScheduleConfig expected) {
         if (!"scan".equals(mode) && !"deliver".equals(mode)) throw new IllegalArgumentException("请选择有效的任务模式");
@@ -436,7 +442,7 @@ public class ScheduledDeliveryService {
         if (dailyLimitOverride != null) {
             limit = Math.min(limit, checkedLimit(dailyLimitOverride.toString()));
         }
-        String blocked = preview ? resumeMatchService.takeoverBlock() : resumeMatchService.deliveryBlock(1);
+        String blocked = queueBlock(preview);
         if (blocked == null && !preview && resumeMatchService.getTodayDeliveredCount() >= limit) blocked = "今日投递额度已用完";
         if (blocked == null && targets.equals(List.of("boss"))) blocked = bossJobService.startBlock(preview);
         if (blocked != null) throw new Rejected(blocked);
@@ -700,7 +706,7 @@ public class ScheduledDeliveryService {
 
         try {
             int initialCap = preview ? 0 : resumeMatchService.deliverySlots();
-            String blocked = preview ? resumeMatchService.takeoverBlock() : resumeMatchService.deliveryBlock(1);
+            String blocked = queueBlock(preview);
             if (blocked != null || run.permit.getAsBoolean() || (!preview && initialCap == 0)) {
                 String msg = triggerLabel + " 未启动：" + (blocked != null ? blocked
                         : run.permit.pauseReason() != null ? run.permit.pauseReason() : run.permit.stopped() ? "已停止" : "无可用投递额度");
@@ -735,7 +741,7 @@ public class ScheduledDeliveryService {
                 run.label = String.format("%s %d/%d：%s",
                         "scan".equals(mode) ? "抓岗预览" : "自动投递", idx, orderedRunPlatforms.size(), pName);
 
-                String reason = preview ? resumeMatchService.takeoverBlock() : resumeMatchService.deliveryBlock(1);
+                String reason = queueBlock(preview);
                 if (reason != null || run.permit.pauseReason() != null) {
                     run.permit.pause(reason);
                     break;

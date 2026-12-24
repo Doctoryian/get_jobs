@@ -4,6 +4,7 @@ import com.getjobs.application.entity.JobMatchCandidateEntity;
 import com.getjobs.application.service.DeliverySelection;
 import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.application.service.SelectedDeliveryQueue.Reason;
+import com.microsoft.playwright.JSHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
 
@@ -14,10 +15,10 @@ import java.util.regex.Pattern;
 public final class PlatformFeedback {
     private PlatformFeedback() {}
 
-    private static final String FEEDBACK = "[role=alert]:visible, [role=alertdialog]:visible, [role=dialog]:visible, "
-            + ".dialog-wrap:visible, .dialog-content:visible, .toast:visible, .message-error:visible, "
-            + ".el-message:visible, .ant-message-notice:visible, .greet-boss-dialog:visible, "
-            + ".dialog-container:visible, .toast-content:visible";
+    private static final String FEEDBACK = "[role=alert], [role=alertdialog], [role=dialog], .dialog-wrap, "
+            + ".dialog-content, .toast, .message-error, .el-message, .ant-message-notice, .greet-boss-dialog, "
+            + ".dialog-container, .toast-content";
+    public static final String BOSS_FEEDBACK_ELEMENTS = FEEDBACK + ", [role=status]";
     // 只查可见控件和发出迹象是否存在，不取聊天正文。不能只检查第一个（可能是隐藏模板）。
     private static final String COUNTER_EVIDENCE = "textarea.input-area:visible, .chat-input:visible, "
             + "[contenteditable=true]:visible, .message-item.item-myself:visible, .chat-window:visible, "
@@ -36,7 +37,7 @@ public final class PlatformFeedback {
     private static final Pattern QUOTA = Pattern.compile("上限|次数|额度|限额|用完|已达限制|明天再来");
 
     public enum Signal {
-        CLEAR(null), UNKNOWN(null), RESTRICTED(null), LIMIT(null), GREET_NOTICE(null), CONTACT(null),
+        CLEAR(null), UNKNOWN(null), RESTRICTED(null), LIMIT(null), GREET_NOTICE(null), GREET_SENT(null), CONTACT(null),
         EXPERIENCE(Reason.EXPERIENCE), EDUCATION(Reason.EDUCATION), QUALIFICATION(Reason.QUALIFICATION),
         CLOSED(Reason.CLOSED), ALREADY(Reason.ALREADY), APPLICATION(Reason.APPLICATION),
         ATTACHMENT_DECLINED(Reason.ATTACHMENT_DECLINED);
@@ -79,7 +80,8 @@ public final class PlatformFeedback {
             };
         }
         return switch (text) {
-            case "已向boss发送消息留在此页继续沟通", "已向boss发送消息继续沟通", "留在此页继续沟通" -> Signal.GREET_NOTICE;
+            case "已向boss发送消息" -> "boss".equals(platform) ? Signal.GREET_SENT : Signal.UNKNOWN;
+            case "已向boss发送消息留在此页继续沟通", "已向boss发送消息继续沟通" -> Signal.GREET_NOTICE;
             case "已发起沟通", "已成功发起沟通", "沟通已发起" -> "liepin".equals(platform) ? Signal.CONTACT : Signal.UNKNOWN;
             case "职位已关闭", "岗位已关闭", "该职位已关闭", "该岗位已关闭", "职位已下线", "该职位已下线",
                     "该岗位已停止招聘", "该职位已停止招聘" -> Signal.CLOSED;
@@ -95,10 +97,44 @@ public final class PlatformFeedback {
         if (page.isClosed()) return Signal.UNKNOWN;
         if (DeliverySafetyGuard.detectPageRiskAnomaly(platform, page.url(), page.title(), null) != null)
             return Signal.RESTRICTED;
-        List<String> texts = page.locator(FEEDBACK).allInnerTexts();
+        String elements = "boss".equals(platform) ? BOSS_FEEDBACK_ELEMENTS : FEEDBACK;
+        List<String> texts = page.locator(":is(" + elements + "):visible").allInnerTexts();
         Signal result = Signal.CLEAR;
         for (String text : texts) result = merge(result, classify(text, platform));
         return result;
+    }
+
+    /** 只认本次点击后插入的唯一反馈层。标准弹窗只核对标题和按钮，不把代发的聊天正文当作回执。 */
+    public static boolean bossGreetingSent(Page page, JSHandle observation) {
+        if (page.isClosed() || DeliverySafetyGuard.detectPageRiskAnomaly("boss", page.url(), page.title(), null) != null)
+            return false;
+        var layers = page.locator(":is(" + BOSS_FEEDBACK_ELEMENTS + "):visible");
+        // 同一次 DOM 快照核对归属和冲突，不回传代发正文，也不等已经消失的层再次出现。
+        String conflict = STOP.pattern() + "|" + QUOTA.pattern() + "|" + MISMATCH.pattern() + "|失败|未发送";
+        Object title = layers.evaluateAll("""
+                (layers, {flag, conflict}) => {
+                  if (layers.length !== 1 || flag.feedbackChanges !== 1
+                      || flag.root !== document.documentElement || !flag.root.isConnected) return null;
+                  const layer = layers[0];
+                  if (!flag.additions?.some(node => node.contains(layer)) || layer.closest(
+                    'textarea,input,[contenteditable=true],.message-item,.message-content,.chat-record,.chat-message .im-list,.job-sec-text,.job-detail'))
+                    return null;
+                  if (new RegExp(conflict).test(layer.innerText.replace(/\\s/g, ''))) return null;
+                  if (layer.matches('.greet-boss-dialog')) {
+                    const headings = layer.querySelectorAll('.greet-boss-header h3');
+                    const footer = layer.querySelector('.greet-boss-footer');
+                    if (headings.length !== 1 || !headings[0].getClientRects().length
+                        || footer?.innerText.replace(/\\s/g, '') !== '留在此页继续沟通') return null;
+                    const body = layer.querySelector('.greet-con');
+                    const expected = [headings[0], body, footer].filter(Boolean).map(el => el.innerText).join('');
+                    if (layer.innerText.replace(/\\s/g, '') !== expected.replace(/\\s/g, '')) return null;
+                    return headings[0].innerText;
+                  }
+                  return layer.matches('[role=alert],[role=status],.toast,.el-message,.ant-message-notice')
+                    ? layer.innerText : null;
+                }
+                """, java.util.Map.of("flag", observation, "conflict", conflict));
+        return title instanceof String text && classify(text, "boss") == Signal.GREET_SENT;
     }
 
     public static boolean unchangedEntry(Page page, Locator button, String expected) {

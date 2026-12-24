@@ -45,7 +45,11 @@ final class BossChatNavigator implements AutoCloseable {
     static final String CONFIRM_CONTAINER =
             "xpath=ancestor::*[not(self::body or self::html) and .//*[normalize-space(.)='继续沟通']][1]";
 
-    record Chat(Page page, Locator input, boolean repeat) {}
+    record Chat(Page page, Locator input, boolean repeat, boolean platformGreetingSent) {
+        Chat(Page page, Locator input, boolean repeat) {
+            this(page, input, repeat, false);
+        }
+    }
 
     private final Page origin;
     private final List<Page> popups = new ArrayList<>();
@@ -88,6 +92,15 @@ final class BossChatNavigator implements AutoCloseable {
             }
         }
         try {
+            if (!repeat) {
+                // 观察窗口从入口点击前开始，但只有真正点击此按钮之后的新反馈才可能是本次回执。
+                button.evaluate("""
+                        (button, flag) => window.addEventListener('click', event => {
+                          flag.clicked = event.isTrusted && event.composedPath().includes(button)
+                            && button.innerText.trim() === '立即沟通' && !flag.seen;
+                        }, {capture: true, once: true})
+                        """, firstContactSignals.get(origin));
+            }
             if (stopped(stop)) return null;
             button.click(new Locator.ClickOptions().setTimeout(Math.min(timeoutMs, 5_000)));
         } catch (PlaywrightException navigationError) {
@@ -108,6 +121,14 @@ final class BossChatNavigator implements AutoCloseable {
                 try {
                     Locator confirmation = repeat && !confirmed && System.nanoTime() < confirmationDeadline
                             ? findConfirmation(candidate) : null;
+                    // 平台明确新增“已向 BOSS 发送消息”时，入口已经完成首聊；不再输入或补发，直接把本岗记为已发起。
+                    if (!repeat && newlySentGreeting(candidate, entryUrl)) {
+                        origin.waitForTimeout(350);
+                        if (!stopped(stop) && newlySentGreeting(candidate, entryUrl))
+                            return new Chat(candidate, null, false, true);
+                        tripForFirstContactReview();
+                        return null;
+                    }
                     // 读取确认框期间本人也可能接管；此时不再查询页面或点击下一步。
                     if (stopped(stop) || pauseForOutgoing(candidate, repeat)) return null;
                     if (selected != null) {
@@ -165,6 +186,12 @@ final class BossChatNavigator implements AutoCloseable {
                         return new Chat(candidate, input, repeat);
                     }
                 } catch (PlaywrightException navigationError) {
+                    if (!repeat) {
+                        observationLost = true;
+                        log.warn("首聊页面无法继续核实：{}", navigationError.getClass().getSimpleName());
+                        tripForFirstContactReview();
+                        return null;
+                    }
                     if (selected != null) return null;
                     log.debug("聊天页正在切换，继续等待：{}", navigationError.getClass().getSimpleName());
                 }
@@ -182,8 +209,8 @@ final class BossChatNavigator implements AutoCloseable {
     }
 
     /**
-     * 只在首聊准备输入时监听本次会话及其原页。短暂的代发提示消失后也不能再发送。
-     * 仅回读布尔值，不收集聊天内容。命中即停止监听；其余随本次页面关闭而释放。
+     * 首聊点击前即监听原页和本次会话。短暂的代发提示消失后也不能再发送。
+     * 首个信号的节点引用只在当前文档内用于核对反馈层；后续冲突使回执失效，不收集聊天内容。
      */
     private void trackPopup(Page popup) {
         popups.add(popup);
@@ -198,7 +225,7 @@ final class BossChatNavigator implements AutoCloseable {
         }
         try {
             JSHandle signal = page.evaluateHandle("""
-                selector => {
+                ({selector, feedback}) => {
                   const root = document.documentElement;
                   const notice = text => /^(已向\\s*BOSS\\s*发送消息|留在此页|发送成功|已发送)$/i.test(text.trim());
                   const visible = node => {
@@ -211,7 +238,8 @@ final class BossChatNavigator implements AutoCloseable {
                   const noticeText = text => {
                     const parent = text && text.parentElement;
                     return !!parent && !ignored(parent) && visible(parent)
-                      && !!parent.closest('strong,b,p,span,h3,[role=alert],[role=status]') && notice(text.data);
+                      && !!parent.closest('strong,b,p,span,h3,[role=alert],[role=status],.toast,.el-message,.ant-message-notice')
+                      && notice(text.data);
                   };
                   const directNotice = node => {
                     if (!visible(node) || ignored(node)) return false;
@@ -219,9 +247,11 @@ final class BossChatNavigator implements AutoCloseable {
                       .some(noticeText);
                   };
                   const existingNotice = () => [...document.querySelectorAll(
-                    'strong,b,p,span,h3,[role=alert],[role=status]')].some(directNotice);
+                    'strong,b,p,span,h3,[role=alert],[role=status],.toast,.el-message,.ant-message-notice')].some(directNotice);
                   const hasSignal = () => [...document.querySelectorAll(selector)].some(visible) || existingNotice();
-                  const flag = { seen: hasSignal(), root };
+                  const flag = { seen: hasSignal(), clicked: false, feedbackChanges: 0, root };
+                  const hasFeedback = node => node.nodeType === Node.ELEMENT_NODE
+                    && (node.matches(feedback) || node.querySelector(feedback));
                   const introduced = node => {
                     if (node.nodeType === Node.TEXT_NODE) return notice(node.data);
                     if (node.nodeType !== Node.ELEMENT_NODE) return false;
@@ -237,12 +267,20 @@ final class BossChatNavigator implements AutoCloseable {
                   };
                   const observer = new MutationObserver(changes => {
                     for (const change of changes) {
+                      // 两次核对之间闪现的冲突弹层，或回执被替换后恢复，也不能当作稳定回执。
+                      const target = change.target.nodeType === Node.ELEMENT_NODE ? change.target : change.target.parentElement;
+                      if (target?.closest(feedback) || [...change.addedNodes, ...change.removedNodes].some(hasFeedback))
+                        flag.feedbackChanges++;
                       if (change.type === 'childList' ? [...change.addedNodes].some(introduced)
                           : change.type === 'characterData' ? noticeText(change.target)
                           : change.target.nodeType === Node.ELEMENT_NODE && change.target.matches(selector)) {
+                        flag.additions = !flag.seen && flag.clicked && change.type === 'childList'
+                          ? [...change.addedNodes] : null;
                         flag.seen = true;
-                        observer.disconnect();
-                        break;
+                        if (!flag.additions) {
+                          observer.disconnect();
+                          break;
+                        }
                       }
                     }
                   });
@@ -250,7 +288,7 @@ final class BossChatNavigator implements AutoCloseable {
                       attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden']});
                   return flag;
                 }
-                """, CONTACT_SIGNAL_ELEMENTS);
+                """, Map.of("selector", CONTACT_SIGNAL_ELEMENTS, "feedback", PlatformFeedback.BOSS_FEEDBACK_ELEMENTS));
             if (signal == null) {
                 observationLost = true;
                 log.warn("首聊观察器返回空句柄，暂停当前岗位");
@@ -261,6 +299,20 @@ final class BossChatNavigator implements AutoCloseable {
             observationLost = true;
             log.warn("首聊观察器无法安装，暂停当前岗位：{}", error.getClass().getSimpleName());
         }
+    }
+
+    private boolean newlySentGreeting(Page page, String entryUrl) {
+        // 回执可以没有输入框。仅允许原岗位、同一文档、没有任何弹出页或冲突会话的情况。
+        if (page != origin || page.isClosed() || !entryUrl.equals(page.url()) || observationLost || !popups.isEmpty()
+                || firstContactSignals.size() != 1 || Boss.extractEncryptId(entryUrl) == null) return false;
+        var flag = firstContactSignals.get(origin);
+        if (flag == null || !Boolean.TRUE.equals(flag.evaluate(
+                "s => !!s.additions && s.root === document.documentElement && s.root.isConnected"))) return false;
+        if (selected != null && !DeliverySelection.matchesTarget(selected, entryUrl)
+                || page.locator(INPUT).count() > 1 || page.locator(CURRENT_JOB).count() != 0
+                || page.locator(".message-item.item-myself:visible, .message-send:visible, .send-success:visible, "
+                + SENDING_IN_THREAD).count() != 0) return false;
+        return PlatformFeedback.bossGreetingSent(page, flag) && popups.isEmpty() && entryUrl.equals(page.url());
     }
 
     /** 只有本次入口确实是已授权的「继续沟通」，才允许把已有本人消息视为历史。 */
@@ -274,8 +326,10 @@ final class BossChatNavigator implements AutoCloseable {
     }
 
     private void tripForFirstContactReview() {
-        if (guard != null) guard.tripForHumanTakeover("boss",
-                "首聊已出现本人消息或发送迹象，未再次发送，额度已保留，请核实聊天记录", null);
+        if (guard == null) return;
+        String reason = observationLost ? "首聊页面切换或观察中断，无法确认是否已发送"
+                : "首聊出现本人消息、发送迹象或无法确认的反馈";
+        guard.tripForHumanTakeover("boss", reason + "，未补发，额度已保留，请核实聊天记录", null);
     }
 
     private boolean contactSignalDetected() {
@@ -299,8 +353,12 @@ final class BossChatNavigator implements AutoCloseable {
 
     private boolean outgoingOrUnclear(Page page) {
         // 不带固定样式的双按钮提示也可能在输入过程中才出现，包括在聊天弹窗背后的原页。
-        return page.isClosed() || findConfirmation(page) != null || page.locator(OUTGOING).count() != 0
-                || selected == null && PlatformFeedback.inspect(page, "boss") != PlatformFeedback.Signal.CLEAR;
+        if (page.isClosed() || findConfirmation(page) != null || page.locator(OUTGOING).count() != 0) return true;
+        if (selected != null) return false;
+        var signal = PlatformFeedback.inspect(page, "boss");
+        if (signal == PlatformFeedback.Signal.CLEAR) return false;
+        if (guard != null) guard.tripForHumanTakeover("boss", signal.pauseMessage() + "，沟通入口已尝试，额度已保留", null);
+        return true;
     }
 
     boolean readyForSelectedEntry(Locator button, boolean repeat) {

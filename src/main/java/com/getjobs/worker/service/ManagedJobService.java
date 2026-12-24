@@ -117,6 +117,14 @@ public abstract class ManagedJobService implements JobPlatformService {
     private int execute(JobStartGate.Run run, boolean owned, boolean scan, Integer limit, Integer cap,
                         List<JobMatchCandidateEntity> items, Consumer<JobProgressMessage> cb) {
         try {
+            if (!scan && items == null && !run.getAsBoolean()) {
+                String block = resumeMatchService.automaticStartBlock();
+                if (block != null) {
+                    run.pause(block);
+                    cb.accept(JobProgressMessage.warning(platform, block));
+                    return 0;
+                }
+            }
             return runReserved(run, scan, limit, cap, items, cb);
         } finally {
             release(run, owned);

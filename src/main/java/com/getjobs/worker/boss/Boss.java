@@ -1545,7 +1545,7 @@ public class Boss {
         Page detailPage = existingPopup != null ? existingPopup : page.context().newPage();
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
             boolean selected = candidate != null && candidate.getSelectedBatchId() != null;
-            if (selected) navigator.monitorSelection(candidate, safetyGuard);
+            navigator.monitorSelection(selected ? candidate : null, safetyGuard);
             // 已产生的弹窗仍归本轮清理；停止或接管后不再发起导航，也不等待页面加载。
             if (chatBlocked()) return false;
             if (existingPopup == null) {
@@ -1580,8 +1580,7 @@ public class Boss {
                     safetyGuard.getPreset(), this::isStopRequested);
 
             // 3. 根据开关选择是否允许对已沟通过的Boss再次发送消息
-            Locator chatBtn = selected ? detailPage.locator("a.btn-startchat:visible, a.op-btn-chat:visible")
-                    : detailPage.locator("a.btn-startchat, a.op-btn-chat").first();
+            Locator chatBtn = detailPage.locator("a.btn-startchat:visible, a.op-btn-chat:visible");
             boolean foundChatBtn = false;
             boolean repeatChat = false;
             String repeatMessage = null;
@@ -1597,7 +1596,7 @@ public class Boss {
                     if (selected) resumeMatchService.skipSelected(candidate, Reason.CLOSED);
                     return false;
                 }
-                if (selected && chatBtn.count() > 1) return note("存在多个沟通入口，未点击，请核对原岗位");
+                if (chatBtn.count() > 1) return note("存在多个沟通入口，未点击，请核对原岗位");
                 if (chatBtn.count() == 1 && chatBtn.isVisible() && !chatBtn.isDisabled()) {
                     String buttonText = chatBtn.textContent();
                     if (buttonText != null && buttonText.contains("继续沟通")
@@ -1629,7 +1628,7 @@ public class Boss {
                 return false;
             }
             if (!selected && resumeMatchService.protectedFromAutomaticDelivery(candidate.getId())) {
-                filter("定向任务已保护该岗位，未自动重试");
+                filter("该岗位受投递防重保护，未自动重试");
                 return false;
             }
             if (candidate.isArchivedForDelivery()) {
@@ -1683,7 +1682,8 @@ public class Boss {
                     repeat && allowRepeat, target -> {
                         String hrId = encryptIdToUserId.get(id);
                         if (hrId != null) bossService.updateDeliveryStatus(id, hrId, "已投递");
-                        sendAttachmentIfRequested(target, candidate);
+                        // 平台已明确代发首聊时不再补发附件；未知结果仍由护栏暂停并保留额度。
+                        if (!target.platformGreetingSent()) sendAttachmentIfRequested(target, candidate);
                     });
             if (initiated) {
                 resultList.add(job);
@@ -1698,7 +1698,8 @@ public class Boss {
         }
     }
 
-    private record ChatTarget(Page page, String url, JSHandle thread, BossChatNavigator selectedNavigator) {}
+    private record ChatTarget(Page page, String url, JSHandle thread, BossChatNavigator selectedNavigator,
+                              boolean platformGreetingSent) {}
 
     private boolean wantsAttachment(JobMatchCandidateEntity candidate) {
         var review = candidate.getDeliveryReview();
@@ -1718,12 +1719,19 @@ public class Boss {
         String chatUrl = target.url();
         if (!ResumeMatchService.isAllowedPlatformJobUrl("boss", chatUrl)
                 || (chatUrl.contains("/job_detail/") && !DeliverySelection.matchesTarget(candidate, chatUrl))) return null;
+        if (chat.platformGreetingSent()) {
+            if (!DeliverySelection.matchesTarget(candidate, chatUrl)) return null;
+            // 本地草稿并未发出，不把它写成本次实际发送的内容。
+            candidate.setGreetingDraft(null);
+            note("平台已代发招呼，未补发文字或图片");
+            return new ChatTarget(target, chatUrl, null, candidate.getSelectedBatchId() != null ? navigator : null, true);
+        }
         Locator input = chat.input();
         boolean selected = candidate.getSelectedBatchId() != null;
         // 输入前固定同一文档、输入框与消息列表，不能把一份旧草稿或切换后的聊天当成本岗。
         JSHandle thread = selected || wantsAttachment(candidate) && !safetyGuard.shouldSuppressFirstImgResume()
                 ? captureChatThread(input, message) : null;
-        var current = new ChatTarget(target, chatUrl, thread, selected ? navigator : null);
+        var current = new ChatTarget(target, chatUrl, thread, selected ? navigator : null, false);
         if (selected && (!chatStillActive(current) || !sameComposer(input, thread)
                 || PlatformFeedback.inspect(target, "boss") != PlatformFeedback.Signal.CLEAR
                 || !Boolean.TRUE.equals(input.evaluate("el => !(el.value ?? el.innerText ?? '').trim()")))) return null;

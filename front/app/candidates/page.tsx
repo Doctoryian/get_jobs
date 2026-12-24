@@ -433,6 +433,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const pending = !executing ? schedStatus?.pendingDelivery : null
   const batch = schedStatus?.selectedBatch
   const unfinished = batch?.items.filter(item => item.state === 'WAITING' || item.state === 'CHECKING')
+  const hasWaiting = unfinished?.some(item => item.state === 'WAITING')
+  const batchNeedsAction = !!unfinished?.length || !!batch?.items.some(item => item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN')
   const clearBlocked = unfinished?.some(item => platform === 'all' || item.platform === platform)
   const requestBlock = uncertain ? '上次请求结果不明，请先刷新岗位和额度并核实记录' :
     executing ? '已有任务在运行，请等待退出' : riskStatus?.activeAlert ? '请先处理人工接管提醒' : ''
@@ -446,6 +448,11 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const choiceDisabled = cannotClear || insightBusyId !== null || savingGreetingId !== null || !!reviewing
 
   const handleRunAll = async (mode: 'scan' | 'deliver') => {
+    if (mode === 'deliver' && batchNeedsAction) {
+      document.getElementById('selected-delivery')?.focus()
+      showNotice('最近定向任务仍有岗位待续投，请在“最近定向任务”中核实并继续或结束本批。', true)
+      return
+    }
     if (sending || (mode === 'scan' ? previewBlock : selectedDrafts.size || autoBlock)) return
     if (mode === 'deliver' && !window.confirm(
       `确认按已保存的规则重新找岗并投递？\n范围：${targets.map(p => PLATFORM_META[p].label).join('、')}。本轮最多操作 ${schedStatus?.deliverySlots} 个岗位。\n不按下方筛选或勾选执行。${bossSkip ? 'BOSS 当前受限：' + bossSkip + '，不符合条件时会跳过。' : ''}未登录的平台会跳过。\nBOSS、猎聘发起沟通；前程无忧、智联招聘申请职位。沟通不等于简历送达。`
@@ -933,7 +940,9 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         onCancel={() => setReviewing(null)} onConfirm={() => void handleBatchDeliver()} />}
       {/* 顶部标题与一键全平台队列操作 */}
       <PageHeader title="候选岗位" icon={<Layers />} workspaceSection="个人求职 / 候选总池与漏斗"
-        subtitle={<span id="queue-scope">{selectedDrafts.size
+        subtitle={<span id="queue-scope">{batchNeedsAction
+          ? '最近定向任务还未结束。只续投原清单中未开始的岗位，新勾选不会并入本批。'
+          : selectedDrafts.size
           ? `已选 ${selectedDrafts.size} 个岗位。只核对这批岗位，取消勾选后才能重新找岗。`
           : `${scopeLabel}按已保存条件重新找岗，不按列表筛选执行。只投指定岗位，请先勾选。`}</span>}
         actions={<>
@@ -946,7 +955,10 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             <Sparkles className="mr-1.5 h-4 w-4 text-orange-500" />
             {scanLabel}
           </Button>
-          {selectedDrafts.size ? <Button type="button" aria-describedby="queue-scope"
+          {batchNeedsAction ? <Button type="button" aria-describedby="queue-scope"
+            onClick={() => document.getElementById('selected-delivery')?.focus()}>
+            {hasWaiting && !executing ? '继续最近定向任务' : '查看最近定向任务'}
+          </Button> : selectedDrafts.size ? <Button type="button" aria-describedby="queue-scope"
             onClick={() => document.getElementById('selection-actions')?.focus()}>
             查看已选与核对条件 ({selectedDrafts.size})
           </Button> : <Button type="button" aria-describedby="queue-scope"
@@ -1054,6 +1066,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         <div className="space-y-1">
           <strong>结果待核实 · {PLATFORM_META[pending.platform].label} · {pending.startedAt.replace('T', ' ')}</strong>
           <p>已保留 {pending.candidateIds.length} 个岗位的额度。请对照原平台的沟通或申请记录，系统不会自动重试。</p>
+          <p>这是按规则找岗，不是勾选清单。解除暂停不会启动任务；重新找岗时会跳过已核实的岗位编号。</p>
           <div className="flex flex-wrap gap-3">{pending.candidateIds.map(id =>
             <a key={id} className="underline underline-offset-2" href={`/candidates?candidateId=${id}`} target="_blank" rel="noopener noreferrer">核对岗位 #{id}</a>)}</div>
         </div>

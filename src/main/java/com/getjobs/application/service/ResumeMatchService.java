@@ -67,6 +67,10 @@ public class ResumeMatchService {
 
     private static final String KEY_PENDING = "DELIVERY_PENDING_REVIEW";
     private static final String KEY_ACTIONS = "DELIVERY_DAILY_ACTIONS";
+    /** 通用自动投递中本人核实过、但结果仍不明的岗位。只用于防止下一轮再次点同一岗。 */
+    private static final String KEY_AUTOMATIC_REVIEWED = "DELIVERY_AUTOMATIC_REVIEWED";
+    // 即使全部是 16 位编号，序列化后也小于本机任务记录的 128 KB 上限。满时在点击前拒绝，不淘汰旧编号。
+    private static final int AUTOMATIC_REVIEWED_LIMIT = 7_500;
 
     private static final long DEDUP_CACHE_TTL_MS = 10_000L;
     private static final int GREETING_LIMIT = 600;
@@ -445,7 +449,23 @@ public class ResumeMatchService {
     /** 自动投递先跳过受保护的本机编号；真正点击前仍在额度事务内再次核查。 */
     public synchronized boolean protectedFromAutomaticDelivery(Long candidateId) {
         var batch = queue().load();
-        return candidateId == null || batch != null && batch.protects(candidateId);
+        return candidateId == null || batch != null && batch.protects(candidateId)
+                || automaticReviewedIds().contains(candidateId);
+    }
+
+    /** 只拦重新找岗投递，不拦只读预览或本人核对过的原批续投。 */
+    public synchronized String automaticStartBlock() {
+        try {
+            var batch = queue().load();
+            if (batch != null && (batch.unfinished() || batch.reservation() != null))
+                return "请先在候选岗位中核实、继续或结束最近定向任务";
+            if (automaticReviewedIds().size() >= AUTOMATIC_REVIEWED_LIMIT)
+                return "自动防重记录已满，请先核对并整理候选记录";
+            return null;
+        } catch (RuntimeException failure) {
+            log.warn("无法核实自动投递防重记录：{}", failure.getClass().getSimpleName());
+            return "本机投递防重记录异常，未启动自动投递，请先核实本机数据";
+        }
     }
 
     String deliveryAdvice(JobMatchCandidateEntity row) {
@@ -537,6 +557,13 @@ public class ResumeMatchService {
         }
         List<Long> ids = rows.stream().map(JobMatchCandidateEntity::getId).toList();
         if (!validDeliveryIds(platform, ids)) throw new IllegalArgumentException("操作岗位编号或数量无效");
+        var protectedIds = automaticReviewedIds();
+        if (rows.getFirst().getSelectedBatchId() == null) {
+            if (ids.stream().anyMatch(protectedIds::contains))
+                throw new OptimisticLockingFailureException("已核实的岗位不会自动重试，请本人重新勾选核对");
+            if (protectedIds.size() + ids.size() > AUTOMATIC_REVIEWED_LIMIT)
+                throw new IllegalStateException("自动防重记录已满，未开始操作");
+        }
         if (candidateMapper.countHeld(ids) != 0) throw new IllegalStateException("岗位已归档或超过 30 天未观察，请重新核对");
         var now = java.time.ZonedDateTime.now();
         var budget = budget(now);
@@ -604,8 +631,45 @@ public class ResumeMatchService {
         var changes = new LinkedHashMap<>(queue().complete(pending, state, reason));
         if (state == SelectedDeliveryQueue.State.REJECTED && changes.isEmpty())
             throw new IllegalStateException("定向任务记录缺失，保留占位");
+        if (state == SelectedDeliveryQueue.State.REVIEWED && pending.batchId() == null) {
+            var ids = automaticReviewedIds();
+            ids.addAll(pending.candidateIds());
+            changes.put(KEY_AUTOMATIC_REVIEWED, encodeAutomaticReviewed(ids));
+        } else if (state == SelectedDeliveryQueue.State.INITIATED && pending.batchId() != null) {
+            var ids = automaticReviewedIds();
+            if (ids.removeAll(pending.candidateIds())) changes.put(KEY_AUTOMATIC_REVIEWED, encodeAutomaticReviewed(ids));
+        }
         changes.put(KEY_PENDING, "");
         saveUsage(changes);
+    }
+
+    private Set<Long> automaticReviewedIds() {
+        String raw = configService.getConfigValue(KEY_AUTOMATIC_REVIEWED);
+        Set<Long> ids = new LinkedHashSet<>();
+        if (raw == null) return ids;
+        try {
+            if (raw.length() > 128_000) throw new IllegalArgumentException();
+            JsonNode root = objectMapper.reader().with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(raw);
+            if (root == null || !root.isArray() || root.size() > AUTOMATIC_REVIEWED_LIMIT) throw new IllegalArgumentException();
+            for (JsonNode value : root) {
+                if (!value.isIntegralNumber() || !value.canConvertToLong() || value.longValue() < 1
+                        || value.longValue() > 9_007_199_254_740_991L || !ids.add(value.longValue()))
+                    throw new IllegalArgumentException();
+            }
+            return ids;
+        } catch (IllegalArgumentException | JsonProcessingException invalid) {
+            log.warn("自动投递核实保护记录无法读取：{}", invalid.getClass().getSimpleName());
+            throw new IllegalStateException("自动投递核实保护记录异常，请先核实本机数据", invalid);
+        }
+    }
+
+    private String encodeAutomaticReviewed(Set<Long> ids) {
+        if (ids.size() > AUTOMATIC_REVIEWED_LIMIT) throw new IllegalStateException("自动防重记录已满，保留待核实占位");
+        try {
+            return objectMapper.writeValueAsString(ids);
+        } catch (JsonProcessingException invalid) {
+            throw new IllegalStateException("无法保存自动投递核实保护记录", invalid);
+        }
     }
 
     private PendingDelivery requirePending(String id) {
@@ -1758,14 +1822,22 @@ public class ResumeMatchService {
         }
         JobMatchCandidateMapper.filterClearable(q);
         int deleted = candidateMapper.delete(q);
-        if (deleted > 0 && batch != null && !batch.reviewedIds().isEmpty()) {
-            var ids = List.copyOf(batch.reviewedIds());
+        if (deleted > 0) {
+            var automatic = automaticReviewedIds();
+            var protectedIds = new LinkedHashSet<>(automatic);
+            if (batch != null) protectedIds.addAll(batch.reviewedIds());
+            var ids = List.copyOf(protectedIds);
             var remaining = new HashSet<Long>();
             for (int i = 0; i < ids.size(); i += 300) {
                 var chunk = ids.subList(i, Math.min(i + 300, ids.size()));
                 for (var label : candidateMapper.batchLabels(chunk)) remaining.add(label.id());
             }
-            queue().retainReviewed(batch, remaining);
+            if (automatic.retainAll(remaining))
+                saveUsage(Map.of(KEY_AUTOMATIC_REVIEWED, encodeAutomaticReviewed(automatic)));
+            if (batch != null) {
+                remaining.retainAll(batch.reviewedIds());
+                queue().retainReviewed(batch, remaining);
+            }
         }
         candidateMapper.removeClearedObservations();
         candidateMapper.removeClearedCare();

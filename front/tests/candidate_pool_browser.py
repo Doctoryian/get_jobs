@@ -825,6 +825,12 @@ def check_selected_queue(page, helpers, origin, pictures):
     panel = page.get_by_role("region", name="最近定向任务")
     start = button(panel, "核实并继续剩余 3 岗")
     expect(start).to_be_enabled()
+    resume = button(page, "继续最近定向任务")
+    expect(button(page, "按规则重新找岗并投递")).to_have_count(0)
+    expect(resume).to_have_accessible_description("最近定向任务还未结束。只续投原清单中未开始的岗位，新勾选不会并入本批。")
+    resume.click()
+    expect(panel).to_be_focused()
+    assert not writes and not previews
     expect(panel.get_by_text("待核实 1", exact=True)).to_be_visible()
     expect(panel).to_contain_text("本批开始 2026-12-22 11:30:01")
     expect(panel.get_by_role("alert")).to_contain_text("本次操作 2026-12-23 09:15:42")
@@ -905,6 +911,8 @@ def check_selected_queue(page, helpers, origin, pictures):
     expect(panel).to_contain_text("没有未开始的岗位")
     expect(panel).to_contain_text("已结束 2")
     expect(button(panel, "结束本批")).to_have_count(0)
+    expect(resume).to_have_count(0)
+    expect(button(page, "按规则重新找岗并投递")).to_be_visible()
     rows.extend([
         {"candidateId": 6, "platform": "boss", "state": "CONFIRMED", "reason": "IMAGE"},
         {"candidateId": 7, "platform": "zhilian", "state": "CONFIRMED", "reason": "APPLICATION"},
@@ -1018,6 +1026,7 @@ def check_delivery_recovery(page, helpers, origin):
     auto = button(page, "按规则重新找岗并投递")
     expect(release).to_be_visible()
     expect(auto).to_be_disabled()
+    expect(page.get_by_text("重新找岗时会跳过已核实的岗位编号", exact=False)).to_be_visible()
     expect(button(page, "清空当前池")).to_be_disabled()
     expect(button(page, "全平台抓岗预览")).to_be_enabled()
     page.get_by_text("今日额度已用 2/5", exact=False).click()

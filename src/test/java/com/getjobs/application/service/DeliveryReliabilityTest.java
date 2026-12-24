@@ -264,6 +264,14 @@ class DeliveryReliabilityTest {
             var saved = batch();
             var ref = Map.of("batchId", saved.path("id").asText(), "version", saved.path("version").asLong());
             var refBody = json.writeValueAsString(ref);
+            for (String endpoint : List.of("boss/start", "boss/execute", "liepin/start", "51job/start", "zhilian/start")) {
+                assertTrue(http.post(endpoint, confirmed, 400).contains("最近定向任务"));
+            }
+            assertTrue(http.post("match/run-all", "{\"confirmed\":true,\"mode\":\"deliver\"}", 400)
+                    .contains("最近定向任务"));
+            assertTrue(http.post("match/schedule/deliver-now", json.writeValueAsString(Map.of(
+                    "scheduleRevision", scheduler.loadConfig().revision(), "confirmed", true)), 400).contains("最近定向任务"));
+            assertFalse(gate.busy());
             http.request("match/selected-batch/end", "POST", refBody, "https://outside.invalid", 403);
             var preview = json.readTree(http.post("match/selected-batch/review", refBody, 200)).path("data");
             assertEquals(2, preview.path("items").size());
@@ -1215,6 +1223,111 @@ class DeliveryReliabilityTest {
             assertEquals(1, risk.getHourlyDeliveredCount());
             assertTrue(tasks.isEmpty());
             verify(button, times(1)).click();
+        });
+    }
+
+    @Test void acknowledgedGenericPendingProtectsTheSameCandidateFromAutomaticRetry() {
+        var other = secondCandidate();
+        var hold = pool.reserveDelivery("liepin", List.of(row));
+        assertFalse(pool.protectedFromAutomaticDelivery(row.getId()));
+        pool.acknowledgeDelivery(hold.id());
+        assertNull(pool.pendingDelivery());
+        assertTrue(pool.protectedFromAutomaticDelivery(row.getId()));
+        assertFalse(pool.protectedFromAutomaticDelivery(33L));
+        assertEquals("[1]", config.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED"));
+        var restarted = new ResumeMatchService(mock(JobMatchCandidateMapper.class), config, null,
+                null, null, null, null, new ObjectMapper());
+        ReflectionTestUtils.setField(restarted, "accountRiskService", risk);
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> restarted.reserveDelivery("liepin", List.of(row)));
+        assertFalse(DeliveryAttempt.click(restarted, restarted.createSafetyGuard(3), "liepin", List.of(row),
+                () -> false, () -> true, button::click, null));
+        verify(button, never()).click();
+        assertNull(restarted.pendingDelivery());
+        assertEquals(1, restarted.getTodayDeliveredCount());
+        assertEquals(1, risk.getHourlyDeliveredCount());
+        assertNull(restarted.automaticStartBlock());
+        var next = restarted.reserveDelivery("liepin", List.of(other));
+        restarted.finishDelivery(next.id());
+        assertTrue(restarted.protectedFromAutomaticDelivery(row.getId()));
+        restarted.beginSelection(List.of(row));
+        var explicit = restarted.reserveDelivery("liepin", List.of(row));
+        restarted.finishDelivery(explicit.id());
+        assertFalse(restarted.protectedFromAutomaticDelivery(row.getId()));
+        assertEquals(3, restarted.getTodayDeliveredCount());
+    }
+
+    @Test void genericReviewAndReleaseRollBackTogether() {
+        var hold = pool.reserveDelivery("liepin", List.of(row));
+        db.execute("""
+                CREATE TRIGGER reject_release BEFORE UPDATE ON config WHEN new.config_key = 'DELIVERY_PENDING_REVIEW'
+                BEGIN SELECT RAISE(ABORT, 'synthetic acknowledgement failure'); END
+                """);
+        assertThrows(org.springframework.dao.DataAccessException.class, () -> pool.acknowledgeDelivery(hold.id()));
+        assertEquals(hold.id(), pool.pendingDelivery().id());
+        assertNull(config.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED"));
+        assertEquals(1, pool.getTodayDeliveredCount());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{broken", "{}", "{\"items\":[{\"candidateId\":1}]}", "null", "[1,1]", "[1] []",
+            "[\"1\"]", "[1.0]", "[null]", "[0]", "[-1]", "[9007199254740992]"})
+    void malformedAutomaticReviewNeverAllowsAnAutomaticReservation(String malformed) {
+        config.writeConfig("DELIVERY_AUTOMATIC_REVIEWED", malformed);
+        assertThrows(IllegalStateException.class, () -> pool.protectedFromAutomaticDelivery(row.getId()));
+        assertThrows(IllegalStateException.class, () -> pool.reserveDelivery("liepin", List.of(row)));
+        assertNotNull(pool.automaticStartBlock());
+        assertNull(pool.pendingDelivery());
+        assertEquals(0, pool.getTodayDeliveredCount());
+    }
+
+    @Test void automaticReviewCapacityNeverEvictsTheOldestOrChargesAnUnprotectableBatch() {
+        String ids = java.util.stream.IntStream.rangeClosed(1, 7_500).mapToObj(String::valueOf)
+                .collect(java.util.stream.Collectors.joining(",", "[", "]"));
+        config.writeConfig("DELIVERY_AUTOMATIC_REVIEWED", ids);
+        row.setId(7_501L);
+        assertTrue(pool.automaticStartBlock().contains("已满"));
+        assertThrows(IllegalStateException.class, () -> pool.reserveDelivery("liepin", List.of(row)));
+        assertTrue(pool.protectedFromAutomaticDelivery(1L));
+        assertNull(pool.pendingDelivery());
+        assertEquals(0, pool.getTodayDeliveredCount());
+    }
+
+    @Test void automaticWorkerRechecksForASelectionAfterAdmissionBeforeOpeningTheBrowser() {
+        withQueue(() -> {
+            assertEquals(200, single.startLiepinJob(Map.of("confirmed", true)).getStatusCode().value());
+            assertTrue(gate.busy());
+            pool.beginSelection(List.of(row));
+            tasks.remove().run();
+            verify(browser, never()).ensureReady();
+            verify(browser, never()).callOnPlaywright(any());
+            assertFalse(gate.busy());
+            assertEquals(0, pool.getTodayDeliveredCount());
+        });
+    }
+
+    @Test void unfinishedSelectionBlocksOtherAutomaticEntriesButNotPreviewOrResume() {
+        var other = secondCandidate();
+        config.writeConfig(KEY_PLATFORMS, "51job");
+        pool.beginSelection(List.of(row));
+        withQueue(() -> {
+            assertThrows(Rejected.class, () -> scheduler.startQueueRun("deliver", null, null, null, "桌面", null));
+            assertThrows(Rejected.class, () -> scheduler.deliverNow(scheduler.loadConfig().revision()));
+            pool.checkSelectedItem(row);
+            assertThrows(Rejected.class, () -> scheduler.startQueueRun("deliver", List.of("liepin"), null, null, null, null));
+            assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                    () -> pool.reserveDelivery("liepin", List.of(other)));
+            assertTrue(tasks.isEmpty());
+            assertFalse(gate.busy());
+            assertTrue(scheduler.triggerNow(null));
+            tasks.remove().run();
+            verify(jobs).executeDeliveryWithOptions(eq(true), isNull(), anyInt(), any(), any());
+            verify(button, never()).click();
+            assertEquals(0, pool.getTodayDeliveredCount());
+            var hold = pool.reserveDelivery("liepin", List.of(row));
+            assertThrows(Rejected.class, () -> scheduler.startQueueRun("deliver", null, null, null, null, null));
+            pool.acknowledgeDelivery(hold.id());
+            assertNull(pool.automaticStartBlock());
         });
     }
 }

@@ -341,7 +341,7 @@ class BossChatNavigatorDomTest {
     @ParameterizedTest
     @CsvSource({"inline,1,true", "linked,1,true", "unlinked,1,false", "wrong-header,1,false",
             "duplicate-links,1,false", "other-job,1,false", "two-inputs,1,false", "two-popups,1,false",
-            "preexisting,0,false", "duplicate-entry,0,false", "history,0,false", "automatic-notice,1,false",
+            "preexisting,0,false", "duplicate-entry,0,false", "history,0,false", "automatic-notice,1,true",
             "repeat-old,1,false", "repeat-hash,1,false", "repeat-transition,1,true", "repeat-unlinked,1,false"})
     void selectedChatRequiresUniqueBindingBeforeTyping(String scenario, int expectedEntries, boolean accepted) {
         String url = "https://www.zhipin.com/job_detail/fixture.html";
@@ -393,6 +393,10 @@ class BossChatNavigatorDomTest {
             boolean repeat = scenario.startsWith("repeat-");
             var chat = navigator.open(page.locator("a.btn-startchat:visible"), repeat, repeat, null, 1_500);
             assertEquals(accepted, chat != null);
+            if ("automatic-notice".equals(scenario)) {
+                assertTrue(chat.platformGreetingSent());
+                assertNull(chat.input(), "平台已代发，不能获得可再次输入的会话");
+            }
             if (accepted && repeat) assertEquals("bound", chat.input().getAttribute("id"));
             assertEquals(expectedEntries, page.evaluate("attempts"));
         }
@@ -607,24 +611,203 @@ class BossChatNavigatorDomTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"plain-dialog", "status-message"})
-    void firstContactNeverContinuesFromAnUnstyledSentNotice(String kind) {
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"plain-dialog", "status-message", "unbound",
+            "wrong-job", "wrong-header", "unclear", "limit", "verification", "outgoing", "pulse", "popup",
+            "duplicated", "in-history", "late-conflict", "before-click", "late-outgoing", "modal-limit",
+            "transient-conflict", "changed-receipt"})
+    void firstContactOnlyAcceptsANewBoundReceiptWithoutConflicts(String kind) {
+        if (!"unbound".equals(kind)) {
+            context.setOffline(true);
+            context.route("**/*", route -> route.fulfill(new Route.FulfillOptions().setBody("<html></html>")));
+            page.navigate("https://www.zhipin.com/job_detail/fixture.html");
+        }
         page.setContent("""
                 <button id="start" onclick="openChat()">立即沟通</button>
                 <script>
+                  const kind = '%s';
+                  const receipt = '<div role="alert">已向BOSS发送消息</div>';
+                  const add = html => document.body.insertAdjacentHTML('beforeend', html);
+                  if (kind === 'before-click') document.querySelector('button').onmousedown = () => add(receipt);
                   function openChat() {
-                    const text = '%s' === 'plain-dialog'
+                    const text = kind === 'plain-dialog'
                       ? '<div><strong>已向BOSS发送消息</strong><span>留在此页</span><button onclick="window.clicked=true">继续沟通</button></div>'
-                      : '<div role="alert">已向BOSS发送消息</div>';
-                    document.body.insertAdjacentHTML('beforeend', text+'<textarea class="input-area"></textarea>');
+                      : kind === 'unclear' ? '<div role="alert"><span>留在此页</span>继续沟通</div>'
+                      : kind === 'in-history' ? '<div class="message-item">'+receipt+'</div>'
+                      : kind === 'modal-limit' ? '<div class="greet-boss-dialog"><div class="greet-boss-header">'
+                        + '<h3>已向BOSS发送消息</h3></div><p class="greet-con">请完成安全验证</p>'
+                        + '<div class="greet-boss-footer">留在此页 继续沟通</div></div>'
+                      : kind === 'before-click' ? '' : receipt;
+                    add(text+'<textarea class="input-area"></textarea>');
+                    if (kind === 'wrong-job') history.replaceState(null, '', '/job_detail/other.html');
+                    if (kind === 'wrong-header') add('<div class="chat-header"><a href="/job_detail/other.html">其他岗位</a></div>');
+                    if (kind === 'limit') add('<div class="toast">今日次数已用完</div>');
+                    if (kind === 'verification') document.title = '安全验证';
+                    if (kind === 'outgoing') add('<div class="message-item item-myself">本人已发送</div>');
+                    if (kind === 'duplicated') add(receipt);
+                    if (kind === 'popup') window.open('about:blank');
+                    if (kind === 'pulse') setTimeout(() => document.querySelector('[role=alert]').remove(), 120);
+                    if (kind === 'late-conflict') setTimeout(() => add('<div class="toast">请完成验证</div>'), 120);
+                    if (kind === 'transient-conflict') setTimeout(() => {
+                      add('<div class="toast">请完成验证</div>');
+                      setTimeout(() => document.querySelector('.toast').remove(), 70);
+                    }, 80);
+                    if (kind === 'changed-receipt') setTimeout(() => {
+                      const layer = document.querySelector('[role=alert]');
+                      layer.textContent = '发送失败';
+                      setTimeout(() => layer.textContent = '已向BOSS发送消息', 70);
+                    }, 80);
+                    if (kind === 'late-outgoing') setTimeout(() => {
+                      add('<div class="message-item item-myself">发送中</div>');
+                      setTimeout(() => document.querySelector('.item-myself').remove(), 70);
+                    }, 80);
                   }
                 </script>
                 """.formatted(kind));
         try (var navigator = new BossChatNavigator(page)) {
-            assertNull(navigator.open(page.locator("#start"), false, true, null, 1500));
+            var chat = navigator.open(page.locator("#start"), false, true, null, 1500);
+            if ("status-message".equals(kind)) {
+                assertNotNull(chat);
+                assertTrue(chat.platformGreetingSent());
+                assertNull(chat.input());
+            } else {
+                assertNull(chat);
+            }
             assertEquals(1, page.locator("textarea").count());
             assertNotEquals(true, page.evaluate("() => window.clicked === true"));
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"sent,1,true", "multiple,0,false", "limit,1,false", "status-limit,1,false", "protected,0,false"})
+    void automaticEntryHonorsProtectionAndOnlySettlesAnExplicitReceipt(String scenario, int clicks, boolean settled) {
+        String url = "https://www.zhipin.com/job_detail/fixture.html";
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.route("**/*", route -> {
+            if (!url.equals(route.request().url())) {
+                route.abort();
+                return;
+            }
+            String entry = "<a class='btn-startchat' onclick='enter()'>立即沟通</a>";
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody(
+                    entry.repeat("multiple".equals(scenario) ? 2 : 1) + """
+                    <script>function enter() {
+                      console.log('entry');
+                      document.body.insertAdjacentHTML('beforeend', '<div role="%s">%s</div>');
+                    }</script>
+                    """.formatted("status-limit".equals(scenario) ? "status" : "alert",
+                            scenario.endsWith("limit") ? "今日次数已达上限" : "已向BOSS发送消息")));
+        });
+        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        page.navigate(url);
+        var pool = mock(ResumeMatchService.class);
+        var images = mock(BossResumeImageService.class);
+        var worker = new Boss(mock(BossService.class), null, images);
+        ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
+        var settings = new BossConfig();
+        settings.setEnableAI(false);
+        settings.setSayHi("本地问候");
+        settings.setSendImgResume(true);
+        worker.setConfig(settings);
+        var row = new JobMatchCandidateEntity();
+        row.setId(9L);
+        row.setPlatform("boss");
+        row.setDelivered(0);
+        row.setJobUrl(url);
+        when(pool.protectedFromAutomaticDelivery(9L)).thenReturn("protected".equals(scenario));
+        when(pool.reserveDelivery("boss", List.of(row)))
+                .thenReturn(new ResumeMatchService.DeliveryReservation("hold", java.util.Map.of()));
+        when(pool.markCandidateAction(row)).thenReturn(true);
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            Boolean result = ReflectionTestUtils.invokeMethod(worker, "deliverOnDetailPage", "合成", new Job(), url, null, page, row);
+            assertEquals(settled, result);
+            pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()), never());
+        }
+        assertEquals(clicks == 0 ? List.of() : List.of("entry"), events);
+        verify(pool, times(clicks)).reserveDelivery("boss", List.of(row));
+        verify(pool, times(settled ? 1 : 0)).markCandidateAction(row);
+        verify(pool, times(settled ? 1 : 0)).finishDelivery("hold");
+        verify(pool, never()).cancelBeforeClick(any());
+        verifyNoInteractions(images);
+        if (scenario.endsWith("limit")) assertTrue(worker.report("deliver", null).stopReason().contains("次数限制"));
+        if (settled) assertNull(worker.report("deliver", null).stopReason());
+    }
+
+    @Test void platformReceiptsSettleOneAtATimeAndContinueWithoutTypingOrSendingImages() {
+        var pool = mock(ResumeMatchService.class);
+        var worker = new Boss(mock(BossService.class), null, mock(BossResumeImageService.class));
+        ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
+        when(pool.createSafetyGuard(null)).thenReturn(new DeliverySafetyGuard(4, 4, 0, 0, 3));
+        worker.setPage(page);
+        var settings = new BossConfig();
+        settings.setEnableAI(false);
+        settings.setSendImgResume(true);
+        worker.setConfig(settings);
+        worker.prepare();
+        var rows = new ArrayList<JobMatchCandidateEntity>();
+        for (long i = 1; i <= 2; i++) {
+            var row = new JobMatchCandidateEntity();
+            row.setId(i);
+            row.setJobUrl("https://www.zhipin.com/job_detail/test" + i + ".html");
+            row.setPlatform("boss");
+            row.setDecision("MATCH");
+            row.setDelivered(0);
+            row.setSelectedBatchId("synthetic");
+            row.setGreetingDraft("未发出的个人草稿");
+            row.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("f".repeat(64), "个人问候", null,
+                    "resume.png", 3, "a".repeat(64), null));
+            rows.add(row);
+            when(pool.isSelectionCurrent(row)).thenReturn(true);
+            when(pool.reserveDelivery("boss", List.of(row)))
+                    .thenReturn(new ResumeMatchService.DeliveryReservation("hold" + i, java.util.Map.of()));
+            when(pool.markCandidateAction(row)).thenReturn(true);
+        }
+        when(pool.findCandidatesByIds(List.of(1L, 2L))).thenReturn(rows);
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        context.route("**/*", route -> {
+            String url = route.request().url();
+            if (rows.stream().noneMatch(row -> row.getJobUrl().equals(url))) {
+                route.abort();
+                return;
+            }
+            String receipt = url.equals(rows.getFirst().getJobUrl()) ? "<div role='status'>已向 BOSS 发送消息</div>" : """
+                    <div class='greet-boss-dialog'>
+                      <div class='greet-boss-header'><h3>已向BOSS发送消息</h3></div>
+                      <p class='greet-con'>平台默认问候</p>
+                      <div class='greet-boss-footer'><button>留在此页</button><a class='sure-btn'
+                        onclick="console.log('continue')">继续沟通</a></div>
+                    </div>
+                    """;
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                    <button class="btn-send" onclick="console.log('text')">发送</button>
+                    <div aria-label="发送图片"><input type="file" onchange="console.log('image')"></div>
+                    <script>function enter() {
+                      console.log(location.pathname);
+                      document.body.insertAdjacentHTML('beforeend', %s);
+                    }</script>
+                    """.formatted(quote(receipt))));
+        });
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            assertEquals(2, worker.deliverCandidates(rows));
+            pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()), never());
+        }
+        assertEquals(List.of("/job_detail/test1.html", "/job_detail/test2.html"), events);
+        var order = inOrder(pool);
+        for (var row : rows) {
+            order.verify(pool).reserveDelivery("boss", List.of(row));
+            order.verify(pool).markCandidateAction(row);
+            order.verify(pool).finishDelivery("hold" + row.getId());
+            assertNull(row.getGreetingDraft());
+        }
+        verify(pool, never()).noteSelectedSignal(any(), any());
+        verify(pool, never()).cancelBeforeClick(any());
+        var report = worker.report("selected", null);
+        assertEquals(2, report.initiated());
+        assertEquals(0, report.imageConfirmed());
+        assertNull(report.stopReason());
     }
 
     @Test void firstContactObservationStartsBeforeEntryClick() {

@@ -288,7 +288,8 @@ public final class SelectedDeliveryQueue {
         var row = rows.getFirst();
         if (row.getSelectedBatchId() == null) {
             Batch batch = load();
-            if (batch != null && (batch.reservation() != null || rows.stream().anyMatch(r -> batch.protects(r.getId()))))
+            if (batch != null && (batch.unfinished() || batch.reservation() != null
+                    || rows.stream().anyMatch(r -> batch.protects(r.getId()))))
                 throw stale();
             return;
         }

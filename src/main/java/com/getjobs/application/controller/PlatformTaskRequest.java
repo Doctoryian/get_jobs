@@ -39,7 +39,8 @@ record PlatformTaskRequest(String platform, JobPlatformService worker, Playwrigh
         try {
             if (!browser.isLoggedIn(platform)) return rejected("not_logged_in", "请先登录" + label);
             if (worker.isRunning()) return rejected("running", label + "任务仍在执行，请等待退出");
-            String reason = worker.startBlock(scan);
+            String reason = !scan && selection == null ? pool.automaticStartBlock() : null;
+            if (reason == null) reason = worker.startBlock(scan);
             if (reason != null) return rejected("blocked", reason);
             var rows = selection == null ? null : DeliverySelection.parse(selection).resolve(pool, platform);
             if (rows != null) {
