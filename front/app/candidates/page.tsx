@@ -455,7 +455,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     }
     if (sending || (mode === 'scan' ? previewBlock : selectedDrafts.size || autoBlock)) return
     if (mode === 'deliver' && !window.confirm(
-      `确认按已保存的规则重新找岗并投递？\n范围：${targets.map(p => PLATFORM_META[p].label).join('、')}。本轮最多操作 ${schedStatus?.deliverySlots} 个岗位。\n不按下方筛选或勾选执行。${bossSkip ? 'BOSS 当前受限：' + bossSkip + '，不符合条件时会跳过。' : ''}未登录的平台会跳过。\nBOSS、猎聘发起沟通；前程无忧、智联招聘申请职位。沟通不等于简历送达。`
+      `确认按已保存的规则重新找岗并投递？\n范围：${targets.map(p => PLATFORM_META[p].label).join('、')}。本轮最多操作 ${schedStatus?.deliverySlots} 个岗位。\n不按下方筛选或勾选执行。${bossSkip ? `BOSS 当前受限：${bossSkip}，不符合条件时会跳过。` : ''}未登录的平台会跳过。\nBOSS、猎聘发起沟通；前程无忧、智联招聘申请职位。沟通不等于简历送达。`
     )) return
     setQueueBusy(true)
     const reply = await postTask(`${API_BASE}/api/match/run-all`, mode === 'scan' ? '预览' : '投递',
@@ -641,7 +641,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
       c.delivered === 1 ? (c.deliveryTrace?.resumeLabel || '未记录') : (c.resumeLabel || ''),
       candidateLink(c),
     ].map(spreadsheetText))
-    exportCsvFile('GetJob-' + label + '-' + localDateKey() + '.csv', headers, rows)
+    exportCsvFile(`GetJob-${label}-${localDateKey()}.csv`, headers, rows)
   }
 
   const handleExportCsv = () => {
@@ -869,7 +869,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     setChoiceBusy(id)
     setChoiceResult(null)
     try {
-      const response = await fetch(API_BASE + '/api/match/candidates/' + id + '/exclusion', {
+      const response = await fetch(`${API_BASE}/api/match/candidates/${id}/exclusion`, {
         method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision, excluded }),
       })
       if (response.status === 409) {
@@ -878,8 +878,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         if (!response.ok) throw new Error('未收到选择回执')
         const archived = exclusionReceipt(await response.json(), revision, excluded)
         setChoiceResult(excluded
-          ? { text: name + ' 已移至「已归档 → 不再投递」，重抓会跳过此岗。', undo: { id, revision: revision + 1, name } }
-          : { text: name + ' 已恢复采集。' + (archived ? '仍保留原有的普通归档。' : '投递前仍需核对岗位与材料。') })
+          ? { text: `${name} 已移至「已归档 → 不再投递」，重抓会跳过此岗。`, undo: { id, revision: revision + 1, name } }
+          : { text: `${name} 已恢复采集。${archived ? '仍保留原有的普通归档。' : '投递前仍需核对岗位与材料。'}` })
         setExpandedId(prev => prev === id ? null : prev)
       }
     } catch {
@@ -1389,7 +1389,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             const draftBusy = insightBusyId === item.id || savingGreetingId === item.id || (delivering && checked)
             const excess = draftVal.length - GREETING_LIMIT
             const choice = item.care && item.delivered === 0 && !item.deliveryTrace && !item.radar?.actionPending
-              ? { id: item.id, revision: item.care.revision, name: item.companyName + ' · ' + item.jobName } : null
+              ? { id: item.id, revision: item.care.revision, name: `${item.companyName} · ${item.jobName}` } : null
             const excluded = !!item.care?.excluded
 
             return (
