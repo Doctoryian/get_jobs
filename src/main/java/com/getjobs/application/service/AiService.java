@@ -200,6 +200,16 @@ public class AiService {
      * @return AI 回复文本
      */
     public String sendRequest(String content) {
+        return sendRequest(content, true);
+    }
+
+    /** 按用户确认的岗位数计费的补稿操作，不自动重试，也不切换协议再次提交。 */
+    String sendOnce(String content) {
+        return sendRequest(content, false);
+    }
+
+    private String sendRequest(String content, boolean allowRetry) {
+        int maxRetries = allowRetry ? MAX_RETRIES : 0;
         var cfg = configService.getAiConfigs();
         String baseUrl = cfg.get("BASE_URL");
         String apiKey = cfg.get("API_KEY");
@@ -240,27 +250,27 @@ public class AiService {
 
         totalRequests.incrementAndGet();
         Exception lastError = null;
-        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+        for (int attempt = 0; attempt <= maxRetries; attempt++) {
             try {
                 HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
                 int status = response.statusCode();
                 if (status == 200) {
                     return extractContent(response.body(), endpoint.endsWith("/responses"));
                 }
-                if (isRetryableStatus(status) && attempt < MAX_RETRIES) {
+                if (isRetryableStatus(status) && attempt < maxRetries) {
                     totalRetries.incrementAndGet();
                     long waitMs = RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)];
-                    log.warn("AI接口返回 {}，将在 {}ms 后进行第 {}/{} 次指数退避重试", status, waitMs, attempt + 1, MAX_RETRIES);
+                    log.warn("AI接口返回 {}，将在 {}ms 后进行第 {}/{} 次指数退避重试", status, waitMs, attempt + 1, maxRetries);
                     sleepQuietly(waitMs);
                     continue;
                 }
                 log.error("AI请求失败: status={}", status);
-                if (!endpoint.endsWith("/responses") && containsReasoningParamError(response.body())) {
+                if (allowRetry && !endpoint.endsWith("/responses") && containsReasoningParamError(response.body())) {
                     String fallbackEndpoint = buildResponsesEndpoint(baseUrl);
                     log.warn("检测到 reasoning 相关参数错误，自动切换到 Responses API 重试");
                     return sendRequestViaResponses(content, apiKey, model, fallbackEndpoint);
                 }
-                if (endpoint.endsWith("/responses") && (status == 404 || status == 405)) {
+                if (allowRetry && endpoint.endsWith("/responses") && (status == 404 || status == 405)) {
                     String fallbackEndpoint = buildChatCompletionsEndpoint(baseUrl);
                     log.warn("Responses API 返回 {}，自动回退到 Chat Completions 重试", status);
                     return sendRequestViaChatCompletions(content, apiKey, model, fallbackEndpoint);
@@ -272,7 +282,7 @@ public class AiService {
                     throw re;
                 }
                 lastError = re;
-                if (attempt < MAX_RETRIES) {
+                if (attempt < maxRetries) {
                     totalRetries.incrementAndGet();
                     sleepQuietly(RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)]);
                 } else {
@@ -282,10 +292,10 @@ public class AiService {
                 }
             } catch (Exception e) {
                 lastError = e;
-                if (attempt < MAX_RETRIES) {
+                if (attempt < maxRetries) {
                     totalRetries.incrementAndGet();
                     long waitMs = RETRY_BACKOFF_MS[Math.min(attempt, RETRY_BACKOFF_MS.length - 1)];
-                    log.warn("AI网络/超时异常 ({})，将在 {}ms 后第 {}/{} 次重试", e.getClass().getSimpleName(), waitMs, attempt + 1, MAX_RETRIES);
+                    log.warn("AI网络/超时异常 ({})，将在 {}ms 后第 {}/{} 次重试", e.getClass().getSimpleName(), waitMs, attempt + 1, maxRetries);
                     sleepQuietly(waitMs);
                 } else {
                     totalFailures.incrementAndGet();

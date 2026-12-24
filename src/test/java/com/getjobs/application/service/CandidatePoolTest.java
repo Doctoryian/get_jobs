@@ -1117,8 +1117,28 @@ class CandidatePoolTest {
         assertTrue(pool.markCandidateAction(originalJob));
         assertFalse(pool.isSelectionCurrent(originalJob));
         assertTrue(pool.isAttachmentCurrent(originalJob));
+        var autoJob = job("boss", "深圳", "https://www.zhipin.com/job_detail/auto_greet.html");
+        autoJob.setGreetingDraft("未发出的专属稿");
+        long autoId = pool.recordCandidate(autoJob).getId();
+        var auto = pool.findCandidatesByIds(List.of(autoId)).getFirst();
+        assertTrue(pool.isSelectionCurrent(auto));
+        auto.setGreetingDraft(null); // 平台代发，留痕不能冒用预览稿；数据库原稿仍属于用户。
+        assertTrue(pool.markCandidateAction(auto));
+        assertTrue(pool.isAttachmentCurrent(auto));
+        assertEquals("未发出的专属稿", mapper.selectById(autoId).getGreetingDraft());
+        assertNotEquals("未发出的专属稿", mapper.selectById(autoId).getDeliveryTrace().greetingDraft());
         config.setSendImgResume(false);
+        assertFalse(pool.isAttachmentCurrent(auto));
         assertFalse(pool.isAttachmentCurrent(originalJob));
+        var plain = job("boss", "深圳", "https://www.zhipin.com/job_detail/plain_greet.html");
+        plain.setGreetingDraft("原稿");
+        long plainId = pool.recordCandidate(plain).getId();
+        var text = pool.findCandidatesByIds(List.of(plainId)).getFirst();
+        assertTrue(pool.markCandidateAction(text));
+        assertTrue(pool.isRecordedSelectionCurrent(text));
+        assertFalse(pool.isAttachmentCurrent(text));
+        pool.updateCandidateGreeting(plainId, "另一窗口的修改", "原稿");
+        assertFalse(pool.isRecordedSelectionCurrent(text));
         config.setSendImgResume(true);
         when(settings.getConfigValue(ResumeMatchService.KEY_MIN_SCORE)).thenReturn("95");
         assertFalse(pool.isAttachmentCurrent(originalJob));
@@ -1523,6 +1543,163 @@ class CandidatePoolTest {
                 return new SelectedResume("v1", "核对版", "合成的分析项目经验");
             }
         };
+    }
+
+    @Test
+    void bulkGreetingFillIsExplicitAndOnlyWritesAnEmptyReviewedBossDraft() throws Exception {
+        var ai = mock(AiService.class);
+        var pool = withAi(ai);
+        var settings = new com.getjobs.worker.boss.BossConfig();
+        settings.setSayHi("默认问候");
+        settings.setEnableAI(true);
+        var boss = mock(BossService.class);
+        when(boss.loadBossConfig()).thenReturn(settings);
+        ReflectionTestUtils.setField(pool, "bossService", boss);
+        var form = MockMvcBuilders.standaloneSetup(new ResumeMatchController(pool, null)).build();
+        var job = job("boss", "深圳", "https://www.zhipin.com/job_detail/greeting.html");
+        job.setMissingSkills("已核对的差距");
+        job.setInterviewTips("已有面试准备");
+        var id = service.recordCandidate(job).getId();
+        var before = mapper.selectById(id);
+        var preview = pool.findCandidatesByIds(List.of(id)).getFirst();
+        String revision = preview.getDeliveryReview().revision();
+        String path = "/api/match/candidates/" + id + "/greeting/fill";
+        String body = "{\"confirmed\":true,\"revision\":\"" + revision + "\"}";
+        form.perform(post(path).contentType("application/json").content("{}")).andExpect(status().isBadRequest());
+        form.perform(post(path).contentType("application/json").content(body.replace(revision, "a".repeat(64))))
+                .andExpect(status().isConflict());
+        settings.setEnableAI(false);
+        form.perform(post(path).contentType("application/json").content(body)).andExpect(status().isBadRequest());
+        settings.setEnableAI(true);
+        verifyNoInteractions(ai);
+        when(ai.sendOnce(anyString())).thenAnswer(call -> {
+            String prompt = call.getArgument(0);
+            assertTrue(prompt.contains("数据建模与 SQL 分析") && prompt.contains("合成的分析项目经验"));
+            return "{\"greetingDraft\":\"我做过相关分析项目，想了解贵团队的建模需求。\"}";
+        });
+        form.perform(post(path).contentType("application/json").content(body)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.id").value(id)).andExpect(jsonPath("$.data.deliveryReview.message")
+                        .value("我做过相关分析项目，想了解贵团队的建模需求。"));
+        var after = mapper.selectById(id);
+        assertEquals(before.getMissingSkills(), after.getMissingSkills());
+        assertEquals(before.getInterviewTips(), after.getInterviewTips());
+        assertEquals(before.getResumeVersionId(), after.getResumeVersionId());
+        assertEquals(before.getScore(), after.getScore());
+        assertEquals(0, after.getDelivered());
+        var updated = pool.findCandidatesByIds(List.of(id)).getFirst();
+        assertNotEquals(revision, updated.getDeliveryReview().revision());
+        form.perform(post(path).contentType("application/json").content(body.replace(revision,
+                updated.getDeliveryReview().revision()))).andExpect(status().isConflict());
+        verify(ai, times(1)).sendOnce(anyString());
+    }
+
+    @Test
+    void concurrentBulkGreetingForTheSameJobIsRefusedBeforeItCanBillTwice() throws Exception {
+        var ai = mock(AiService.class);
+        var pool = withAi(ai);
+        var settings = new com.getjobs.worker.boss.BossConfig();
+        settings.setSayHi("默认问候");
+        settings.setEnableAI(true);
+        var boss = mock(BossService.class);
+        when(boss.loadBossConfig()).thenReturn(settings);
+        ReflectionTestUtils.setField(pool, "bossService", boss);
+        long id = service.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/parallel.html")).getId();
+        String revision = pool.findCandidatesByIds(List.of(id)).getFirst().getDeliveryReview().revision();
+        var started = new java.util.concurrent.CountDownLatch(1);
+        var finish = new java.util.concurrent.CountDownLatch(1);
+        when(ai.sendOnce(anyString())).thenAnswer(call -> {
+            if (started.getCount() > 0) {
+                started.countDown();
+                assertTrue(finish.await(10, java.util.concurrent.TimeUnit.SECONDS));
+            }
+            return "{\"greetingDraft\":\"唯一授权的问候\"}";
+        });
+        try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
+            var first = executor.submit(() -> pool.fillCandidateGreeting(id, revision));
+            try {
+                assertTrue(started.await(5, java.util.concurrent.TimeUnit.SECONDS));
+                assertNull(pool.pendingDelivery(), "等待模型不占用投递锁");
+                assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                        () -> pool.fillCandidateGreeting(id, revision));
+                verify(ai, times(1)).sendOnce(anyString());
+            } finally {
+                finish.countDown();
+            }
+            assertEquals("唯一授权的问候", first.get(5, java.util.concurrent.TimeUnit.SECONDS).getGreetingDraft());
+            assertEquals("唯一授权的问候", mapper.selectById(id).getGreetingDraft());
+        }
+    }
+
+    @Test
+    void bulkGreetingMakesOnlyOneHttpRequestEvenOnRetryableOrProtocolErrors() throws Exception {
+        var stub = com.sun.net.httpserver.HttpServer.create(new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+        var calls = new java.util.concurrent.atomic.AtomicInteger();
+        var statusCode = new java.util.concurrent.atomic.AtomicInteger(503);
+        stub.createContext("/", exchange -> {
+            try (exchange) {
+                calls.incrementAndGet();
+                exchange.getRequestBody().readAllBytes();
+                byte[] body = "reasoning.summary".getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(statusCode.get(), body.length);
+                exchange.getResponseBody().write(body);
+            }
+        });
+        stub.start();
+        var store = mock(ConfigService.class);
+        when(store.getAiConfigs()).thenReturn(Map.of("BASE_URL", "http://127.0.0.1:" + stub.getAddress().getPort(),
+                "MODEL", "fixture", "API_KEY", "synthetic"));
+        var ai = new AiService(store, null);
+        try {
+            var pool = withAi(ai);
+            var settings = new com.getjobs.worker.boss.BossConfig();
+            settings.setSayHi("合成问候");
+            settings.setEnableAI(true);
+            var boss = mock(BossService.class);
+            when(boss.loadBossConfig()).thenReturn(settings);
+            ReflectionTestUtils.setField(pool, "bossService", boss);
+            long id = service.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/once.html")).getId();
+            String revision = pool.findCandidatesByIds(List.of(id)).getFirst().getDeliveryReview().revision();
+            for (int status : new int[]{503, 400}) {
+                statusCode.set(status);
+                calls.set(0);
+                assertThrows(IllegalArgumentException.class, () -> pool.fillCandidateGreeting(id, revision));
+                assertEquals(1, calls.get(), "每次确认每岗最多一次模型请求，不切协议、不自动重试");
+                assertEquals("", mapper.selectById(id).getGreetingDraft());
+            }
+            assertEquals(0L, ai.getRuntimeStats().get("totalRetries"));
+        } finally {
+            ai.closeHttpClient();
+            stub.stop(0);
+        }
+    }
+
+    @Test
+    void bulkGreetingRejectsMalformedAiAndCannotOverwriteAnEditDuringGeneration() throws Exception {
+        var ai = mock(AiService.class);
+        var pool = withAi(ai);
+        var settings = new com.getjobs.worker.boss.BossConfig();
+        settings.setSayHi("默认问候");
+        settings.setEnableAI(true);
+        var boss = mock(BossService.class);
+        when(boss.loadBossConfig()).thenReturn(settings);
+        ReflectionTestUtils.setField(pool, "bossService", boss);
+        var form = MockMvcBuilders.standaloneSetup(new ResumeMatchController(pool, null)).build();
+        Long id = service.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/second.html")).getId();
+        var revision = pool.findCandidatesByIds(List.of(id)).getFirst().getDeliveryReview().revision();
+        var body = "{\"confirmed\":true,\"revision\":\"" + revision + "\"}";
+        var path = "/api/match/candidates/" + id + "/greeting/fill";
+        when(ai.sendOnce(anyString())).thenReturn("{\"greetingDraft\":\"false\"}", "invalid")
+                .thenAnswer(call -> {
+                    service.updateCandidateGreeting(id, "人工修改", "");
+                    return "{\"greetingDraft\":\"延迟返回的话术\"}";
+                });
+        for (int i = 0; i < 2; i++) {
+            form.perform(post(path).contentType("application/json").content(body)).andExpect(status().isBadRequest());
+            assertEquals("", mapper.selectById(id).getGreetingDraft());
+        }
+        form.perform(post(path).contentType("application/json").content(body)).andExpect(status().isConflict());
+        assertEquals("人工修改", mapper.selectById(id).getGreetingDraft());
+        verify(ai, times(3)).sendOnce(anyString());
     }
 
     @Test

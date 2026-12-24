@@ -216,10 +216,17 @@ class DeliveryReliabilityTest {
             }
             var http = new Local();
             String confirmed = "{\"confirmed\":true}";
+            var reviewEndpoints = List.of("match/candidates/1/greeting/fill", "match/selected-batch/acknowledge");
+            for (String endpoint : reviewEndpoints) http.post(endpoint, "{}", 401);
             http.post("boss/start", confirmed, 401);
             http.post("match/selected-batch/resume", "{}", 401);
             http.post("local-access/session", json.writeValueAsString(Map.of("code", code)), 200);
             http.request("boss/start", "POST", confirmed, "https://outside.invalid", 403);
+            for (String endpoint : reviewEndpoints) {
+                http.request(endpoint, "POST", "{}", "https://outside.invalid", 403);
+                http.post(endpoint, "{}", 400);
+                http.post(endpoint, "{\"confirmed\":\"true\",\"reviewed\":\"true\"}", 400);
+            }
             for (String endpoint : List.of("boss/start", "boss/execute", "liepin/start", "51job/start", "zhilian/start")) {
                 for (String body : List.of("", "{}", "{\"confirmed\":false}", "{\"confirmed\":\"true\"}")) {
                     assertTrue(http.post(endpoint, body, 400).contains("确认"));
@@ -375,6 +382,194 @@ class DeliveryReliabilityTest {
         assertEquals("WAITING", batch().at("/items/1/state").asText());
         assertEquals(List.of(row.getId()), pool.pendingDelivery().candidateIds());
         verify(pool, never()).markCandidateAction(any());
+    }
+
+    private JobMatchCandidateEntity selectedBoss(long id) {
+        var candidate = new JobMatchCandidateEntity();
+        candidate.setId(id);
+        candidate.setPlatform("boss");
+        candidate.setDelivered(0);
+        candidate.setJobUrl("https://www.zhipin.com/job_detail/fixture" + id + ".html");
+        candidate.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview(
+                "a".repeat(64), "合成问候", null, null, 0, null, null));
+        return candidate;
+    }
+
+    @Test void confirmedPlatformTextCanFinishAsAttachmentDeclinedWithoutReleasingQuota() {
+        var item = selectedBoss(81);
+        pool.beginSelection(List.of(item));
+        var reservation = pool.reserveDelivery("boss", List.of(item));
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> pool.noteSelectedSignal(item, SelectedDeliveryQueue.Reason.ATTACHMENT_DECLINED));
+        pool.noteSelectedSignal(item, SelectedDeliveryQueue.Reason.PLATFORM_TEXT);
+        pool.noteSelectedSignal(item, SelectedDeliveryQueue.Reason.ATTACHMENT_DECLINED);
+        pool.finishDelivery(reservation.id());
+        assertEquals("PARTIAL", pool.selectedBatch().items().getFirst().state().name());
+        assertEquals(1, pool.getTodayDeliveredCount());
+        assertNull(pool.pendingDelivery());
+    }
+
+    @Test void unverifiedImageDoesNotEraseAnEarlierSafetyErrorOrDoubleCount() {
+        var item = selectedBoss(82);
+        pool.beginSelection(List.of(item));
+        doReturn(true).when(pool).isRecordedSelectionCurrent(item);
+        var guard = new DeliverySafetyGuard(3, 3, 0, 0, 2);
+        assertFalse(guard.recordErrorAndCheckBreaker("boss", "first", null));
+        assertFalse(DeliveryAttempt.perform(pool, guard, "boss", List.of(item), () -> false, () -> true,
+                () -> { pool.noteSelectedSignal(item, SelectedDeliveryQueue.Reason.TEXT); return true; },
+                false, ignored -> { throw new DeliveryAttempt.ForReview(SelectedDeliveryQueue.Reason.IMAGE_UNVERIFIED); }));
+        assertFalse(guard.isTripped());
+        assertEquals(2, guard.remainingDeliverySlots());
+        assertTrue(guard.recordErrorAndCheckBreaker("boss", "second", null));
+    }
+
+    @Test void isolatedResultsKeepQuotaAndNeverReenterTheBatchOrDisappearOnRestart() {
+        config.writeConfig(KEY_DAILY_LIMIT, "5");
+        var a = selectedBoss(11);
+        var b = selectedBoss(12);
+        var c = selectedBoss(13);
+        var rows = List.of(a, b, c);
+        pool.beginSelection(rows);
+        doReturn(List.of(a)).when(pool).findCandidatesByIds(List.of(a.getId()));
+        doReturn(true).when(pool).isRecordedSelectionCurrent(b);
+        var guard = pool.createSafetyGuard(3);
+        assertFalse(DeliveryAttempt.perform(pool, guard, "boss", List.of(a), () -> false, () -> true,
+                () -> { throw new DeliveryAttempt.ForReview(SelectedDeliveryQueue.Reason.ENTRY_UNVERIFIED); },
+                false, ignored -> fail("不能补发附件")));
+        assertFalse(guard.isTripped());
+        assertNull(pool.pendingDelivery());
+        verify(pool, never()).markCandidateAction(a);
+        var first = pool.selectedBatch();
+        assertEquals("DEFERRED", first.items().getFirst().state().name());
+        assertNotNull(first.items().getFirst().attemptedAt());
+        assertFalse(DeliveryAttempt.perform(pool, guard, "boss", List.of(b), () -> false, () -> true,
+                () -> { pool.noteSelectedSignal(b, SelectedDeliveryQueue.Reason.TEXT); return true; },
+                false, ignored -> { throw new DeliveryAttempt.ForReview(SelectedDeliveryQueue.Reason.IMAGE_UNVERIFIED); }));
+        assertFalse(guard.isTripped());
+        assertEquals(1, guard.remainingDeliverySlots());
+        assertTrue(pool.selectionSettled(List.of(a, b)));
+        assertFalse(pool.selectionSettled(rows));
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> pool.reserveDelivery("boss", List.of(a)));
+        assertNull(pool.pendingDelivery());
+        assertTrue(DeliveryAttempt.perform(pool, guard, "boss", List.of(c), () -> false, () -> true,
+                () -> true, false, ignored -> {}));
+        assertTrue(pool.selectionSettled(rows));
+        assertEquals(2, pool.deferredCount(rows));
+        assertEquals(3, risk.getHourlyDeliveredCount());
+        assertEquals(3, pool.getTodayDeliveredCount());
+        assertEquals(0, guard.remainingDeliverySlots());
+        assertNotNull(pool.automaticStartBlock());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> pool.reserveDelivery("boss", List.of(selectedBoss(999))));
+        assertNull(pool.pendingDelivery());
+        assertEquals(3, pool.getTodayDeliveredCount());
+        var restarted = new ResumeMatchService(mock(JobMatchCandidateMapper.class), config,
+                null, null, null, null, null, new ObjectMapper());
+        var view = restarted.selectedBatch();
+        assertTrue(restarted.protectedFromAutomaticDelivery(a.getId()));
+        assertThrows(IllegalStateException.class, () -> restarted.clearCandidates("boss"));
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> restarted.beginSelection(List.of(a)));
+        assertEquals(409, api.acknowledgeBatch(Map.of("batchId", first.id(), "version", first.version(),
+                "reviewed", true)).getStatusCode().value());
+        assertEquals(400, api.acknowledgeBatch(Map.of("batchId", view.id(), "version", view.version())).getStatusCode().value());
+        var request = Map.<String, Object>of("batchId", view.id(), "version", view.version(), "reviewed", true);
+        assertEquals(200, api.acknowledgeBatch(request).getStatusCode().value());
+        assertEquals(409, api.acknowledgeBatch(request).getStatusCode().value());
+        assertEquals(List.of("REVIEWED", "REVIEWED", "INITIATED"), restarted.selectedBatch().items().stream()
+                .map(item -> item.state().name()).toList());
+        assertEquals(3, pool.getTodayDeliveredCount());
+        pool.beginSelection(List.of(row));
+        assertTrue(restarted.protectedFromAutomaticDelivery(a.getId()));
+        assertTrue(restarted.protectedFromAutomaticDelivery(b.getId()));
+        assertTrue(tasks.isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"transaction", "wrong-stage", "stop", "unselected", "wrong-platform"})
+    void unsafeDeferralNeverReleasesTheSingleHold(String scenario) {
+        var item = scenario.equals("wrong-platform") ? row : selectedBoss(55);
+        doReturn(List.of(item)).when(pool).findCandidatesByIds(List.of(item.getId()));
+        doReturn(true).when(pool).isRecordedSelectionCurrent(item);
+        if (!scenario.equals("unselected")) pool.beginSelection(List.of(item));
+        var guard = pool.createSafetyGuard(1);
+        var stopped = new AtomicBoolean();
+        assertFalse(DeliveryAttempt.perform(pool, guard, item.getPlatform(), List.of(item), stopped::get, () -> true, () -> {
+            if (scenario.equals("transaction"))
+                db.execute("CREATE TRIGGER reject_last BEFORE UPDATE ON config WHEN new.config_key = 'DELIVERY_PENDING_REVIEW' "
+                        + "BEGIN SELECT RAISE(ABORT, 'synthetic checkpoint failure'); END");
+            if (scenario.equals("stop")) stopped.set(true);
+            throw new DeliveryAttempt.ForReview(scenario.equals("wrong-stage")
+                    ? SelectedDeliveryQueue.Reason.TEXT_UNVERIFIED : SelectedDeliveryQueue.Reason.ENTRY_UNVERIFIED);
+        }, false, ignored -> fail("不可发图")));
+        assertTrue(guard.isTripped());
+        assertEquals(List.of(item.getId()), pool.pendingDelivery().candidateIds());
+        if (!scenario.equals("unselected")) assertEquals("UNCERTAIN", batch().at("/items/0/state").asText());
+        assertEquals(1, pool.getTodayDeliveredCount());
+        assertEquals(1, risk.getHourlyDeliveredCount());
+        verify(pool, never()).markCandidateAction(any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"entry", "text", "image", "platform-image"})
+    void changesWhileWaitingForReceiptKeepTheHoldAndDoNotAdvance(String stage) {
+        config.writeConfig(KEY_DAILY_LIMIT, "8");
+        var item = selectedBoss(61);
+        var other = selectedBoss(62);
+        pool.beginSelection(List.of(item, other));
+        var guard = pool.createSafetyGuard(3);
+        var changed = selectedBoss(61);
+        changed.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview(
+                "b".repeat(64), "另一窗口改稿", null, null, 0, null, null));
+        var reason = switch (stage) {
+            case "entry" -> SelectedDeliveryQueue.Reason.ENTRY_UNVERIFIED;
+            case "text" -> SelectedDeliveryQueue.Reason.TEXT_UNVERIFIED;
+            case "image" -> SelectedDeliveryQueue.Reason.IMAGE_UNVERIFIED;
+            default -> SelectedDeliveryQueue.Reason.PLATFORM_IMAGE_UNVERIFIED;
+        };
+        doReturn(List.of(item)).when(pool).findCandidatesByIds(List.of(item.getId()));
+        assertFalse(DeliveryAttempt.perform(pool, guard, "boss", List.of(item), () -> false,
+                () -> pool.isSelectionCurrent(item), () -> {
+                    doReturn(List.of(changed)).when(pool).findCandidatesByIds(List.of(item.getId()));
+                    if (stage.equals("entry")) throw new DeliveryAttempt.ForReview(reason);
+                    pool.noteSelectedSignal(item, stage.equals("platform-image")
+                            ? SelectedDeliveryQueue.Reason.PLATFORM_TEXT : SelectedDeliveryQueue.Reason.TEXT);
+                    return true;
+                }, false, ignored -> { throw new DeliveryAttempt.ForReview(reason); }));
+        assertTrue(guard.isTripped());
+        assertEquals(List.of(item.getId()), pool.pendingDelivery().candidateIds());
+        assertEquals(stage.equals("entry") ? "UNCERTAIN" : "TEXT_UNCERTAIN", batch().at("/items/0/state").asText());
+        if (!stage.equals("entry")) verify(pool).isRecordedSelectionCurrent(item);
+        assertEquals("WAITING", batch().at("/items/1/state").asText());
+        assertEquals(1, pool.getTodayDeliveredCount());
+        assertEquals(0, pool.deferredCount(List.of(item)));
+    }
+
+    @Test void legacyBatchStillRequiresItsSingleReviewAndOnlyResumesTheFifteenUntouchedJobs() {
+        config.writeConfig(KEY_DAILY_LIMIT, "50");
+        var rows = java.util.stream.LongStream.rangeClosed(1, 19).mapToObj(this::selectedBoss).toList();
+        pool.beginSelection(rows);
+        for (int i = 0; i < 4; i++) {
+            var hold = pool.reserveDelivery("boss", List.of(rows.get(i)));
+            if (i < 3) pool.acknowledgeDelivery(hold.id());
+        }
+        String legacy = config.getConfigValue(SelectedDeliveryQueue.KEY).replace(",\"attemptedAt\":null", "");
+        config.writeConfig(SelectedDeliveryQueue.KEY, legacy);
+        var view = pool.selectedBatch();
+        assertEquals(400, api.acknowledgeBatch(Map.of("batchId", view.id(), "version", view.version(),
+                "reviewed", true)).getStatusCode().value());
+        assertNotNull(pool.pendingDelivery());
+        pool.acknowledgeDelivery(pool.pendingDelivery().id());
+        var ready = pool.selectedBatch();
+        var remaining = rows.subList(4, 19);
+        var ref = new SelectedDeliveryQueue.Reference(ready.id(), ready.version());
+        doReturn(remaining).when(pool).findCandidatesByIds(remaining.stream().map(JobMatchCandidateEntity::getId).toList());
+        assertEquals(remaining, pool.reviewSelection(ref).items());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> pool.resumeSelection(ref, rows));
+        pool.resumeSelection(ref, remaining);
+        assertEquals(4, pool.getTodayDeliveredCount());
+        assertTrue(pool.protectedFromAutomaticDelivery(rows.get(3).getId()));
     }
 
     @Test void preClickReadinessFailureRestoresQuotaAndSelectedQueue() {

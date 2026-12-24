@@ -293,6 +293,13 @@ public class ScheduledDeliveryService {
         }
     }
 
+    public int acknowledgeDeferred(SelectedDeliveryQueue.Reference ref) {
+        synchronized (jobStartGate) {
+            requireReviewable();
+            return resumeMatchService.acknowledgeDeferred(ref);
+        }
+    }
+
     private void dispatchReserved(QueueRun run, Consumer<String> statusListener, Runnable task) {
         try {
             CompletableFuture.runAsync(() -> {
@@ -589,8 +596,11 @@ public class ScheduledDeliveryService {
                 notes.add(pName + ":" + (fresh ? report.brief() : "操作" + sent + "/" + batch.size()));
                 // 最后一条文字已点击时，附件仍可能因材料变化而暂停。
                 if (run.permit.pauseReason() != null) notes.add(run.permit.pauseReason());
-                boolean settled = sent == batch.size() || resumeMatchService.selectionSettled(batch);
-                if (settled && sent < batch.size()) notes.add(pName + "明确跳过 " + (batch.size() - sent) + " 岗");
+                boolean settled = resumeMatchService.selectionSettled(batch);
+                int deferred = resumeMatchService.deferredCount(batch);
+                if (deferred > 0) notes.add(pName + "待集中核实 " + deferred + " 岗（保留额度，不自动重发）");
+                int skipped = batch.size() - sent - deferred;
+                if (settled && skipped > 0) notes.add(pName + "明确跳过 " + skipped + " 岗");
                 if (run.permit.getAsBoolean() || !settled || (fresh && report.stopReason() != null)) {
                     notes.add(run.permit.stopped() ? "用户已手动中止后续平台" : "已暂停后续平台，请重新核对");
                     paused = true;

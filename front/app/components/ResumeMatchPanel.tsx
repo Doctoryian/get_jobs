@@ -305,9 +305,8 @@ export default function ResumeMatchPanel({
   const previewBlock = deliveryBlock(schedule, 0) || bossBlock(boss?.quota, true, profile.previewReserve)
   const sharedBlock = deliveryBlock(schedule)
   const autoBlock = sharedBlock || !!boss?.debugging || bossBlock(boss?.quota)
-  const unfinished = schedule?.selectedBatch?.items.filter(item => item.state === 'WAITING' || item.state === 'CHECKING')
+  const unfinished = schedule?.selectedBatch?.items.filter(item => item.state === 'WAITING' || item.state === 'CHECKING' || item.state === 'DEFERRED')
   const selectionBlock = selected.size ? deliveryBlock(schedule, selected.size) ||
-    (unfinished?.length ? '请先到候选池处理余项或结束上次定向任务' : '') ||
     (boss ? bossDetailBlock(selected.size, boss.quota) : '') : ''
   const cannotClear = !!submitting || !!unknown || isDelivering || !schedule || schedule.busy || schedule.running ||
     !!schedule.pendingDelivery || !!unfinished?.some(item => item.platform === platform)
@@ -317,7 +316,13 @@ export default function ResumeMatchPanel({
 
   return (
     <Card className="border-primary/20 bg-card/95 shadow-sm">
-      {reviewing && <DeliveryReviewDialog items={reviewing} disabled={!canConfirm}
+      {reviewing && <DeliveryReviewDialog items={reviewing} minimum={minimum} disabled={!canConfirm}
+        onFilled={updated => {
+          const replace = (item: CandidateItem) => item.id === updated.id ? { ...item, ...updated } : item
+          setCandidates(prev => prev.map(replace))
+          setReviewing(prev => prev?.map(replace) ?? null)
+          setSelected(prev => prev.has(updated.id) ? new Map(prev).set(updated.id, updated) : prev)
+        }}
         onCancel={() => setReviewing(null)} onConfirm={() => void submit('deliver-selected')} />}
       <CardContent className="space-y-3 pt-4 pb-4">
         {boss && <>

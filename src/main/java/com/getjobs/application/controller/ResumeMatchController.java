@@ -237,6 +237,21 @@ public class ResumeMatchController {
         return draft;
     }
 
+    @PostMapping("/candidates/{id}/greeting/fill")
+    public ResponseEntity<Map<String, Object>> fillGreeting(@PathVariable("id") long id, @RequestBody Map<String, Object> body) {
+        if (!Boolean.TRUE.equals(body.get("confirmed")) || !(body.get("revision") instanceof String revision))
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先确认按 JD 补写空白开场白"));
+        try {
+            return ResponseEntity.ok(Map.of("success", true, "data", resumeMatchService.fillCandidateGreeting(id, revision)));
+        } catch (OptimisticLockingFailureException stale) {
+            return ResponseEntity.status(409).body(Map.of("success", false, "message", "岗位、任务或材料已变化，请刷新核对"));
+        } catch (IllegalArgumentException unavailable) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "未补写，请检查 BOSS 的 AI 开关、模型、简历及岗位正文"));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
+    }
+
     @PostMapping("/candidates/{id}/insights")
     public ResponseEntity<Map<String, Object>> generateCandidateInsights(
             @PathVariable("id") Long id, @RequestBody(required = false) Map<String, Object> body) {
@@ -305,6 +320,20 @@ public class ResumeMatchController {
                     DeliverySelection.parse(body));
             return ResponseEntity.ok(Map.of("success", true, "status", "accepted", "data", result,
                     "message", "已受理剩余 " + result.get("accepted") + " 个岗位，未重试此前操作。"));
+        } catch (RuntimeException failure) {
+            return taskError(failure);
+        }
+    }
+
+    @PostMapping("/selected-batch/acknowledge")
+    public ResponseEntity<Map<String, Object>> acknowledgeBatch(@RequestBody Map<String, Object> body) {
+        if (!Boolean.TRUE.equals(body.get("reviewed"))) {
+            return ResponseEntity.badRequest().body(Map.of("success", false, "message", "请先核实本批待确认项"));
+        }
+        try {
+            int count = scheduledDeliveryService.acknowledgeDeferred(SelectedDeliveryQueue.Reference.parse(body));
+            return ResponseEntity.ok(Map.of("success", true, "reviewed", count,
+                    "message", "已核实 " + count + " 岗，保留已用额度和防重记录，未启动或重发。"));
         } catch (RuntimeException failure) {
             return taskError(failure);
         }

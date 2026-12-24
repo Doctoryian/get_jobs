@@ -16,16 +16,28 @@ const refusals = {
   QUALIFICATION: '资质不符 · 核对必要证书和任职资格',
 } as const
 
+const reviewReasons = {
+  ENTRY_UNVERIFIED: '已尝试沟通，未再发文字 · 查本人消息',
+  TEXT_UNVERIFIED: '已点击发送，文字未确认 · 查聊天记录',
+  IMAGE_UNVERIFIED: '已见文字，图片未确认 · 查简历图片',
+  PLATFORM_NO_IMAGE: '平台已代发，未补发图片 · 查会话和附件',
+  PLATFORM_IMAGE_UNVERIFIED: '平台已代发，图片上传未确认 · 查简历图片',
+} as const
+
 function stage(item: BatchItem, busy: boolean) {
   switch (item.state) {
     case 'WAITING': return '未开始'
     case 'CHECKING': return busy ? '正在核对' : '核对中断 · 未发起，不自动重试'
     case 'UNCERTAIN': return busy ? '正在操作' : '结果待核实 · 勿重复提交'
-    case 'TEXT_UNCERTAIN': return busy ? '文字已点击 · 核对后续结果' : '文字已点击 · 后续结果待核实'
+    case 'TEXT_UNCERTAIN': return item.reason.startsWith('PLATFORM_') ? '平台已代发 · 核对图片结果' :
+      busy ? '文字已点击 · 核对后续结果' : '文字已点击 · 后续结果待核实'
+    case 'DEFERRED': return reviewReasons[item.reason as keyof typeof reviewReasons]
     case 'REVIEWED': return '已人工核实 · 不重试'
-    case 'INITIATED': return item.reason === 'TEXT' ? '已点击文字发送 · 未确认收件' :
+    case 'INITIATED': return item.reason === 'PLATFORM_TEXT' ? '平台已代发 · 未重复发送文字' :
+      item.reason === 'TEXT' ? '已点击文字发送 · 未确认收件' :
       item.platform === 'liepin' || item.platform === 'boss' ? '已发起沟通 · 未确认收件' : '已点击申请 · 未确认收件'
-    case 'CONFIRMED': return item.reason === 'IMAGE' ? '已在本次会话确认图片' : '平台提示申请成功'
+    case 'CONFIRMED': return item.reason === 'PLATFORM_IMAGE' ? '平台已代发 · 已在本次会话确认图片' :
+      item.reason === 'IMAGE' ? '已在本次会话确认图片' : '平台提示申请成功'
     case 'PARTIAL': return '已看到本次文字 · 对方不接收图片简历'
     case 'SKIPPED': return item.reason === 'CLOSED' ? '已关闭' : item.reason === 'ALREADY' ? '已有操作' : '已按规则过滤'
     case 'REJECTED': return item.reason in refusals ? refusals[item.reason as keyof typeof refusals] : '平台明确拒绝'
@@ -42,25 +54,27 @@ function tally(items: BatchItem[]) {
   const waiting = count('WAITING')
   const skipped = count('REJECTED', 'SKIPPED')
   const initiated = count('INITIATED', 'PARTIAL', 'CONFIRMED')
-  const images = items.filter(item => item.state === 'CONFIRMED' && item.reason === 'IMAGE').length
+  const images = items.filter(item => item.state === 'CONFIRMED' && ['IMAGE', 'PLATFORM_IMAGE'].includes(item.reason)).length
+  const deferred = items.filter(item => item.state === 'DEFERRED')
   const applications = items.filter(item => item.state === 'CONFIRMED' && item.reason === 'APPLICATION').length
   const reviewed = count('REVIEWED')
   const pending = count('UNCERTAIN', 'TEXT_UNCERTAIN')
   const ended = count('ENDED')
   const checking = count('CHECKING')
-  return { waiting, skipped, initiated, images, applications, reviewed, pending, ended, checking }
+  return { waiting, skipped, initiated, images, applications, reviewed, pending, ended, checking, deferred }
 }
 
 // 平台配置和投递分析只显示相关岗位，不把批次进度混入历史收件统计。
 export function SelectedBatchLink({ platform, status }: { platform: Platform; status?: DeliveryStatus | null }) {
   const items = status?.selectedBatch?.items.filter(item => item.platform === platform)
   if (!items?.length) return null
-  const { waiting, skipped, initiated, pending, reviewed, ended, checking } = tally(items)
+  const { waiting, skipped, initiated, pending, reviewed, ended, checking, deferred } = tally(items)
   return <Link href="/candidates#selected-delivery" prefetch={false}
     className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/20 bg-primary/[.055] px-4 py-3 text-sm hover:border-primary/40">
     <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <strong className="text-primary">最近定向任务 · {SOURCES[platform]}</strong>
       <span>{[pending && (status?.busy ? '操作中' : '待核实'), checking && (status?.busy ? '核对中' : '核对中断'),
+        deferred.length && `集中核实 ${deferred.length}`,
         waiting && `未开始 ${waiting}`, initiated && `已发起 ${initiated}`, skipped && `已跳过 ${skipped}`,
         reviewed && `已核实 ${reviewed}`, ended && `已结束 ${ended}`].filter(Boolean).join(' · ')}</span>
     </span>
@@ -101,7 +115,7 @@ type Props = {
   disabled: boolean
   blockFor: (items: CandidateItem[]) => string
   onVerify: (continueAfter?: boolean) => Promise<DeliveryStatus | null | undefined>
-  onAction: (action: 'resume' | 'end', batch: SelectedBatch, chosen: CandidateItem[]) => Promise<void>
+  onAction: (action: 'resume' | 'end' | 'acknowledge', batch: SelectedBatch, chosen: CandidateItem[]) => Promise<void>
   refresh: () => void
 }
 
@@ -115,7 +129,7 @@ export default function SelectedDeliveryPanel({ batch, status, minimum, disabled
   const pendingAction = !busy && status.pendingDelivery?.batchId === batch.id ? status.pendingDelivery : null
   const held = !!pendingAction
   const current = batch.items.find(item => item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN')
-  const { waiting, skipped, initiated, images, applications, reviewed, ended, checking, pending } = tally(batch.items)
+  const { waiting, skipped, initiated, images, applications, reviewed, ended, checking, pending, deferred } = tally(batch.items)
   const unfinished = waiting + checking
   const inactive = disabled || busy || working || (!!status.pendingDelivery && !held)
   const canContinue = !inactive && waiting > 0
@@ -156,8 +170,9 @@ export default function SelectedDeliveryPanel({ batch, status, minimum, disabled
     }
   }
 
-  async function act(action: 'resume' | 'end', chosen: CandidateItem[] = []) {
-    if (inactive || !unfinished || held || locked.current) return
+  async function act(action: 'resume' | 'end' | 'acknowledge', chosen: CandidateItem[] = []) {
+    if (inactive || held || locked.current || (action === 'acknowledge' ? !deferred.length : !unfinished)) return
+    if (action === 'acknowledge' && !window.confirm(`已在原平台核实下面 ${deferred.length} 岗的聊天和附件记录？仅标记已核实，不重发、不续投，也不退还额度。`)) return
     if (action === 'resume' && (!canContinue || stale || !chosen.length || blockFor(chosen))) return
     if (action === 'end' && !window.confirm(`结束本批剩余 ${unfinished} 个岗位？不会删除岗位、撤回已发出的操作或退还额度。`)) return
     locked.current = true
@@ -199,12 +214,33 @@ export default function SelectedDeliveryPanel({ batch, status, minimum, disabled
       <strong className="flex items-start gap-1.5"><ShieldAlert size={17} className="mt-0.5 shrink-0" aria-hidden />
         结果待核实 · {SOURCES[current.platform]} · {label(current)}</strong>
       <p className="text-xs tabular-nums">本次操作 <time dateTime={pendingAction.startedAt}>{pendingAction.startedAt.replace('T', ' ')}</time></p>
-      <p>{current.state === 'TEXT_UNCERTAIN' ? '文字已点击，后续结果不明。请核对聊天记录；如开启发图，请另查图片。' :
+      <p>{current.reason.startsWith('PLATFORM_') ? '平台已代发招呼，后续结果不明。请核对本次会话和图片。' :
+        current.state === 'TEXT_UNCERTAIN' ? '文字已点击，后续结果不明。请核对聊天记录；如开启发图，请另查图片。' :
         current.platform === 'boss' ? '请到 BOSS 核对本人消息，包括平台可能自动发出的招呼。' :
           '请查看原平台的沟通或申请记录。'}已保留额度，本岗不会随本批续投。</p>
       <a className="underline underline-offset-2" href={`/candidates?candidateId=${current.candidateId}`}
         target="_blank" rel="noopener noreferrer">核对岗位 #{current.candidateId}</a>
     </div>}
+    {!!deferred.length && <section className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/[.06] p-3 text-sm" aria-label="批末核实清单">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <strong>集中核实 {deferred.length} 岗</strong>
+        {!busy && !held && <Button size="sm" variant="outline" disabled={inactive} onClick={() => void act('acknowledge')}>
+          我已核实这 {deferred.length} 岗
+        </Button>}
+      </div>
+      <p className="text-xs text-muted-foreground">{busy ? '不必逐岗确认，任务会继续处理其余岗位。' :
+        held ? '请先处理上方暂停项，再集中核实。' : '对照 BOSS 聊天记录一次核实即可。'}这些岗位保留额度，不会自动重发。</p>
+      <ol className="max-h-56 divide-y overflow-auto">
+        {deferred.map(item => <li key={item.candidateId} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-2 [overflow-wrap:anywhere]">
+          <a className="font-medium hover:underline" href={`/candidates?candidateId=${item.candidateId}`}
+            target="_blank" rel="noopener noreferrer">{label(item)}</a>
+          <span className="text-xs">{stage(item, busy)}</span>
+          <time className="text-xs tabular-nums text-muted-foreground" dateTime={item.attemptedAt ?? undefined}>
+            {item.attemptedAt?.replace('T', ' ')}
+          </time>
+        </li>)}
+      </ol>
+    </section>}
     {!busy && !!checking && <p className="text-sm text-muted-foreground">{checking} 岗在核对时中断，未发起，不随本批续投。如仍想投递，可结束本批后重新勾选。</p>}
     <details className="text-sm">
       <summary className="w-fit cursor-pointer rounded font-medium text-primary focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">查看逐岗结果与原因</summary>
@@ -228,7 +264,7 @@ export default function SelectedDeliveryPanel({ batch, status, minimum, disabled
           waiting ? '未开始的岗位会保留，重启不会自动续投。' : '结束本批不会删除候选记录。'}</p>
     </div>}
     {message && <p role="alert" className="text-sm text-destructive">{message}</p>}
-    {review && <DeliveryReviewDialog items={review.items} disabled={inactive || stale || held}
+    {review && <DeliveryReviewDialog items={review.items} minimum={minimum} disabled={inactive || stale || held}
       recovery={{ blocked: batch.items.filter(item => review.blockedIds.includes(item.candidateId)).map(label), blockFor }}
       onCancel={() => setReview(null)} onConfirm={chosen => void act('resume', chosen)} />}
   </section>

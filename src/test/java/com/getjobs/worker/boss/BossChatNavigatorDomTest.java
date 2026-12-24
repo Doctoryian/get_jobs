@@ -24,6 +24,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
@@ -113,17 +114,31 @@ class BossChatNavigatorDomTest {
             "stale-image,false,false", "failed,true,false", "history,true,false", "left-after-upload,true,false",
             "pending-text,false,false", "replaced-image,true,false", "post-text-refusal,false,false",
             "text-ok,false,false", "text-fail,false,false", "text-sending,false,false", "text-no-echo,false,false",
+            "text-challenge-no-echo,false,false", "text-irrelevant-challenge,false,false", "text-empty-status,false,false",
+            "text-limit-no-echo,false,false", "text-login-no-echo,false,false",
+            "text-flash-verify-no-echo,false,false", "text-flash-plain-no-echo,false,false",
+            "text-flash-sync-no-echo,false,false", "image-flash-sync,false,false", "text-flash-sync-plain-no-echo,false,false",
+            "text-flash-sync-status-no-echo,false,false", "text-flash-sync-child-no-echo,false,false",
+            "text-flash-sync-char-no-echo,false,false", "text-flash-login-contents-no-echo,false,false",
+            "image-flash-open,false,false", "image-flash-title,false,false", "text-flash-sync-title-no-echo,false,false",
+            "text-flash-route-no-echo,false,false",
+            "text-repeat-flash-limit-no-echo,false,false", "text-flash-unknown,false,false", "text-flash-contents-no-echo,false,false",
+            "text-last-sample,false,false", "text-repeat-last-sample,false,false",
+            "image-flash-before,false,false", "image-flash-after,true,false", "image-flash-unconfirmed,true,false",
             "text-late-fail,false,false", "text-unrelated-decline,false,false", "suppressed-fail,false,false",
             "attachment-declined,false,false", "text-draft,false,false", "text-preexisting,false,false",
             "text-switch-during-input,false,false", "text-switch-composer,false,false",
             "text-first-same,false,false", "text-first-different,false,false", "text-first-sending,false,false",
             "text-first-image,false,false", "text-first-permitted,false,false", "text-first-late,false,false",
+            "text-first-before-input,false,false", "text-first-before-input-risk,false,false",
+            "text-first-late-item,false,false", "text-first-late-replaced-list,false,false",
             "text-first-late-plain,false,false", "first-late-plain-image,false,false",
             "text-first-late-pulse,false,false", "text-first-late-pulse-dialog,false,false",
             "text-first-late-pulse-plain,false,false", "first-late-pulse-image,false,false",
             "first-late-pulse-auto,false,false", "text-late-pulse-incoming,false,false",
             "first-auto,false,false", "first-with-image,false,false", "text-incoming,false,false",
-            "text-repeat-authorized,false,false", "text-repeat-no-echo,false,false"})
+            "text-repeat-authorized,false,false", "text-repeat-no-echo,false,false",
+            "text-late-record,false,false", "text-late-send-button,false,false", "text-late-visible,false,false"})
     void attachmentNeverReopensChatOrUsesAnotherThread(String scenario, boolean uploaded, boolean confirmed,
                                                         @TempDir Path dir) throws Exception {
         String url = "https://www.zhipin.com/job_detail/fixture.html";
@@ -135,6 +150,12 @@ class BossChatNavigatorDomTest {
                 <script>
                   const scenario = '%s';
                   let record;
+                  if (scenario === 'text-empty-status' || /^text-flash-sync-(status|child|char)-/.test(scenario))
+                    document.body.insertAdjacentHTML('beforeend','<div role="status"></div>');
+                  if (scenario === 'image-flash-open')
+                    document.body.insertAdjacentHTML('beforeend','<dialog role="dialog">请在手机端核对</dialog>');
+                  if (scenario.endsWith('-sync-char-no-echo'))
+                    document.querySelector('[role=status]').append(document.createTextNode(''));
                   if (scenario.startsWith('text-repeat-')) document.querySelector('a').textContent = '继续沟通';
                   if (scenario === 'text-preexisting')
                     document.body.insertAdjacentHTML('beforeend','<textarea class="input-area">先前的会话</textarea>');
@@ -142,6 +163,20 @@ class BossChatNavigatorDomTest {
                     console.log('entry');
                     document.querySelector('#mount').innerHTML = '<textarea class="input-area"></textarea><div class="chat-record"></div>';
                     record = document.querySelector('.chat-record');
+                    if (scenario === 'text-late-record') {
+                      record.remove();
+                      setTimeout(() => document.querySelector('#mount').append(record), 650);
+                    }
+                    if (scenario === 'text-late-send-button') {
+                      const button = document.querySelector('.btn-send');
+                      button.remove();
+                      setTimeout(() => document.body.append(button), 650);
+                    }
+                    if (scenario === 'text-late-visible') {
+                      const button = document.querySelector('.btn-send');
+                      button.hidden = true;
+                      setTimeout(() => button.hidden = false, 650);
+                    }
                     if (['text-first-same', 'text-first-permitted', 'first-auto', 'first-with-image'].includes(scenario)) add('合成问候');
                     if (scenario === 'text-first-different') add('平台已发出的其他消息');
                     if (scenario === 'text-first-sending') record.innerHTML = '<div class="message-item item-myself sending"></div>';
@@ -153,6 +188,21 @@ class BossChatNavigatorDomTest {
                     }
                     if (scenario === 'text-incoming') record.innerHTML = '<li class="message-item">对方的消息</li>';
                     const input = document.querySelector('.input-area');
+                    if (scenario.startsWith('text-first-before-input')) {
+                      input.remove();
+                      add('输入框挂载前的本人消息');
+                      setTimeout(() => record.replaceChildren(), 200);
+                      if (scenario.endsWith('-risk')) setTimeout(() =>
+                        document.body.insertAdjacentHTML('beforeend','<div role="alert">请完成安全验证</div>'), 250);
+                      setTimeout(() => document.querySelector('#mount').append(input), 650);
+                    }
+                    if (scenario === 'text-first-late-item' || scenario === 'text-first-late-replaced-list') input.oninput = () => {
+                      if (scenario.endsWith('-list')) {
+                        record.replaceWith(record.cloneNode(false));
+                        record = document.querySelector('.chat-record');
+                      }
+                      add('输入期间出现本人消息');
+                    };
                     if (scenario === 'text-first-late') input.oninput = () => {
                       record.innerHTML = '<div class="message-item item-myself">输入期间平台出现本人消息</div>';
                     };
@@ -183,8 +233,73 @@ class BossChatNavigatorDomTest {
                     item.innerHTML = '<div class="message-content">' + content + '</div>';
                     if (atStart) record.prepend(item); else record.append(item);
                   }
+                  function flash(text, role, duration) {
+                    const layer = document.createElement('div');
+                    if (role) layer.setAttribute('role', role);
+                    if (scenario.endsWith('-contents-no-echo')) layer.style.display = 'contents';
+                    layer.textContent = text;
+                    document.body.append(layer);
+                    if (duration === 0) layer.remove();
+                    else if (duration) setTimeout(() => layer.remove(), duration);
+                    else queueMicrotask(() => layer.remove());
+                  }
                   function greet() {
                     console.log('text');
+                    if (scenario.endsWith('last-sample')) return;
+                    if (scenario === 'text-flash-verify-no-echo') flash('请完成安全验证', 'alert', 200);
+                    if (scenario === 'text-flash-sync-no-echo') flash('请完成验证', 'alert', 0);
+                    if (scenario === 'text-flash-sync-plain-no-echo') flash('请重新登录', '', 0);
+                    if (scenario === 'text-flash-login-contents-no-echo') flash('请重新登录', '', 150);
+                    if (scenario === 'text-flash-sync-status-no-echo' || scenario === 'text-flash-sync-child-no-echo') {
+                      const status = document.querySelector('[role=status]');
+                      status.innerHTML = scenario.includes('-child-') ? '<b>请确认</b>' : '请在手机端核对';
+                      status.replaceChildren();
+                    }
+                    if (scenario === 'text-flash-sync-char-no-echo') {
+                      const text = document.querySelector('[role=status]').firstChild;
+                      text.data = '请在手机端核对';
+                      text.data = '';
+                    }
+                    if (scenario === 'image-flash-open') {
+                      const popup = document.querySelector('dialog');
+                      setTimeout(() => popup.open = true, 60);
+                      setTimeout(() => popup.open = false, 200);
+                    }
+                    if (scenario === 'image-flash-title' || scenario === 'text-flash-sync-title-no-echo') {
+                      document.title = '安全验证';
+                      if (scenario === 'image-flash-title') setTimeout(() => document.title = '沟通', 150);
+                      else document.title = '沟通';
+                    }
+                    if (scenario === 'text-flash-route-no-echo') {
+                      const job = location.href;
+                      history.replaceState(null, '', '/verify.html');
+                      history.replaceState(null, '', job);
+                    }
+                    if (scenario === 'image-flash-sync') flash('请在手机端核对', 'dialog', 0);
+                    if (scenario === 'text-flash-plain-no-echo') flash('请重新登录', '', 150);
+                    if (scenario === 'text-repeat-flash-limit-no-echo') flash('今日沟通次数已达上限', 'status', 150);
+                    if (['text-flash-unknown','text-flash-contents-no-echo'].includes(scenario))
+                      flash('请查看新提示', 'dialog', 150);
+                    if (scenario === 'image-flash-before') flash('今日次数已用完', 'alert', 150);
+                    if (scenario === 'text-challenge-no-echo')
+                      document.body.insertAdjacentHTML('beforeend','<div>请完成安全验证</div>');
+                    if (scenario === 'text-limit-no-echo')
+                      document.body.insertAdjacentHTML('beforeend','<div>今日次数已用完</div>');
+                    if (scenario === 'text-login-no-echo')
+                      document.body.insertAdjacentHTML('beforeend','<div>请重新登录</div>');
+                    if (scenario === 'text-irrelevant-challenge') {
+                      document.title = '芯片安全验证工程师 - BOSS直聘';
+                      setTimeout(() => document.title = '沟通', 150);
+                      const template = document.createElement('div');
+                      template.innerHTML = '<span hidden role="alert">请完成安全验证</span>'
+                        + '<span class="job-sec-text">请重新登录</span><div style="display:none"><div class="toast">隐藏提示</div></div>';
+                      document.body.append(template);
+                      template.remove();
+                      record.insertAdjacentHTML('beforeend','<li class="message-item">请完成安全验证，请重新登录</li>');
+                      document.body.insertAdjacentHTML('beforeend','<div class="job-sec-text">操作太频繁，今日次数已用完</div>'
+                        + '<div role="alert" hidden>拖动滑块，今日沟通次数已达上限</div><input value="向右滑动完成验证">'
+                        + '<div>查看沟通次数上限 · 账号登录设置</div>');
+                    }
                     if (scenario === 'post-text-refusal')
                       document.body.insertAdjacentHTML('beforeend', '<div role="alert">工作经历与岗位不符，无法发起沟通</div>');
                     if (!scenario.endsWith('no-echo')) add(scenario === 'other-text' ? '其他消息' : document.querySelector('textarea').value);
@@ -197,6 +312,8 @@ class BossChatNavigatorDomTest {
                   }
                   function upload() {
                     console.log('image');
+                    if (scenario.startsWith('image-flash-')) flash('出现新提示', 'alert');
+                    if (scenario === 'image-flash-unconfirmed') return;
                     add('<span class="message-image"></span>', scenario === 'history');
                     if (scenario === 'failed') record.lastChild.classList.add('upload-fail');
                     if (scenario === 'left-after-upload') history.replaceState(null, '', '/job_detail/other.html');
@@ -248,7 +365,7 @@ class BossChatNavigatorDomTest {
         boolean textOnly = scenario.startsWith("text-");
         if ("suppressed-fail".equals(scenario))
             ReflectionTestUtils.setField(worker, "safetyGuard", DeliverySafetyGuard.fromPreset("recovery", 1));
-        if (textOnly || List.of("selected", "stale-image", "post-text-refusal", "suppressed-fail",
+        if (textOnly || scenario.startsWith("image-flash-") || List.of("selected", "stale-image", "post-text-refusal", "suppressed-fail",
                 "attachment-declined", "first-with-image", "first-late-plain-image", "first-late-pulse-image").contains(scenario)) {
             row.setSelectedBatchId("synthetic");
             var image = images.snapshot().orElseThrow();
@@ -287,6 +404,16 @@ class BossChatNavigatorDomTest {
             boolean existing = "text-preexisting".equals(scenario);
             boolean hasDraft = existing || "text-draft".equals(scenario);
             Page detail = page;
+            var samples = new AtomicInteger();
+            if (scenario.endsWith("last-sample")) {
+                // 按实际轮询次数注入，不使用容易受机器速度影响的毫秒定时器。
+                detail = mock(Page.class, org.mockito.AdditionalAnswers.delegatesTo(page));
+                doAnswer(call -> {
+                    if (!events.contains("text")) page.waitForTimeout(call.getArgument(0));
+                    else if (samples.incrementAndGet() == 5) page.evaluate("add(document.querySelector('textarea').value)");
+                    return null;
+                }).when(detail).waitForTimeout(anyDouble());
+            }
             if (hasDraft) {
                 // 导航器退出时会关闭详情页；在真正关闭前核对原内容，不在已销毁的页面上查询。
                 detail = mock(Page.class, org.mockito.AdditionalAnswers.delegatesTo(page));
@@ -313,10 +440,20 @@ class BossChatNavigatorDomTest {
                 verify(pool, never()).noteSelectedSignal(any(), any());
                 verify(pool, never()).finishDelivery(any());
                 verify(pool, never()).finishRefused(any(), any());
-                assertNotNull(worker.report("deliver", null).stopReason());
+                boolean isolated = List.of("text-first-same", "text-first-different", "text-first-sending",
+                        "text-first-image", "text-first-permitted", "text-first-late", "text-first-late-pulse",
+                        "text-first-before-input", "text-first-late-item", "first-with-image",
+                        "first-late-pulse-image").contains(scenario);
+                verify(pool, times(isolated ? 1 : 0)).deferDelivery("hold", Reason.ENTRY_UNVERIFIED, row);
+                assertEquals(!isolated, worker.report("deliver", null).stopReason() != null);
                 return;
             }
-            assertEquals(Boolean.TRUE, sent, "已经点击文字发送");
+            if (scenario.endsWith("last-sample")) assertEquals(5, samples.get());
+            boolean deferredText = scenario.endsWith("last-sample")
+                    || List.of("text-no-echo", "text-repeat-no-echo", "text-sending").contains(scenario);
+            assertEquals(!deferredText, sent, "待核实不计成已确认操作");
+            verify(pool, times(deferredText ? 1 : 0)).deferDelivery("hold", Reason.TEXT_UNVERIFIED, row);
+            if (scenario.contains("-flash-")) verify(pool, never()).deferDelivery(any(), any(), any());
             if (repeat) pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), eq("核对过的后续话术"), any()));
         }
         assertEquals(uploaded ? List.of("entry", "text", "image") : List.of("entry", "text"), events);
@@ -325,8 +462,9 @@ class BossChatNavigatorDomTest {
         verify(pool).markCandidateAction(row);
         verify(pool, never()).cancelBeforeClick(any());
         boolean declined = "attachment-declined".equals(scenario);
-        boolean safeToFinish = confirmed || declined || List.of("text-ok", "text-incoming", "text-repeat-authorized",
-                "text-late-pulse-incoming").contains(scenario);
+        boolean safeToFinish = confirmed || declined || List.of("text-ok", "text-irrelevant-challenge", "text-empty-status",
+                "text-incoming", "text-repeat-authorized",
+                "text-late-pulse-incoming", "text-late-record", "text-late-send-button", "text-late-visible").contains(scenario);
         verify(pool, times(safeToFinish ? 1 : 0)).finishDelivery("hold");
         if (row.getSelectedBatchId() != null) {
             verify(pool).noteSelectedSignal(row, Reason.TEXT);
@@ -335,14 +473,19 @@ class BossChatNavigatorDomTest {
             verify(pool, never()).finishRefused(any(), any());
         }
         assertEquals(confirmed ? 1 : 0, worker.report("deliver", null).imageConfirmed());
-        if (!safeToFinish) assertNotNull(worker.report("deliver", null).stopReason());
+        if (scenario.endsWith("last-sample") || List.of("text-no-echo", "text-repeat-no-echo", "text-sending").contains(scenario)) {
+            assertNull(worker.report("deliver", null).stopReason());
+        } else if (!safeToFinish) assertNotNull(worker.report("deliver", null).stopReason());
     }
 
     @ParameterizedTest
     @CsvSource({"inline,1,true", "linked,1,true", "unlinked,1,false", "wrong-header,1,false",
             "duplicate-links,1,false", "other-job,1,false", "two-inputs,1,false", "two-popups,1,false",
             "preexisting,0,false", "duplicate-entry,0,false", "history,0,false", "automatic-notice,1,true",
-            "repeat-old,1,false", "repeat-hash,1,false", "repeat-transition,1,true", "repeat-unlinked,1,false"})
+            "repeat-old,1,false", "repeat-hash,1,false", "repeat-transition,1,true", "repeat-unlinked,1,false",
+            "late-header,1,true", "late-wrong-header,1,false", "repeat-confirm,1,true",
+            "wrong-before-input,1,false", "duplicate-before-input,1,false", "wrong-url-first,1,false",
+            "repeat-confirm-limit,1,false", "repeat-confirm-sent,1,false", "repeat-confirm-unknown,1,false"})
     void selectedChatRequiresUniqueBindingBeforeTyping(String scenario, int expectedEntries, boolean accepted) {
         String url = "https://www.zhipin.com/job_detail/fixture.html";
         String html = """
@@ -360,8 +503,41 @@ class BossChatNavigatorDomTest {
                     attempts++;
                     if (scenario === 'two-popups') { window.open('about:blank'); window.open('about:blank'); }
                     if (scenario === 'other-job') history.replaceState(null,'','/job_detail/other.html');
-                    if (['linked','unlinked','duplicate-links'].includes(scenario)) history.replaceState(null,'','/web/geek/chat');
+                    if (['linked','unlinked','duplicate-links','late-header','late-wrong-header'].includes(scenario))
+                      history.replaceState(null,'','/web/geek/chat');
                     const link = '<div class="chat-header"><a href="/job_detail/fixture.html">本岗</a></div>';
+                    if (scenario === 'wrong-url-first') {
+                      history.replaceState(null, '', '/job_detail/other.html');
+                      setTimeout(() => {
+                        history.replaceState(null, '', '/web/geek/chat');
+                        add(link + input);
+                      }, 650);
+                      return;
+                    }
+                    if (scenario.endsWith('-before-input')) {
+                      history.replaceState(null,'','/web/geek/chat');
+                      add(scenario.startsWith('wrong') ? link.replace('fixture','other') : link + link);
+                      setTimeout(() => {
+                        document.querySelectorAll('.chat-header').forEach(node => node.remove());
+                        add(link + input);
+                      }, 650);
+                      return;
+                    }
+                    if (scenario.startsWith('late-')) setTimeout(() => add(scenario === 'late-header'
+                      ? link : link.replace('fixture','other')), 650);
+                    if (scenario.startsWith('repeat-confirm')) {
+                      const heading = scenario.endsWith('sent') ? '已向BOSS发送消息'
+                        : scenario.endsWith('unknown') ? '请阅读其他要求' : '已沟通过';
+                      add('<section role="dialog"><p>'+heading+'</p><button>留在此页</button><button id="confirm">继续沟通</button></section>');
+                      if (scenario.endsWith('limit')) add('<div class="toast">今日次数已用完</div>');
+                      document.querySelector('#confirm').onclick = () => {
+                        window.confirmed = true;
+                        document.querySelector('section').remove();
+                        history.replaceState(null, '', '/web/geek/chat');
+                        add(link + '<textarea id="bound" class="input-area"></textarea>');
+                      };
+                      return;
+                    }
                     if (scenario === 'repeat-hash') history.replaceState(null, '', '#unrelated');
                     if (scenario === 'repeat-unlinked') history.replaceState(null, '', '/web/geek/chat');
                     if (scenario === 'repeat-transition') setTimeout(() => {
@@ -389,22 +565,27 @@ class BossChatNavigatorDomTest {
         row.setPlatform("boss");
         row.setJobUrl(url);
         try (var navigator = new BossChatNavigator(page)) {
-            navigator.monitorSelection(row, DeliverySafetyGuard.fromPreset("balanced", 2));
+            var guard = DeliverySafetyGuard.fromPreset("balanced", 2);
+            navigator.monitorSelection(row, guard);
             boolean repeat = scenario.startsWith("repeat-");
             var chat = navigator.open(page.locator("a.btn-startchat:visible"), repeat, repeat, null, 1_500);
             assertEquals(accepted, chat != null);
+            if (scenario.endsWith("-before-input") || "wrong-url-first".equals(scenario)) assertTrue(guard.isTripped());
             if ("automatic-notice".equals(scenario)) {
                 assertTrue(chat.platformGreetingSent());
                 assertNull(chat.input(), "平台已代发，不能获得可再次输入的会话");
             }
             if (accepted && repeat) assertEquals("bound", chat.input().getAttribute("id"));
+            if (scenario.startsWith("repeat-confirm"))
+                assertEquals(accepted, page.evaluate("() => !!window.confirmed"));
             assertEquals(expectedEntries, page.evaluate("attempts"));
         }
     }
 
     @ParameterizedTest
     @CsvSource({"refused,true", "chat,false", "changed,false", "contradiction,false", "unknown,false", "verification,false",
-            "second-input,false", "wrong-action,false", "outgoing,false", "changed-button,false", "transient-chat,false"})
+            "second-input,false", "wrong-action,false", "outgoing,false", "changed-button,false", "transient-chat,false",
+            "refusal-flash,false"})
     void selectedEntryRequiresBoundVisibleAndUnambiguousNoSend(String scenario, boolean definitive) {
         String url = "https://www.zhipin.com/job_detail/fixture.html";
         String html = """
@@ -430,6 +611,13 @@ class BossChatNavigatorDomTest {
                     if (scenario === 'changed') history.replaceState(null,'','/job_detail/other.html');
                     if (scenario === 'contradiction') document.body.insertAdjacentHTML('beforeend','<div class="toast">投递成功</div>');
                     if (scenario === 'verification') document.body.insertAdjacentHTML('beforeend','<div class="toast">请完成安全验证</div>');
+                    if (scenario === 'refusal-flash') setTimeout(() => {
+                      const toast = document.createElement('div');
+                      toast.className = 'toast';
+                      toast.textContent = '请完成安全验证';
+                      document.body.append(toast);
+                      setTimeout(() => toast.remove(), 90);
+                    }, 80);
                   }
                 </script>
                 """.formatted(scenario);
@@ -733,11 +921,12 @@ class BossChatNavigatorDomTest {
         if (settled) assertNull(worker.report("deliver", null).stopReason());
     }
 
-    @Test void platformReceiptsSettleOneAtATimeAndContinueWithoutTypingOrSendingImages() {
-        var pool = mock(ResumeMatchService.class);
-        var worker = new Boss(mock(BossService.class), null, mock(BossResumeImageService.class));
+    private record BatchFixture(Boss worker, List<JobMatchCandidateEntity> rows) {}
+
+    private BatchFixture selectedBatch(ResumeMatchService pool, BossResumeImageService images, int count) {
+        var worker = new Boss(mock(BossService.class), null, images);
         ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
-        when(pool.createSafetyGuard(null)).thenReturn(new DeliverySafetyGuard(4, 4, 0, 0, 3));
+        when(pool.createSafetyGuard(null)).thenReturn(new DeliverySafetyGuard(count + 1, count + 1, 0, 0, 3));
         worker.setPage(page);
         var settings = new BossConfig();
         settings.setEnableAI(false);
@@ -745,7 +934,7 @@ class BossChatNavigatorDomTest {
         worker.setConfig(settings);
         worker.prepare();
         var rows = new ArrayList<JobMatchCandidateEntity>();
-        for (long i = 1; i <= 2; i++) {
+        for (long i = 1; i <= count; i++) {
             var row = new JobMatchCandidateEntity();
             row.setId(i);
             row.setJobUrl("https://www.zhipin.com/job_detail/test" + i + ".html");
@@ -754,7 +943,7 @@ class BossChatNavigatorDomTest {
             row.setDelivered(0);
             row.setSelectedBatchId("synthetic");
             row.setGreetingDraft("未发出的个人草稿");
-            row.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("f".repeat(64), "个人问候", null,
+            row.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("f".repeat(64), "个人问候" + i, null,
                     "resume.png", 3, "a".repeat(64), null));
             rows.add(row);
             when(pool.isSelectionCurrent(row)).thenReturn(true);
@@ -762,7 +951,95 @@ class BossChatNavigatorDomTest {
                     .thenReturn(new ResumeMatchService.DeliveryReservation("hold" + i, java.util.Map.of()));
             when(pool.markCandidateAction(row)).thenReturn(true);
         }
-        when(pool.findCandidatesByIds(List.of(1L, 2L))).thenReturn(rows);
+        when(pool.findCandidatesByIds(rows.stream().map(JobMatchCandidateEntity::getId).toList())).thenReturn(rows);
+        when(pool.isAttachmentCurrent(any())).thenReturn(true);
+        return new BatchFixture(worker, rows);
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void selectedBatchKeepsMovingUntilAnAccountGateAndSendsOnlyTheConfirmedMaterials(boolean flashAfterText) throws Exception {
+        var pool = mock(ResumeMatchService.class);
+        var images = mock(BossResumeImageService.class);
+        when(images.snapshot()).thenReturn(java.util.Optional.of(new BossResumeImageService.ImageSnapshot(
+                "resume.png", "image/png", new byte[]{1, 2, 3}, "a".repeat(64))));
+        var batch = selectedBatch(pool, images, 5);
+        var rows = batch.rows();
+        var deferred = new ArrayList<String>();
+        doAnswer(call -> deferred.add(call.getArgument(0) + ":" + call.getArgument(1)))
+                .when(pool).deferDelivery(anyString(), any(), any());
+        when(pool.selectionSettled(anyList())).thenAnswer(call -> {
+            var row = call.<List<JobMatchCandidateEntity>>getArgument(0).getFirst();
+            return deferred.stream().anyMatch(record -> record.startsWith("hold" + row.getId() + ":"));
+        });
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        context.route("**/*", route -> {
+            var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
+                    .map(JobMatchCandidateEntity::getId).findFirst();
+            if (id.isEmpty()) { route.abort(); return; }
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a><div id="mount"></div>
+                    <script>
+                    const id = %d, flashAfterText = %b;
+                    function enter() {
+                      console.log('entry:'+id);
+                      if (id === 4 && !flashAfterText) {
+                        document.body.insertAdjacentHTML('beforeend','<div role="alert">请完成安全验证</div>');
+                        return;
+                      }
+                      document.querySelector('#mount').innerHTML = '<textarea class="input-area"></textarea>'
+                        + '<div class="chat-record"></div><button class="btn-send" onclick="send()">发送</button>'
+                        + '<div aria-label="发送图片"><input type="file" onchange="upload()"></div>';
+                      if (id === 1) add('已存在的本人消息');
+                    }
+                    function add(value) {
+                      document.querySelector('.chat-record').insertAdjacentHTML('beforeend',
+                        '<li class="message-item item-myself"><div class="message-content">'+value+'</div></li>');
+                    }
+                    function send() {
+                      const value = document.querySelector('textarea').value;
+                      console.log('text:'+value);
+                      if (id === 4 && flashAfterText) {
+                        const gate = document.createElement('div');
+                        gate.setAttribute('role', 'alert');
+                        gate.textContent = '请完成安全验证';
+                        document.body.append(gate);
+                        setTimeout(() => gate.remove(), 200);
+                        return;
+                      }
+                      if (id !== 2) add(value);
+                    }
+                    function upload() { console.log('image:'+id); add('<img>'); }
+                    </script>
+                    """.formatted(id.get(), flashAfterText)));
+        });
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            pacer.when(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()))
+                    .thenAnswer(call -> { call.<Locator>getArgument(1).fill(call.getArgument(2)); return null; });
+            // 文字已点击时保留其操作记录，但只有第 3 岗可完成本次占位。
+            assertEquals(flashAfterText ? 2 : 1, batch.worker().deliverCandidates(rows));
+        }
+        assertEquals(List.of("hold1:ENTRY_UNVERIFIED", "hold2:TEXT_UNVERIFIED"), deferred);
+        var expected = new ArrayList<>(List.of("entry:1", "entry:2", "text:个人问候2", "entry:3", "text:个人问候3",
+                "image:3", "entry:4"));
+        if (flashAfterText) expected.add("text:个人问候4");
+        assertEquals(expected, events);
+        verify(pool).finishDelivery("hold3");
+        verify(pool, times(1)).finishDelivery(anyString());
+        verify(pool, never()).checkSelectedItem(rows.getLast());
+        verify(pool, never()).cancelBeforeClick(any());
+        assertNotNull(batch.worker().report("selected", null).stopReason());
+        assertEquals(1, batch.worker().report("selected", null).imageConfirmed());
+    }
+
+    @Test void unboundPlatformReceiptsAreKeptForReviewAndNeverCauseBlindImagesOrRepeatedText() {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
+        var worker = batch.worker();
+        var rows = batch.rows();
+        when(pool.selectionSettled(anyList())).thenReturn(true);
         var events = new ArrayList<String>();
         context.setOffline(true);
         context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
@@ -791,23 +1068,164 @@ class BossChatNavigatorDomTest {
                     """.formatted(quote(receipt))));
         });
         try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
-            assertEquals(2, worker.deliverCandidates(rows));
+            assertEquals(0, worker.deliverCandidates(rows), "未核实附件不报完整操作");
             pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()), never());
         }
         assertEquals(List.of("/job_detail/test1.html", "/job_detail/test2.html"), events);
         var order = inOrder(pool);
         for (var row : rows) {
             order.verify(pool).reserveDelivery("boss", List.of(row));
+            order.verify(pool).noteSelectedSignal(row, Reason.PLATFORM_TEXT);
             order.verify(pool).markCandidateAction(row);
-            order.verify(pool).finishDelivery("hold" + row.getId());
+            order.verify(pool).deferDelivery("hold" + row.getId(), Reason.PLATFORM_NO_IMAGE, row);
             assertNull(row.getGreetingDraft());
         }
-        verify(pool, never()).noteSelectedSignal(any(), any());
+        verify(pool, never()).finishDelivery(any());
+        verify(pool, never()).noteSelectedSignal(any(), eq(Reason.IMAGE));
         verify(pool, never()).cancelBeforeClick(any());
         var report = worker.report("selected", null);
-        assertEquals(2, report.initiated());
+        assertEquals(0, report.initiated());
         assertEquals(0, report.imageConfirmed());
         assertNull(report.stopReason());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"verified,true,true", "wrong-job,false,false", "two-threads,false,false", "different-text,false,false",
+            "risk,false,false", "changed-material,false,false", "existing-image,false,false",
+            "no-image-echo,true,false", "disabled,false,true", "declined,false,true", "declined-then-gone,false,true",
+            "no-view,false,false",
+            "lost-inline-job,false,false", "wrong-before-input,false,false", "duplicate-before-input,false,false",
+            "plain-challenge,false,false", "plain-limit,false,false", "plain-login,false,false",
+            "wrong-url-first,false,false", "flash-before-image,false,false", "flash-after-image,true,false"})
+    void platformGreetingOnlyAllowsAnImageInTheNewVerifiedConversation(String scenario, boolean upload,
+                                                                      boolean settled, @TempDir Path dir) throws Exception {
+        var events = new ArrayList<String>();
+        String url = "https://www.zhipin.com/job_detail/fixture.html";
+        context.setOffline(true);
+        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        context.route("**/*", route -> {
+            if (!url.equals(route.request().url())) { route.abort(); return; }
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                    <div id="mount"></div>
+                    <script>
+                    const scenario = '%s', mount=document.querySelector('#mount');
+                    function enter() {
+                      console.log('entry');
+                      mount.innerHTML = '<div class="greet-boss-dialog"><div class="greet-boss-container">'
+                        + '<div class="greet-boss-header"><h3>已向BOSS发送消息</h3></div>'
+                        + '<div class="greet-boss-body"><p class="greet-con">平台问候</p></div>'
+                        + '<div class="greet-boss-footer"><a class="default-btn cancel-btn">留在此页</a>'
+                        + '<a class="default-btn sure-btn" onclick="navigateChat()">继续沟通</a></div></div></div>';
+                    }
+                    function navigateChat() {
+                      console.log('view');
+                      if (scenario === 'no-view') return;
+                      if (scenario === 'wrong-url-first') {
+                        mount.replaceChildren();
+                        history.replaceState(null, '', '/job_detail/other.html');
+                        setTimeout(() => {
+                          history.replaceState(null, '', '/web/geek/chat');
+                          ready();
+                        }, 650);
+                        return;
+                      }
+                      if (scenario !== 'lost-inline-job') history.replaceState(null, '', '/web/geek/chat');
+                      if (scenario.endsWith('-before-input')) {
+                        const link = '<div class="chat-header"><a href="/job_detail/fixture.html">沟通岗位</a></div>';
+                        mount.innerHTML = scenario.startsWith('wrong') ? link.replace('fixture','other') : link + link;
+                        setTimeout(ready, 650);
+                      } else ready();
+                    }
+                    function ready() {
+                      const id = scenario === 'wrong-job' ? 'other' : 'fixture';
+                      mount.innerHTML = '<div class="chat-header"><a href="/job_detail/'+id+'.html">沟通岗位</a></div>'
+                        + '<textarea class="input-area"></textarea><div class="chat-record"></div>'
+                        + '<button class="btn-send" onclick="console.log(1)">发送</button>'
+                        + '<div aria-label="发送图片"><input type="file" onchange="upload()"></div>';
+                      add(scenario === 'different-text' ? '旧消息' : '平台问候');
+                      if (scenario === 'two-threads') mount.insertAdjacentHTML('beforeend','<div class="chat-record"></div>');
+                      if (scenario === 'risk') mount.insertAdjacentHTML('beforeend','<div role="alert">请完成安全验证</div>');
+                      if (scenario === 'plain-challenge') mount.insertAdjacentHTML('beforeend','<div>请完成安全验证</div>');
+                      if (scenario === 'plain-limit') mount.insertAdjacentHTML('beforeend','<div>今日沟通次数<span>已达上限</span></div>');
+                      if (scenario === 'plain-login') mount.insertAdjacentHTML('beforeend','<div>登录已失效</div>');
+                      if (scenario === 'flash-before-image') flash();
+                      if (scenario === 'existing-image') add('<img>');
+                      if (scenario.startsWith('declined'))
+                        mount.insertAdjacentHTML('beforeend','<div class="toast">对方拒收图片简历</div>');
+                      if (scenario === 'lost-inline-job') setTimeout(() => document.querySelector('.chat-header').remove(), 300);
+                    }
+                    function add(value) {
+                      document.querySelector('.chat-record').insertAdjacentHTML('beforeend',
+                        '<li class="message-item item-myself"><div class="message-content">'+value+'</div></li>');
+                    }
+                    function flash() {
+                      const alert = document.createElement('div');
+                      alert.className = 'toast';
+                      alert.textContent = '请完成安全验证';
+                      mount.append(alert);
+                      queueMicrotask(() => alert.remove());
+                    }
+                    function upload() {
+                      console.log('image');
+                      if (scenario === 'flash-after-image') flash();
+                      if (scenario !== 'no-image-echo') add('<img>');
+                    }
+                    </script>
+                    """.formatted(scenario)));
+        });
+        page.navigate(url);
+        var pool = mock(ResumeMatchService.class);
+        var images = spy(new BossResumeImageService());
+        var file = Files.write(dir.resolve("resume.png"), new byte[]{1, 2, 3});
+        doReturn(java.util.Optional.of(file)).when(images).getCurrentImagePath();
+        var image = images.snapshot().orElseThrow();
+        var worker = new Boss(mock(BossService.class), null, images);
+        ReflectionTestUtils.setField(worker, "resumeMatchService", pool);
+        var config = new BossConfig();
+        config.setSendImgResume(!"disabled".equals(scenario));
+        worker.setConfig(config);
+        var row = new JobMatchCandidateEntity();
+        row.setPlatform("boss");
+        row.setId(11L);
+        row.setJobUrl(url);
+        row.setDelivered(0);
+        row.setSelectedBatchId("synthetic");
+        row.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("a".repeat(64), "本地开场白", null,
+                config.getSendImgResume() ? image.name() : null, config.getSendImgResume() ? image.bytes().length : 0,
+                config.getSendImgResume() ? image.digest() : null, null));
+        when(pool.isSelectionCurrent(row)).thenReturn(true);
+        when(pool.isAttachmentCurrent(row)).thenReturn(!"changed-material".equals(scenario));
+        when(pool.reserveDelivery("boss", List.of(row))).thenReturn(new ResumeMatchService.DeliveryReservation("one", java.util.Map.of()));
+        when(pool.markCandidateAction(row)).thenReturn(true);
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            Page detail = page;
+            if ("declined-then-gone".equals(scenario)) {
+                // 已在唯一会话确认明确拒收，等候补图时提示消失也不能改成发送或整批暂停。
+                detail = mock(Page.class, org.mockito.AdditionalAnswers.delegatesTo(page));
+                doAnswer(call -> page.evaluate("document.querySelector('.toast').remove()"))
+                        .when(detail).waitForTimeout(450);
+            }
+            ReflectionTestUtils.invokeMethod(worker, "deliverOnDetailPage", "合成", new Job(), url, null, detail, row);
+            pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()), never());
+        }
+        assertEquals(1, java.util.Collections.frequency(events, "entry"));
+        assertFalse(events.contains("1"));
+        assertEquals(upload ? 1 : 0, java.util.Collections.frequency(events, "image"));
+        assertEquals(List.of("disabled", "changed-material").contains(scenario) ? 0 : 1, java.util.Collections.frequency(events, "view"));
+        verify(pool).noteSelectedSignal(row, Reason.PLATFORM_TEXT);
+        verify(pool, times(scenario.startsWith("declined") ? 1 : 0)).noteSelectedSignal(row, Reason.ATTACHMENT_DECLINED);
+        verify(pool, times(upload && settled ? 1 : 0)).noteSelectedSignal(row, Reason.PLATFORM_IMAGE);
+        verify(pool, times(settled ? 1 : 0)).finishDelivery("one");
+        verify(pool, never()).cancelBeforeClick(any());
+        if (scenario.startsWith("flash-")) verify(pool, never()).deferDelivery(any(), any(), any());
+        if ("no-view".equals(scenario)) {
+            verify(pool).deferDelivery("one", Reason.PLATFORM_NO_IMAGE, row);
+            assertNull(worker.report("selected", null).stopReason());
+        } else if ("no-image-echo".equals(scenario)) {
+            verify(pool).deferDelivery("one", Reason.PLATFORM_IMAGE_UNVERIFIED, row);
+            assertNull(worker.report("selected", null).stopReason());
+        } else if (!settled) assertNotNull(worker.report("selected", null).stopReason());
     }
 
     @Test void firstContactObservationStartsBeforeEntryClick() {
@@ -851,7 +1269,8 @@ class BossChatNavigatorDomTest {
     }
 
     @ParameterizedTest
-    @org.junit.jupiter.params.provider.ValueSource(strings = {"persistent", "origin-pulse", "popup-pulse"})
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"persistent", "origin-pulse", "popup-pulse",
+            "origin-verification", "popup-verification"})
     void lateUnstyledNoticeOnOriginalPageAlsoBlocksItsChatPopup(String kind) {
         String url = "https://www.zhipin.com/job_detail/fixture.html";
         context.setOffline(true);
@@ -875,10 +1294,18 @@ class BossChatNavigatorDomTest {
         try (var navigator = new BossChatNavigator(page)) {
             navigator.monitorSelection(row, guard);
             var chat = navigator.open(page.locator("#start"), false, true, null, 3_000);
-            assertNotNull(chat);
+            assertNotNull(chat, guard::getTrippedReason);
             assertNotSame(page, chat.page());
             assertFalse(navigator.pauseForOutgoing(chat.page(), false));
-            var surface = kind.equals("popup-pulse") ? chat.page() : page;
+            assertTrue(navigator.feedbackIntact(chat.page(), true));
+            var surface = kind.startsWith("popup-") ? chat.page() : page;
+            if (kind.endsWith("-verification")) {
+                surface.evaluate("document.body.insertAdjacentHTML('beforeend','<div role=alert>请完成安全验证</div>')");
+                surface.locator("[role=alert]").evaluate("el => el.remove()");
+                assertFalse(navigator.feedbackIntact(chat.page(), true));
+                assertTrue(guard.isTripped());
+                return;
+            }
             surface.evaluate("""
                     document.body.insertAdjacentHTML('beforeend',
                       '<div id="transient"><strong>已向BOSS发送消息</strong><span>留在此页</span><button>继续沟通</button></div>')

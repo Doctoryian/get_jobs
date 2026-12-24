@@ -10,6 +10,7 @@ import com.microsoft.playwright.Page;
 
 import java.util.List;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 /** 只读取当前页面的可见反馈层，绝不在 JD、聊天历史或推荐岗位正文上用关键词猜结果。 */
 public final class PlatformFeedback {
@@ -35,6 +36,11 @@ public final class PlatformFeedback {
     private static final Pattern MISMATCH = Pattern.compile("不符|不匹配|不一致|未满足|不满足|未达到");
     private static final Pattern STOP = Pattern.compile("登录|验证|安全|风险|异常|频繁|受限|冻结|封禁|超时|网络|系统繁忙|稍后再试|操作限制");
     private static final Pattern QUOTA = Pattern.compile("上限|次数|额度|限额|用完|已达限制|明天再来");
+    // 普通页面不能套用弹层的宽关键词：例如“查看沟通次数上限”不代表额度耗尽。
+    public static final List<String> BOSS_PAGE_PROMPTS = Stream.concat(DeliverySafetyGuard.BODY_RISK_PROMPTS.stream(),
+            Stream.of("请重新登录", "请先登录", "登录已失效", "登录已过期", "登录状态失效", "登录状态已失效",
+                    "登录状态已过期", "次数已用完", "次数已达上限", "次数已达到上限", "额度已用完", "额度已耗尽",
+                    "沟通已达上限", "沟通人数已达上限", "沟通名额已用完", "已达今日沟通上限")).toList();
 
     public enum Signal {
         CLEAR(null), UNKNOWN(null), RESTRICTED(null), LIMIT(null), GREET_NOTICE(null), GREET_SENT(null), CONTACT(null),
@@ -93,9 +99,73 @@ public final class PlatformFeedback {
         };
     }
 
+    /** 同一识别规则供即时核对与会话观察共用。只返回命中的固定提示，排除岗位、输入与聊天内容。 */
+    public static final String BOSS_PROMPT_READER = """
+                (markers, removed) => {
+                  const body = removed ? removed.node : document.body;
+                  if (!body) return null;
+                  const ignore = 'script,style,textarea,input,[contenteditable],.chat-input,.message-item,.message-content,'
+                    + '.chat-record,.chat-message .im-list,.greet-con,.job-sec-text,.job-detail,.job-desc,.job-recommend';
+                  const excluded = (el, node) => {
+                    if (!el || el.closest(ignore)) return true;
+                    if (!removed) {
+                      const style = getComputedStyle(el);
+                      if (style.visibility !== 'visible') return true;
+                      if (style.display !== 'contents') return !el.getClientRects().length;
+                      const range = document.createRange();
+                      range.selectNodeContents(node);
+                      return !range.getClientRects().length;
+                    }
+                    // 同一次 DOM 更新中插入又撤下的节点已没有布局信息，仍排除其隐藏模板及原容器。
+                    for (let p = el; p; p = p.parentElement) {
+                      if (p.hidden || p.matches('dialog:not([open])') || p.getAttribute('aria-hidden') === 'true' || p.style?.display === 'none'
+                          || p.style?.visibility === 'hidden') return true;
+                    }
+                    return false;
+                  };
+                  const inLayer = removed?.parent?.closest(removed.feedback);
+                  if (removed) {
+                    if (excluded(removed.parent)) return null;
+                    if (body.nodeType === Node.TEXT_NODE) {
+                      const text = (removed.previous ?? body.data).replace(/\\s/g, '');
+                      if (inLayer && text) return '未核实弹层';
+                      return markers.find(m => text.includes(m)) ?? null;
+                    }
+                    if (body.nodeType !== Node.ELEMENT_NODE || excluded(body)) return null;
+                    if (body.matches(removed.feedback) || [...body.querySelectorAll(removed.feedback)].some(el => !excluded(el)))
+                      return '未核实弹层';
+                  }
+                  const visible = (removed ? body.textContent : body.innerText).replace(/\\s/g, '');
+                  if (!inLayer && !markers.some(m => visible.includes(m))) return null;
+                  const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+                  let tail = '';
+                  while (walker.nextNode()) {
+                    const node = walker.currentNode, el = node.parentElement;
+                    if (excluded(el, node)) continue;
+                    const text = tail + node.data.replace(/\\s/g, '');
+                    if (inLayer && text) return '未核实弹层';
+                    const found = markers.find(m => text.includes(m));
+                    if (found) return found;
+                    tail = text.slice(-24);
+                  }
+                  return null;
+                }
+                """;
+
+    public static Signal bossPageRisk(Page page) {
+        if (DeliverySafetyGuard.detectPageRiskAnomaly("boss", page.url(), page.title(), null) != null)
+            return Signal.RESTRICTED;
+        Object prompt = page.evaluate(BOSS_PROMPT_READER, BOSS_PAGE_PROMPTS);
+        if (!(prompt instanceof String text)) return Signal.CLEAR;
+        return QUOTA.matcher(text).find() ? Signal.LIMIT : Signal.RESTRICTED;
+    }
+
     public static Signal inspect(Page page, String platform) {
         if (page.isClosed()) return Signal.UNKNOWN;
-        if (DeliverySafetyGuard.detectPageRiskAnomaly(platform, page.url(), page.title(), null) != null)
+        if ("boss".equals(platform)) {
+            Signal risk = bossPageRisk(page);
+            if (risk != Signal.CLEAR) return risk;
+        } else if (DeliverySafetyGuard.detectPageRiskAnomaly(platform, page.url(), page.title(), null) != null)
             return Signal.RESTRICTED;
         String elements = "boss".equals(platform) ? BOSS_FEEDBACK_ELEMENTS : FEEDBACK;
         List<String> texts = page.locator(":is(" + elements + "):visible").allInnerTexts();
@@ -106,7 +176,7 @@ public final class PlatformFeedback {
 
     /** 只认本次点击后插入的唯一反馈层。标准弹窗只核对标题和按钮，不把代发的聊天正文当作回执。 */
     public static boolean bossGreetingSent(Page page, JSHandle observation) {
-        if (page.isClosed() || DeliverySafetyGuard.detectPageRiskAnomaly("boss", page.url(), page.title(), null) != null)
+        if (page.isClosed() || bossPageRisk(page) != Signal.CLEAR)
             return false;
         var layers = page.locator(":is(" + BOSS_FEEDBACK_ELEMENTS + "):visible");
         // 同一次 DOM 快照核对归属和冲突，不回传代发正文，也不等已经消失的层再次出现。

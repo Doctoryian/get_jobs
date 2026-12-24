@@ -748,6 +748,127 @@ def check_closure(page, helpers, recorded, origin):
     assert helpers["state"](page) == fixture
 
 
+def check_bulk_review(page, helpers, origin, pictures):
+    """One opt-in fill, one batch confirmation, one separate review; never contact a live endpoint."""
+    button = helpers["button"]
+    jobs = [{
+        "id": i, "platform": "boss", "companyName": f"示例团队 {i}", "jobName": f"数据工程师 {i}",
+        "jdSummary": f"合成岗位 {i}，数据建模及交付", "score": [88, 100, 96][i - 1], "decision": "MATCH", "delivered": 0,
+        "jobUrl": f"https://www.zhipin.com/job_detail/{i}.html", "greetingDraft": "保留的个人开场白" if i == 1 else "",
+        "deliveryReview": {"message": "保留的个人开场白" if i == 1 else "默认问候", "revision": str(i) * 64,
+                           "imageName": "resume.png", "imageSize": 1234},
+    } for i in range(1, 4)]
+    calls, deliveries, reviews = [], [], []
+    started = "2026-12-24T10:01:02"
+    batch = {"id": "ca5ee071-6195-4e3a-83e4-aba38349ed1b", "version": 14, "startedAt": started, "items": [
+        {"candidateId": item["id"], "platform": "boss", "jobName": item["jobName"], "companyName": item["companyName"],
+         "state": "DEFERRED" if item["id"] < 3 else "CONFIRMED",
+         "reason": ["ENTRY_UNVERIFIED", "PLATFORM_NO_IMAGE", "PLATFORM_IMAGE"][item["id"] - 1],
+         "attemptedAt": started if item["id"] < 3 else None} for item in jobs]}
+    status = {"busy": False, "running": False, "dailyLimit": 10, "todayDeliveredCount": 0,
+              "deliverySlots": 10, "deliveryBlockedReason": None, "previewBlockedReason": None}
+
+    def reply(route):
+        path = urlsplit(route.request.url).path
+        if path == "/api/match/schedule":
+            return route.fulfill(json={"success": True, "data": status})
+        if path == "/api/match/candidates":
+            return route.fulfill(json={"success": True, "items": jobs, "minScore": 80, "page": 1, "total": 3, "size": 25})
+        if path.endswith("/greeting/fill"):
+            key = int(path.split("/")[-3])
+            assert key in (2, 3) and route.request.post_data_json == {"confirmed": True, "revision": str(key) * 64}
+            calls.append(key)
+            if calls == [2, 3]:
+                return route.fulfill(status=400, json={"success": False, "message": "模拟生成失败"})
+            item = jobs[key - 1]
+            item["greetingDraft"] = f"根据岗位 {key} 定制的项目经验"
+            item["deliveryReview"].update(message=item["greetingDraft"], revision=str(key + 3) * 64)
+            return route.fulfill(json={"success": True, "data": item})
+        if path == "/api/match/deliver-selected":
+            deliveries.append(route.request.post_data_json)
+            status.update(todayDeliveredCount=3, deliverySlots=7, selectedBatch=batch)
+            return route.fulfill(json={"success": True, "status": "accepted", "message": "模拟任务已受理"})
+        if path == "/api/match/selected-batch/acknowledge":
+            reviews.append(route.request.post_data_json)
+            assert reviews == [{"batchId": batch["id"], "version": 14, "reviewed": True}]
+            for row in batch["items"][:2]:
+                row["state"] = "REVIEWED"
+            batch["version"] += 1
+            return route.fulfill(json={"success": True, "reviewed": 2, "message": "已核实 2 岗"})
+        return route.fallback()
+
+    page.route(origin + "/api/**", reply)
+    page.set_viewport_size({"width": 1440, "height": 940})
+    page.goto(origin + "/candidates")
+    button(page, "全选本页达标待投", False).click()
+    deliver = button(page, "仅投递已选岗位", False)
+    deliver.click()
+    review = page.get_by_role("dialog", name="核对定向操作")
+    expect(review).to_contain_text("保留的个人开场白")
+    expect(review).to_contain_text("可能计费")
+    expect(review.get_by_role("checkbox", name="加入 AI 补稿", exact=False)).to_have_count(2)
+    if pictures:
+        page.screenshot(path=pictures / "bulk-before-fill.png")
+    review.get_by_role("checkbox", name="加入 AI 补稿 · 示例团队 2").uncheck()
+    expect(button(review, "按 JD 补齐并保存 1 条")).to_be_enabled()
+    review.get_by_role("checkbox", name="加入 AI 补稿 · 示例团队 3").uncheck()
+    expect(button(review, "按 JD 补齐并保存 0 条")).to_be_disabled()
+    expect(button(review, "确认启动", False)).to_be_enabled()
+    button(review, "返回列表").click()
+    if not page.locator("html").evaluate("el => el.classList.contains('dark')"):
+        button(page, "切换深色主题").click()
+    expect(page.locator("html")).to_have_class("dark")
+    deliver.click()
+    page.set_viewport_size({"width": 320, "height": 760})
+    helpers["assert_width"](page)
+    expect(button(review, "按 JD 补齐并保存 2 条")).to_be_visible()
+    expect(button(review, "确认启动", False)).to_be_in_viewport(ratio=1)
+    expect(button(review, "返回列表")).to_be_in_viewport(ratio=1)
+    if pictures:
+        page.screenshot(path=pictures / "bulk-before-fill-dark-mobile.png")
+    button(review, "返回列表").click()
+    page.set_viewport_size({"width": 1440, "height": 940})
+    button(page, "切换浅色主题").click()
+    expect(page.locator("html")).to_have_class("light")
+    deliver.click()
+    assert not calls and not deliveries
+    button(review, "按 JD 补齐并保存 2 条").click()
+    expect(review).to_contain_text("已保存 1 条")
+    expect(review).to_contain_text("根据岗位 2 定制的项目经验")
+    expect(button(review, "确认启动", False)).to_be_disabled()
+    assert calls == [2, 3] and not deliveries
+    button(review, "返回列表").click()
+    deliver.click()
+    button(review, "按 JD 补齐并保存 1 条").click()
+    expect(review).to_contain_text("根据岗位 3 定制的项目经验")
+    expect(button(review, "确认启动", False)).to_be_enabled()
+    assert calls == [2, 3, 3] and not deliveries
+    if pictures:
+        page.screenshot(path=pictures / "bulk-review.png")
+    page.set_viewport_size({"width": 390, "height": 844})
+    helpers["assert_width"](page)
+    button(review, "确认启动", False).click()
+    panel = page.get_by_role("region", name="最近定向任务")
+    expect(panel).to_contain_text("集中核实 2 岗")
+    expect(panel).to_contain_text("平台已代发")
+    expect(panel).to_contain_text("同会话已见图片 1")
+    expect(panel).to_contain_text("已跳过 0")
+    expect(panel).to_contain_text("10:01:02")
+    assert deliveries == [{"candidateIds": [1, 2, 3], "expectedGreetings": {
+        str(j["id"]): j["greetingDraft"] for j in jobs}, "expectedReviews": {"1": "1" * 64, "2": "5" * 64, "3": "6" * 64}}]
+    helpers["assert_width"](page)
+    if pictures:
+        panel.screenshot(path=pictures / "bulk-result-mobile.png")
+    ack = button(panel, "我已核实这 2 岗")
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    ack.click()
+    assert not reviews
+    page.once("dialog", lambda dialog: dialog.accept())
+    ack.click()
+    expect(panel).to_contain_text("已核实 2")
+    assert len(deliveries) == len(reviews) == 1
+
+
 def check_selected_queue(page, helpers, origin, pictures):
     """Recover only explicitly reviewed, never-started rows. Every external operation is a stub."""
     button = helpers["button"]
@@ -901,6 +1022,8 @@ def check_selected_queue(page, helpers, origin, pictures):
         expect(link).to_have_attribute("href", "/candidates#selected-delivery")
         expect(link).to_contain_text("未开始 2")
         expect(link).to_contain_text("已发起 1")
+        if path == "/liepin":
+            expect(button(page, "按规则重新找岗并投递")).to_be_disabled()
     link.click()
     expect(panel).to_be_visible()
     page.once("dialog", lambda d: d.dismiss())
@@ -1868,6 +1991,10 @@ def main():
             queue_page.on("pageerror", lambda error: errors.append(str(error)))
             check_selected_queue(queue_page, helpers, origin, args.screenshots)
             queue_page.close()
+            bulk = context.new_page()
+            bulk.on("pageerror", lambda error: errors.append(str(error)))
+            check_bulk_review(bulk, helpers, origin, args.screenshots)
+            bulk.close()
             care = context.new_page()
             care.on("pageerror", lambda error: errors.append(str(error)))
             check_preferences(care, helpers, origin, args.screenshots)
@@ -1884,6 +2011,7 @@ def main():
         server.server_close()
         thread.join()
     print("Selection: threshold change and unavailable policy, stale dialog, review payload and platform-only actions passed")
+    print("Bulk: explicit blank JD drafts, partial failure, one confirmed batch, separate deferred review and mobile width passed")
     print("Copilot: actual reply count, per-question drafts, stale results, missing score and partial STAR passed")
     print("Candidate pool: drafts, traces, skills, pagination, exports, filters, widths, daily total and sibling follow-up passed")
     print("Platform settings: focus, retry, poll cleanup, unsaved filters and BOSS keyboard selection passed")

@@ -1,8 +1,13 @@
+const deferredReasons = [
+  'ENTRY_UNVERIFIED', 'TEXT_UNVERIFIED', 'IMAGE_UNVERIFIED', 'PLATFORM_NO_IMAGE', 'PLATFORM_IMAGE_UNVERIFIED',
+] as const
+const bossSignals = ['TEXT', 'IMAGE', 'PLATFORM_TEXT', 'PLATFORM_IMAGE', 'ATTACHMENT_DECLINED'] as const
+const bossOnlyReasons: readonly string[] = [...bossSignals, ...deferredReasons]
 const reasonsByStage = {
   WAITING: ['NONE'], CHECKING: ['NONE'], UNCERTAIN: ['NONE', 'APPLICATION'],
-  TEXT_UNCERTAIN: ['TEXT', 'IMAGE', 'ATTACHMENT_DECLINED'],
-  REVIEWED: ['NONE', 'TEXT', 'IMAGE', 'ATTACHMENT_DECLINED', 'APPLICATION'],
-  INITIATED: ['NONE', 'TEXT'], CONFIRMED: ['IMAGE', 'APPLICATION'], PARTIAL: ['ATTACHMENT_DECLINED'],
+  TEXT_UNCERTAIN: bossSignals, DEFERRED: deferredReasons,
+  REVIEWED: ['NONE', ...bossSignals, ...deferredReasons, 'APPLICATION'],
+  INITIATED: ['NONE', 'TEXT', 'PLATFORM_TEXT'], CONFIRMED: ['IMAGE', 'PLATFORM_IMAGE', 'APPLICATION'], PARTIAL: ['ATTACHMENT_DECLINED'],
   SKIPPED: ['ALREADY', 'CLOSED', 'FILTERED'], REJECTED: ['EXPERIENCE', 'EDUCATION', 'QUALIFICATION'], ENDED: ['NONE'],
 } as const
 
@@ -13,6 +18,7 @@ export interface BatchItem {
   reason: (typeof reasonsByStage)[keyof typeof reasonsByStage][number]
   companyName?: string | null
   jobName?: string | null
+  attemptedAt?: string | null
 }
 
 export interface SelectedBatch {
@@ -56,8 +62,11 @@ function validBatch(batch: SelectedBatch | null | undefined, hold: DeliveryStatu
       [item.jobName, item.companyName].some(v => v != null && typeof v !== 'string') ||
       typeof item.state !== 'string' || !Object.hasOwn(reasonsByStage, item.state) ||
       !(reasonsByStage[item.state] as readonly string[]).includes(item.reason) ||
-      (['IMAGE', 'TEXT', 'ATTACHMENT_DECLINED'].includes(item.reason) && item.platform !== 'boss') ||
+      (bossOnlyReasons.includes(item.reason) && item.platform !== 'boss') ||
       (item.reason === 'APPLICATION' && !['51job', 'zhilian'].includes(item.platform))) return false
+    const isolated = (deferredReasons as readonly string[]).includes(item.reason)
+    if (isolated !== (item.attemptedAt != null) || (isolated && (typeof item.attemptedAt !== 'string' ||
+      !/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?$/.test(item.attemptedAt)))) return false
     ids.add(item.candidateId)
     if (item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN') {
       if (!hold || hold.batchId !== batch.id || hold.platform !== item.platform || !Array.isArray(hold.candidateIds) ||
@@ -98,13 +107,20 @@ export function isDeliveryStatus(data: unknown): data is DeliveryStatus {
 }
 
 // 0 只预览。详情预留是 BOSS 单独的限制，不影响其他平台。
-export function deliveryBlock(status?: DeliveryStatus | null, count = 1) {
+export function deliveryBlock(status?: DeliveryStatus | null, count = 1, scope: 'new' | 'resume' = 'new') {
   if (!status || typeof status.busy !== 'boolean') return '未能核实任务状态，请刷新后再操作'
   if (status.busy || status.running) return '已有任务在运行，请等待退出'
   if (status.previewBlockedReason) return status.previewBlockedReason
   if (count === 0) return ''
   if (status.pendingDelivery) return '上次操作结果待核实，请到候选岗位核对'
   if (status.deliveryBlockedReason) return status.deliveryBlockedReason
+  if (scope === 'new') {
+    const items = status.selectedBatch?.items
+    if (items?.some(item => item.state === 'WAITING' || item.state === 'CHECKING'))
+      return '请先到候选岗位的「最近定向任务」继续或结束余项，再启动新任务'
+    if (items?.some(item => item.state === 'DEFERRED'))
+      return '上批还有待核实岗位，请先在「最近定向任务」中集中核实'
+  }
   if (!Number.isSafeInteger(status.deliverySlots) || status.deliverySlots < 0) return '未能核实可用额度，请刷新'
   if (status.deliverySlots === 0) return '当前没有可用投递额度'
   return count > status.deliverySlots ? `本次最多可操作 ${status.deliverySlots} 个岗位，请减少勾选后重新核对` : ''

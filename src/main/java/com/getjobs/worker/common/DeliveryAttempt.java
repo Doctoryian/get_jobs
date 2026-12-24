@@ -14,10 +14,19 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
-/** 只有点击调用之前能确定没有外部影响。调用之后任何不确定性都必须保留占位。 */
+/** 只有点击前能退回额度。点击后保留占位，或将已区分的单岗疑点原子转入批末核实。 */
 @Slf4j
 public final class DeliveryAttempt {
     private DeliveryAttempt() {}
+
+    /** 仅限已绑定的 BOSS 勾选任务。null、异常、未知弹窗和接管信号不能走这条路径。 */
+    public static final class ForReview extends RuntimeException {
+        private final Reason reason;
+        public ForReview(Reason reason) {
+            super(reason.name(), null, false, false);
+            this.reason = reason;
+        }
+    }
 
     /** 猎聘、前程无忧、智联的单岗入口。无回执、反馈相互冲突或归属不明均保留占位。 */
     public static boolean clickSelected(ResumeMatchService pool, DeliverySafetyGuard guard, JobMatchCandidateEntity row,
@@ -122,6 +131,7 @@ public final class DeliveryAttempt {
 
         boolean attempted = false;
         boolean clicked = false;
+        boolean selectedBoss = "boss".equals(platform) && rows.size() == 1 && rows.getFirst().getSelectedBatchId() != null;
         try {
             if (!ready.getAsBoolean() || pool.takeoverBlock() != null || stopped.getAsBoolean()
                     || guard.isTripped() || Thread.currentThread().isInterrupted()) {
@@ -147,12 +157,31 @@ public final class DeliveryAttempt {
             clicked = true;
             boolean recorded = true;
             for (var row : rows) {
-                guard.recordDeliverySuccess();
+                if (selectedBoss) guard.recordDeliveryAttemptAt(System.currentTimeMillis());
+                else guard.recordDeliverySuccess();
                 if (!Integer.valueOf(1).equals(row.getDelivered()) && !pool.markCandidateAction(row)) recorded = false;
             }
             if (!recorded) throw new IllegalStateException("本机岗位记录未写入");
             afterRecord.accept(result);
-            if (!guard.isTripped()) pool.finishDelivery(reservation.id());
+            if (!guard.isTripped()) {
+                pool.finishDelivery(reservation.id());
+                if (selectedBoss) guard.confirmRecordedAttempt();
+            }
+        } catch (ForReview review) {
+            try {
+                if (!attempted || !selectedBoss || Thread.currentThread().isInterrupted()
+                        || stopped.getAsBoolean() || guard.isTripped() || pool.takeoverBlock() != null)
+                    throw new IllegalStateException("不允许结转本次操作");
+                pool.deferDelivery(reservation.id(), review.reason, rows.getFirst());
+                if (!clicked) guard.recordDeliveryAttemptAt(System.currentTimeMillis());
+                log.info("BOSS 本岗待集中核实（{}），已保留额度，不会重试", review.reason);
+            } catch (org.springframework.dao.OptimisticLockingFailureException changed) {
+                guard.tripForHumanTakeover(platform, "岗位、材料或本批记录已变化，保留占位，请核实后再继续", null);
+            } catch (RuntimeException unsafe) {
+                log.warn("单岗结转未完成：{}", unsafe.getClass().getSimpleName());
+                guard.tripForHumanTakeover(platform, "无法安全记录待核实岗位，保留占位，已暂停本批", null);
+            }
+            return false;
         } catch (RuntimeException failure) {
             log.warn("{} 操作中断：{}", platform, failure.getClass().getSimpleName());
             String reason = !attempted ? "无法核对岗位，未点击"

@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import java.util.ArrayDeque;
 import java.util.Collection;
 import java.util.Deque;
+import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
@@ -20,6 +21,8 @@ import java.util.function.Consumer;
  */
 @Slf4j
 public class DeliverySafetyGuard {
+    static final List<String> BODY_RISK_PROMPTS = List.of("访问过于频繁", "请完成安全验证", "向右滑动完成验证",
+            "拖动滑块", "请求过于频繁，请稍后再试", "操作太频繁");
 
     public enum Decision {
         ALLOW,
@@ -328,10 +331,19 @@ public class DeliverySafetyGuard {
     }
 
     public synchronized void recordDeliverySuccessAt(long nowMillis) {
+        recordDeliveryAttemptAt(nowMillis);
+        confirmRecordedAttempt();
+    }
+
+    synchronized void confirmRecordedAttempt() {
+        consecutiveErrors = 0;
+    }
+
+    /** 待核实也占用本轮及小时额度，但不算成功，不能清空连续异常。 */
+    synchronized void recordDeliveryAttemptAt(long nowMillis) {
         evictExpired(nowMillis);
         hourlyWindow.addLast(nowMillis);
         runDeliveries++;
-        consecutiveErrors = 0;
     }
 
     public synchronized boolean recordErrorAndCheckBreaker(String platform, String reason, NotificationService notificationService) {
@@ -383,8 +395,7 @@ public class DeliverySafetyGuard {
                 || (!isJobListingTitle && (t.contains("安全验证") || t.contains("人机验证") || t.contains("验证码")))) {
             return "页面触发安全验证或访问受限（标题：" + (title == null ? "" : title.trim()) + "），已暂停等待人工处理";
         }
-        if (b.contains("访问过于频繁") || b.contains("请完成安全验证") || b.contains("向右滑动完成验证")
-                || b.contains("拖动滑块") || b.contains("请求过于频繁，请稍后再试") || b.contains("操作太频繁")) {
+        if (BODY_RISK_PROMPTS.stream().anyMatch(b::contains)) {
             return "页面出现高频限流或验证提示，已暂停保护账号";
         }
         // 检查掉登录跳转（仅匹配明确登录页，避免正常列表页误报）

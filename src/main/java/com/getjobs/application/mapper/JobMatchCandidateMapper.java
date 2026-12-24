@@ -207,6 +207,18 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
     int saveGreeting(@Param("id") long id, @Param("draft") String draft,
                      @Param("expected") String expected, @Param("now") LocalDateTime now);
 
+    // 补空稿不能回写评分、选用的简历或诊断。等待模型时发生的重扫、编辑或操作一律拒绝覆盖。
+    @Update("""
+            UPDATE gj_job_match_candidate SET greeting_draft = #{draft}, updated_at = #{now}
+            WHERE id = #{before.id} AND platform = 'boss' AND delivered = 0 AND decision = 'MATCH'
+              AND COALESCE(greeting_draft, '') = '' AND updated_at IS #{before.updatedAt}
+              AND job_url IS #{before.jobUrl} AND posting_key IS #{before.postingKey}
+              AND job_name IS #{before.jobName} AND company_name IS #{before.companyName}
+              AND jd_summary IS #{before.jdSummary} AND resume_version_id IS #{before.resumeVersionId}
+            """)
+    int fillEmptyGreeting(@Param("before") JobMatchCandidateEntity before, @Param("draft") String draft,
+                          @Param("now") LocalDateTime now);
+
     // 生成诊断期间可能发生重扫、换简历或用户手改草稿，不能用旧对象整行回写。
     @Update("""
             UPDATE gj_job_match_candidate

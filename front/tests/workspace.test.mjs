@@ -102,6 +102,37 @@ test('缺失或矛盾的额度、待核实岗位及状态字段不能冒充可�
   }
 })
 
+test('批末核实与唯一在途占位独立校验，BOSS 代发、文字、图片阶段不能串台或伪装为已投', () => {
+  const startedAt = '2026-12-24T11:15:01'
+  const id = '00000000-0000-4000-8000-000000000001'
+  const item = { candidateId: 1, platform: 'boss', state: 'DEFERRED', reason: 'ENTRY_UNVERIFIED', attemptedAt: startedAt }
+  const status = { busy: false, running: false, dailyLimit: 10, todayDeliveredCount: 4, deliverySlots: 6,
+    deliveryBlockedReason: null, previewBlockedReason: null }
+  const check = (items, extra = {}) => isDeliveryStatus({ ...status, selectedBatch: { id, version: 5, startedAt, items }, ...extra })
+  const deferred = ['ENTRY_UNVERIFIED', 'TEXT_UNVERIFIED', 'IMAGE_UNVERIFIED', 'PLATFORM_NO_IMAGE', 'PLATFORM_IMAGE_UNVERIFIED']
+    .map((reason, index) => ({ ...item, reason, candidateId: index + 1 }))
+  assert.equal(check(deferred), true)
+  const waitingReview = { ...status, selectedBatch: { id, version: 5, startedAt, items: deferred } }
+  assert.match(deliveryBlock(waitingReview), /集中核实/)
+  assert.equal(deliveryBlock(waitingReview, 0), '')
+  const mixed = { ...status, selectedBatch: { ...waitingReview.selectedBatch, items: [
+    ...deferred, { candidateId: 8, platform: 'boss', state: 'WAITING', reason: 'NONE' },
+  ] } }
+  assert.match(deliveryBlock(mixed), /最近定向任务/)
+  assert.equal(deliveryBlock(mixed, 1, 'resume'), '')
+  assert.match(deliveryBlock({ ...mixed, deliverySlots: 0 }, 1, 'resume'), /额度/)
+  assert.equal(check(deferred.map(row => ({ ...row, state: 'REVIEWED' }))), true)
+  assert.equal(check([...deferred, { candidateId: 6, platform: 'boss', state: 'TEXT_UNCERTAIN', reason: 'PLATFORM_TEXT' }],
+    { deliverySlots: 0, pendingDelivery: { id: 'hold', batchId: id, platform: 'boss', startedAt, candidateIds: [6] } }), true)
+  assert.equal(check([{ candidateId: 1, platform: 'boss', state: 'CONFIRMED', reason: 'PLATFORM_IMAGE' }]), true)
+  for (const patch of [{ platform: 'liepin' }, { attemptedAt: null }, { attemptedAt: 343 }, { attemptedAt: 'bad' },
+    { state: 'WAITING' }, { reason: 'IMAGE' }, { state: 'CONFIRMED', reason: 'PLATFORM_IMAGE' }]) {
+    assert.equal(check([{ ...item, ...patch }]), false)
+  }
+  assert.equal(check([item], { deliverySlots: 0, pendingDelivery: { id: 'hold', batchId: id,
+    platform: 'boss', startedAt, candidateIds: [1] } }), false)
+})
+
 test('定向清单只允许同一批次、原平台、原顺序的未开始岗位进入确认', () => {
   const current = { id: '00000000-0000-4000-8000-000000000001', version: 5, startedAt: '2026-12-20T10:02',
     items: [1, 2, 3, 4].map(candidateId => ({ candidateId, platform: 'liepin', reason: 'NONE',

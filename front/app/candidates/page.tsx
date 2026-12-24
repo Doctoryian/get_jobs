@@ -434,8 +434,10 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   const batch = schedStatus?.selectedBatch
   const unfinished = batch?.items.filter(item => item.state === 'WAITING' || item.state === 'CHECKING')
   const hasWaiting = unfinished?.some(item => item.state === 'WAITING')
-  const batchNeedsAction = !!unfinished?.length || !!batch?.items.some(item => item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN')
-  const clearBlocked = unfinished?.some(item => platform === 'all' || item.platform === platform)
+  const needsReview = !!batch?.items.some(item => item.state === 'DEFERRED')
+  const batchNeedsAction = needsReview || !!unfinished?.length || !!batch?.items.some(item => item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN')
+  const clearBlocked = unfinished?.some(item => platform === 'all' || item.platform === platform) ||
+    (needsReview && (platform === 'all' || platform === 'boss'))
   const requestBlock = uncertain ? '上次请求结果不明，请先刷新岗位和额度并核实记录' :
     executing ? '已有任务在运行，请等待退出' : riskStatus?.activeAlert ? '请先处理人工接管提醒' : ''
   const sharedBlock = requestBlock || deliveryBlock(schedStatus)
@@ -490,18 +492,19 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
 
   const recoveryBlock = (items: CandidateItem[]) => {
     const bosses = items.filter(item => item.platform === 'boss').length
-    return requestBlock || deliveryBlock(schedStatus, items.length) ||
+    return requestBlock || deliveryBlock(schedStatus, items.length, 'resume') ||
       (items.some(item => greetingDrafts[item.id] || savingGreetingId === item.id || insightBusyId === item.id)
         ? '有未保存或正在生成的开场白，请返回处理后重新核对' : '') ||
       (bosses ? bossBlock(riskStatus) || bossDetailBlock(bosses, riskStatus) : '')
   }
 
-  const handleRecovery = async (action: 'resume' | 'end', source: SelectedBatch, chosen: CandidateItem[]) => {
+  const handleRecovery = async (action: 'resume' | 'end' | 'acknowledge', source: SelectedBatch, chosen: CandidateItem[]) => {
     if (!batch || pending || sending || executing || uncertain || batch.id !== source.id || batch.version !== source.version ||
       (action === 'resume' && (!chosen.length || recoveryBlock(chosen)))) return
     setQueueBusy(true)
-    const reply = await postTask(`${API_BASE}/api/match/selected-batch/${action}`, action === 'resume' ? '继续本批' : '结束本批', {
-      batchId: source.id, version: source.version, confirmed: true,
+    const title = { resume: '继续本批', end: '结束本批', acknowledge: '集中核实' }[action]
+    const reply = await postTask(`${API_BASE}/api/match/selected-batch/${action}`, title, {
+      batchId: source.id, version: source.version, ...(action === 'acknowledge' ? { reviewed: true } : { confirmed: true }),
       ...(action === 'resume' ? { sameAccount: true, ...deliveryRequest(chosen) } : {}),
     })
     setUncertain(reply.kind === 'unknown')
@@ -579,8 +582,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
   }
   const blockedDraft = selection.find(draftIssue)
   const bossBusy = bossStatus?.isRunning ? 'BOSS 正在运行，请等待任务结束' : ''
-  const sharedSelectionBlock = requestBlock || deliveryBlock(schedStatus, selectedDrafts.size) ||
-    (unfinished?.length ? '请先在上方「最近定向任务」处理余项或结束本批，再启动新清单' : '')
+  const sharedSelectionBlock = requestBlock || deliveryBlock(schedStatus, selectedDrafts.size)
   const bossCount = selection.filter(item => item.platform === 'boss').length
   const selectionBlock = selectedDrafts.size ? sharedSelectionBlock ||
     (bossCount ? bossBlock(riskStatus) || bossDetailBlock(bossCount, riskStatus) : '') : ''
@@ -767,7 +769,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     })
   }
 
-  const acceptSavedDraft = (updated: CandidateItem) => {
+  const acceptSavedDraft = (updated: CandidateItem, inReview = false) => {
     draftRevision.current++
     setCandidates(prev => prev.map(item => item.id === updated.id ? {
       ...item, ...updated, care: updated.care ?? item.care, radar: updated.radar ?? item.radar,
@@ -782,7 +784,8 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
     })
     clearEdit(updated.id)
     // 保存回执不含本次筛选、偏好排名和观察轮次，按当前条件重读。
-    if (updated.care) refreshCurrent()
+    if (inReview) setReviewing(prev => prev?.map(item => item.id === updated.id ? updated : item) ?? null)
+    else if (updated.care) refreshCurrent()
   }
 
   // 编辑时锁定首次看到的原稿，后台刷新列表不能把未保存的编辑变成基于新稿的覆盖操作。
@@ -936,11 +939,13 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
             : archived ? '已保存并归档，可在「已归档」恢复。' : '核实结果已保存，正在按最新条件刷新。')
           refreshCurrent()
         }} />}
-      {reviewing && <DeliveryReviewDialog items={reviewing} disabled={!canConfirm}
+      {reviewing && <DeliveryReviewDialog items={reviewing} minimum={minimum} disabled={!canConfirm} onFilled={item => acceptSavedDraft(item, true)}
         onCancel={() => setReviewing(null)} onConfirm={() => void handleBatchDeliver()} />}
       {/* 顶部标题与一键全平台队列操作 */}
       <PageHeader title="候选岗位" icon={<Layers />} workspaceSection="个人求职 / 候选总池与漏斗"
-        subtitle={<span id="queue-scope">{batchNeedsAction
+        subtitle={<span id="queue-scope">{needsReview && !hasWaiting && !pending
+          ? '上批有待核实岗位。对照聊天和图片记录集中核实，无需重新勾选或投递。'
+          : batchNeedsAction
           ? '最近定向任务还未结束。只续投原清单中未开始的岗位，新勾选不会并入本批。'
           : selectedDrafts.size
           ? `已选 ${selectedDrafts.size} 个岗位。只核对这批岗位，取消勾选后才能重新找岗。`
@@ -1072,7 +1077,7 @@ function CandidateList({ params }: { params: ReturnType<typeof useSearchParams> 
         </div>
         <Button type="button" size="sm" variant="outline" disabled={sending || uncertain} onClick={() => void acknowledge()}>我已逐项核实，解除暂停</Button>
       </div>}
-      {!loading && !pending && !uncertain && !schedStatus?.running && !bossBusy && sharedBlock &&
+      {!loading && !pending && !uncertain && !schedStatus?.running && !bossBusy && !batchNeedsAction && sharedBlock &&
         <p role="status" className="text-sm text-amber-800 dark:text-amber-300">投递暂停：{sharedBlock}</p>}
       {uncertain && <p role="alert" className="text-sm text-rose-700 dark:text-rose-300">上次请求结果不明。已暂停重复操作，请刷新并核实候选岗位与原平台记录。</p>}
       {bossBusy && <p role="status" className="text-sm text-primary">BOSS 任务进行中 · 每 5 秒刷新候选岗位和余量</p>}

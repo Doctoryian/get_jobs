@@ -34,17 +34,27 @@ public final class SelectedDeliveryQueue {
     }
 
     public enum State {
-        WAITING, CHECKING, UNCERTAIN, TEXT_UNCERTAIN, REVIEWED, INITIATED, CONFIRMED, PARTIAL, SKIPPED, REJECTED, ENDED;
+        WAITING, CHECKING, UNCERTAIN, TEXT_UNCERTAIN, DEFERRED, REVIEWED, INITIATED, CONFIRMED, PARTIAL, SKIPPED, REJECTED, ENDED;
 
         boolean pending() { return this == UNCERTAIN || this == TEXT_UNCERTAIN; }
         boolean unfinished() { return this == WAITING || this == CHECKING; }
-        boolean settled() { return this == INITIATED || this == CONFIRMED || this == PARTIAL || this == SKIPPED || this == REJECTED; }
+        boolean settled() { return this == INITIATED || this == CONFIRMED || this == PARTIAL || this == SKIPPED
+                || this == REJECTED || this == DEFERRED; }
     }
 
     public enum Reason {
-        NONE, EXPERIENCE, EDUCATION, QUALIFICATION, CLOSED, ALREADY, FILTERED, ATTACHMENT_DECLINED, IMAGE, TEXT, APPLICATION;
+        NONE, EXPERIENCE, EDUCATION, QUALIFICATION, CLOSED, ALREADY, FILTERED, ATTACHMENT_DECLINED, IMAGE, TEXT, APPLICATION,
+        PLATFORM_TEXT, PLATFORM_IMAGE, ENTRY_UNVERIFIED, TEXT_UNVERIFIED, IMAGE_UNVERIFIED, PLATFORM_NO_IMAGE, PLATFORM_IMAGE_UNVERIFIED;
 
         public boolean refusal() { return this == EXPERIENCE || this == EDUCATION || this == QUALIFICATION; }
+        boolean canDeferAfter(Reason previous) {
+            return switch (this) {
+                case ENTRY_UNVERIFIED -> previous == NONE;
+                case TEXT_UNVERIFIED, IMAGE_UNVERIFIED -> previous == TEXT;
+                case PLATFORM_NO_IMAGE, PLATFORM_IMAGE_UNVERIFIED -> previous == PLATFORM_TEXT;
+                default -> false;
+            };
+        }
     }
 
     private static String family(JobMatchCandidateEntity row) {
@@ -66,22 +76,32 @@ public final class SelectedDeliveryQueue {
         }
     }
 
-    record Entry(long candidateId, String platform, String revision, String family, State state, Reason reason) {
-        Entry change(State next, Reason why) { return new Entry(candidateId, platform, revision, family, next, why); }
+    record Entry(long candidateId, String platform, String revision, String family, State state, Reason reason,
+                 String attemptedAt) {
+        Entry change(State next, Reason why) { return new Entry(candidateId, platform, revision, family, next, why, attemptedAt); }
         boolean validState() {
+            if (attemptedAt != null) {
+                LocalDateTime.parse(attemptedAt);
+                return (state == State.DEFERRED || state == State.REVIEWED) && platform.equals("boss")
+                        && (reason.canDeferAfter(Reason.NONE) || reason.canDeferAfter(Reason.TEXT)
+                        || reason.canDeferAfter(Reason.PLATFORM_TEXT));
+            }
             return switch (state) {
+                case DEFERRED -> false;
                 case REJECTED -> reason.refusal();
                 case SKIPPED -> reason == Reason.ALREADY || reason == Reason.FILTERED || reason == Reason.CLOSED;
                 case TEXT_UNCERTAIN -> platform.equals("boss") && (reason == Reason.TEXT || reason == Reason.IMAGE
+                        || reason == Reason.PLATFORM_TEXT || reason == Reason.PLATFORM_IMAGE
                         || reason == Reason.ATTACHMENT_DECLINED);
                 case PARTIAL -> platform.equals("boss") && reason == Reason.ATTACHMENT_DECLINED;
                 case UNCERTAIN -> reason == Reason.NONE || reason == Reason.APPLICATION
                         && (platform.equals("51job") || platform.equals("zhilian"));
-                case CONFIRMED -> reason == Reason.IMAGE && platform.equals("boss")
+                case CONFIRMED -> (reason == Reason.IMAGE || reason == Reason.PLATFORM_IMAGE) && platform.equals("boss")
                         || reason == Reason.APPLICATION && (platform.equals("51job") || platform.equals("zhilian"));
-                case INITIATED -> reason == Reason.NONE || reason == Reason.TEXT && platform.equals("boss");
+                case INITIATED -> reason == Reason.NONE || (reason == Reason.TEXT || reason == Reason.PLATFORM_TEXT) && platform.equals("boss");
                 case REVIEWED -> reason == Reason.NONE
                         || platform.equals("boss") && (reason == Reason.TEXT || reason == Reason.IMAGE
+                        || reason == Reason.PLATFORM_TEXT || reason == Reason.PLATFORM_IMAGE
                         || reason == Reason.ATTACHMENT_DECLINED)
                         || reason == Reason.APPLICATION && (platform.equals("51job") || platform.equals("zhilian"));
                 default -> reason == Reason.NONE;
@@ -145,15 +165,17 @@ public final class SelectedDeliveryQueue {
 
         List<Entry> waiting() { return items.stream().filter(e -> e.state() == State.WAITING).toList(); }
         boolean unfinished() { return items.stream().anyMatch(e -> e.state().unfinished()); }
+        boolean needsReview() { return items.stream().anyMatch(e -> e.state() == State.DEFERRED); }
 
         boolean protects(Long candidateId) {
             return reviewedIds.contains(candidateId) || items.stream().anyMatch(e -> e.candidateId() == candidateId
                     && (e.state() == State.WAITING || e.state() == State.CHECKING || e.state().pending()
-                    || e.state() == State.REVIEWED || e.state() == State.REJECTED));
+                    || e.state() == State.DEFERRED || e.state() == State.REVIEWED || e.state() == State.REJECTED));
         }
     }
 
-    public record Item(long candidateId, String platform, State state, Reason reason, String jobName, String companyName) {}
+    public record Item(long candidateId, String platform, State state, Reason reason, String jobName, String companyName,
+                       String attemptedAt) {}
     public record View(String id, long version, String startedAt, List<Item> items) {}
     public record Reference(String batchId, long version) {
         public static Reference parse(Map<String, Object> body) {
@@ -217,12 +239,12 @@ public final class SelectedDeliveryQueue {
 
     void start(List<JobMatchCandidateEntity> rows) {
         Batch previous = load();
-        if (previous != null && (previous.unfinished() || previous.reservation() != null)) {
-            throw new OptimisticLockingFailureException("请先继续或结束未完成的定向任务");
+        if (previous != null && (previous.unfinished() || previous.reservation() != null || previous.needsReview())) {
+            throw new OptimisticLockingFailureException("请先核实待确认项、继续或结束未完成的定向任务");
         }
         var batch = new Batch(UUID.randomUUID().toString(), 1, LocalDateTime.now().withNano(0).toString(), null,
                 rows.stream().map(row -> new Entry(row.getId(), row.getPlatform(), row.getDeliveryReview().revision(),
-                        family(row), State.WAITING, Reason.NONE)).toList(),
+                        family(row), State.WAITING, Reason.NONE, null)).toList(),
                 previous == null ? List.of() : previous.hints().stream().filter(Hint::recent).toList(),
                 previous == null ? Set.of() : previous.reviewedIds());
         save(batch);
@@ -267,6 +289,26 @@ public final class SelectedDeliveryQueue {
         save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null, ended, batch.hints(), batch.reviewedIds()));
     }
 
+    /** 本人核实当前版本的清单后一次写入。绝不解除在途占位、恢复任务或标记成功。 */
+    int acknowledgeDeferred(Reference ref) {
+        var batch = load();
+        if (batch == null || !batch.id().equals(ref.batchId()) || batch.version() != ref.version()
+                || batch.reservation() != null || !batch.needsReview()) throw stale();
+        var protectedIds = new HashSet<>(batch.reviewedIds());
+        var changed = new ArrayList<Entry>();
+        int count = 0;
+        for (var item : batch.items()) {
+            if (item.state() == State.DEFERRED) {
+                protectedIds.add(item.candidateId());
+                item = item.change(State.REVIEWED, item.reason());
+                count++;
+            }
+            changed.add(item);
+        }
+        save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null, changed, batch.hints(), protectedIds));
+        return count;
+    }
+
     void retainReviewed(Batch batch, Set<Long> remaining) {
         if (!batch.reviewedIds().equals(remaining)) {
             if (batch.reservation() != null || !batch.reviewedIds().containsAll(remaining)) throw stale();
@@ -288,7 +330,7 @@ public final class SelectedDeliveryQueue {
         var row = rows.getFirst();
         if (row.getSelectedBatchId() == null) {
             Batch batch = load();
-            if (batch != null && (batch.unfinished() || batch.reservation() != null
+            if (batch != null && (batch.unfinished() || batch.reservation() != null || batch.needsReview()
                     || rows.stream().anyMatch(r -> batch.protects(r.getId()))))
                 throw stale();
             return;
@@ -309,9 +351,12 @@ public final class SelectedDeliveryQueue {
         save(batch.change(row.getId(), batch.reservation(), item -> {
             if (!item.matches(row) || !item.state().pending()) throw stale();
             if ("boss".equals(item.platform())) {
-                if (reason == Reason.TEXT && item.state() == State.UNCERTAIN
-                        || (reason == Reason.IMAGE || reason == Reason.ATTACHMENT_DECLINED)
-                        && item.reason() == Reason.TEXT) return item.change(State.TEXT_UNCERTAIN, reason);
+                if ((reason == Reason.TEXT || reason == Reason.PLATFORM_TEXT) && item.state() == State.UNCERTAIN
+                        || reason == Reason.PLATFORM_IMAGE && item.reason() == Reason.PLATFORM_TEXT
+                        || reason == Reason.IMAGE && item.reason() == Reason.TEXT
+                        || reason == Reason.ATTACHMENT_DECLINED
+                        && (item.reason() == Reason.TEXT || item.reason() == Reason.PLATFORM_TEXT))
+                    return item.change(State.TEXT_UNCERTAIN, reason);
             } else if (reason == Reason.APPLICATION && ("51job".equals(item.platform()) || "zhilian".equals(item.platform()))) {
                 return item.change(State.UNCERTAIN, reason);
             }
@@ -332,7 +377,12 @@ public final class SelectedDeliveryQueue {
             if ((result == State.WAITING || result == State.REJECTED)
                     && (item.state() != State.UNCERTAIN || item.reason() != Reason.NONE)) throw stale();
             if (result == State.REJECTED && !reason.refusal()) throw stale();
-            if (result == State.INITIATED && (item.reason() == Reason.APPLICATION || item.reason() == Reason.IMAGE))
+            if (result == State.DEFERRED) {
+                if (!"boss".equals(item.platform()) || !reason.canDeferAfter(item.reason())) throw stale();
+                return new Entry(item.candidateId(), item.platform(), item.revision(), item.family(), result, reason, pending.startedAt());
+            }
+            if (result == State.INITIATED && (item.reason() == Reason.APPLICATION || item.reason() == Reason.IMAGE
+                    || item.reason() == Reason.PLATFORM_IMAGE))
                 return item.change(State.CONFIRMED, item.reason());
             if (result == State.INITIATED && item.reason() == Reason.ATTACHMENT_DECLINED)
                 return item.change(State.PARTIAL, item.reason());
