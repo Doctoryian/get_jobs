@@ -87,7 +87,7 @@ public final class SelectedDeliveryQueue {
                         || reason.canDeferAfter(Reason.PLATFORM_TEXT));
             }
             return switch (state) {
-                case DEFERRED -> false;
+                case DEFERRED -> platform.equals("boss") && reason == Reason.ENTRY_UNVERIFIED;
                 case REJECTED -> reason.refusal();
                 case SKIPPED -> reason == Reason.ALREADY || reason == Reason.FILTERED || reason == Reason.CLOSED;
                 case TEXT_UNCERTAIN -> platform.equals("boss") && (reason == Reason.TEXT || reason == Reason.IMAGE
@@ -100,6 +100,7 @@ public final class SelectedDeliveryQueue {
                         || reason == Reason.APPLICATION && (platform.equals("51job") || platform.equals("zhilian"));
                 case INITIATED -> reason == Reason.NONE || (reason == Reason.TEXT || reason == Reason.PLATFORM_TEXT) && platform.equals("boss");
                 case REVIEWED -> reason == Reason.NONE
+                        || platform.equals("boss") && reason == Reason.ENTRY_UNVERIFIED
                         || platform.equals("boss") && (reason == Reason.TEXT || reason == Reason.IMAGE
                         || reason == Reason.PLATFORM_TEXT || reason == Reason.PLATFORM_IMAGE
                         || reason == Reason.ATTACHMENT_DECLINED)
@@ -324,6 +325,22 @@ public final class SelectedDeliveryQueue {
             if (!item.matches(row) || (item.state() != State.WAITING && item.state() != State.CHECKING)) throw stale();
             return item.change(next, reason);
         }));
+    }
+
+    boolean deferBeforeAttempt(JobMatchCandidateEntity row) {
+        if (row == null || row.getId() == null || row.getSelectedBatchId() == null) return false;
+        Batch batch = load();
+        if (batch == null || !batch.id().equals(row.getSelectedBatchId()) || batch.reservation() != null) return false;
+        Entry current = batch.items().stream().filter(item -> item.candidateId() == row.getId()).findFirst().orElse(null);
+        if (current == null || !current.matches(row) || !"boss".equals(current.platform())
+                || current.state() != State.CHECKING || current.reason() != Reason.NONE) return false;
+        save(batch.change(row.getId(), null, item -> {
+            if (!item.matches(row) || item.state() != State.CHECKING || item.reason() != Reason.NONE
+                    || !"boss".equals(item.platform())) throw stale();
+            return new Entry(item.candidateId(), item.platform(), item.revision(), item.family(),
+                    State.DEFERRED, Reason.ENTRY_UNVERIFIED, null);
+        }));
+        return true;
     }
 
     void reserve(List<JobMatchCandidateEntity> rows, String id, Map<String, String> after) {

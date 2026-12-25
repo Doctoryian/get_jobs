@@ -65,8 +65,11 @@ function validBatch(batch: SelectedBatch | null | undefined, hold: DeliveryStatu
       (bossOnlyReasons.includes(item.reason) && item.platform !== 'boss') ||
       (item.reason === 'APPLICATION' && !['51job', 'zhilian'].includes(item.platform))) return false
     const isolated = (deferredReasons as readonly string[]).includes(item.reason)
-    if (isolated !== (item.attemptedAt != null) || (isolated && (typeof item.attemptedAt !== 'string' ||
-      !/^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?$/.test(item.attemptedAt)))) return false
+    const preAttemptReview = item.reason === 'ENTRY_UNVERIFIED' &&
+      (item.state === 'DEFERRED' || item.state === 'REVIEWED') && item.attemptedAt == null
+    const validAttemptTime = typeof item.attemptedAt === 'string' &&
+      /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?$/.test(item.attemptedAt)
+    if (!preAttemptReview && (isolated !== (item.attemptedAt != null) || (isolated && !validAttemptTime))) return false
     ids.add(item.candidateId)
     if (item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN') {
       if (!hold || hold.batchId !== batch.id || hold.platform !== item.platform || !Array.isArray(hold.candidateIds) ||

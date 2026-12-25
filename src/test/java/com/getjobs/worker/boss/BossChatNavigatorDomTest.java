@@ -381,6 +381,9 @@ class BossChatNavigatorDomTest {
         if (repeat) when(pool.reserveRepeatChat(List.of(row)))
                 .thenReturn(new ResumeMatchService.DeliveryReservation("hold", java.util.Map.of()));
         when(pool.markCandidateAction(row)).thenReturn(true);
+        boolean deferredText = scenario.endsWith("last-sample")
+                || List.of("text-no-echo", "text-repeat-no-echo", "text-sending", "text-fail",
+                "text-late-fail", "suppressed-fail").contains(scenario);
         var waits = mockStatic(PlaywrightUtil.class);
         try (waits; var pacer = mockStatic(HumanBehaviorPacer.class)) {
             if ("replaced-image".equals(scenario)) {
@@ -442,15 +445,14 @@ class BossChatNavigatorDomTest {
                 verify(pool, never()).finishRefused(any(), any());
                 boolean isolated = List.of("text-first-same", "text-first-different", "text-first-sending",
                         "text-first-image", "text-first-permitted", "text-first-late", "text-first-late-pulse",
-                        "text-first-before-input", "text-first-late-item", "first-with-image",
+                        "text-first-before-input", "text-first-late-item", "first-with-image", "text-draft",
+                        "text-first-late-plain", "first-late-plain-image", "text-first-late-pulse-plain",
                         "first-late-pulse-image").contains(scenario);
                 verify(pool, times(isolated ? 1 : 0)).deferDelivery("hold", Reason.ENTRY_UNVERIFIED, row);
                 assertEquals(!isolated, worker.report("deliver", null).stopReason() != null);
                 return;
             }
             if (scenario.endsWith("last-sample")) assertEquals(5, samples.get());
-            boolean deferredText = scenario.endsWith("last-sample")
-                    || List.of("text-no-echo", "text-repeat-no-echo", "text-sending").contains(scenario);
             assertEquals(!deferredText, sent, "待核实不计成已确认操作");
             verify(pool, times(deferredText ? 1 : 0)).deferDelivery("hold", Reason.TEXT_UNVERIFIED, row);
             if (scenario.contains("-flash-")) verify(pool, never()).deferDelivery(any(), any(), any());
@@ -473,7 +475,7 @@ class BossChatNavigatorDomTest {
             verify(pool, never()).finishRefused(any(), any());
         }
         assertEquals(confirmed ? 1 : 0, worker.report("deliver", null).imageConfirmed());
-        if (scenario.endsWith("last-sample") || List.of("text-no-echo", "text-repeat-no-echo", "text-sending").contains(scenario)) {
+        if (deferredText) {
             assertNull(worker.report("deliver", null).stopReason());
         } else if (!safeToFinish) assertNotNull(worker.report("deliver", null).stopReason());
     }
@@ -482,6 +484,7 @@ class BossChatNavigatorDomTest {
     @CsvSource({"inline,1,true", "linked,1,true", "unlinked,1,false", "wrong-header,1,false",
             "duplicate-links,1,false", "other-job,1,false", "two-inputs,1,false", "two-popups,1,false",
             "preexisting,0,false", "duplicate-entry,0,false", "history,0,false", "automatic-notice,1,true",
+            "automatic-notice-staged,1,true",
             "repeat-old,1,false", "repeat-hash,1,false", "repeat-transition,1,true", "repeat-unlinked,1,false",
             "late-header,1,true", "late-wrong-header,1,false", "repeat-confirm,1,true",
             "wrong-before-input,1,false", "duplicate-before-input,1,false", "wrong-url-first,1,false",
@@ -549,6 +552,12 @@ class BossChatNavigatorDomTest {
                     if (scenario === 'duplicate-links') add(link+link);
                     if (scenario === 'wrong-header') add(link.replace('fixture','other'));
                     if (scenario === 'automatic-notice') add('<div role="alert">已向BOSS发送消息</div>');
+                    if (scenario === 'automatic-notice-staged') {
+                      add('<div id="receipt" role="status">已向BOSS发送消息</div>');
+                      setTimeout(() => document.querySelector('#receipt').insertAdjacentHTML('beforeend',
+                        '<span style="display:none">非反馈布局节点</span>'), 20);
+                      return;
+                    }
                     if (scenario === 'two-inputs') add(input);
                     add(input);
                   }
@@ -564,6 +573,7 @@ class BossChatNavigatorDomTest {
         var row = new JobMatchCandidateEntity();
         row.setPlatform("boss");
         row.setJobUrl(url);
+        if (scenario.startsWith("automatic-notice")) row.setSelectedBatchId("synthetic");
         try (var navigator = new BossChatNavigator(page)) {
             var guard = DeliverySafetyGuard.fromPreset("balanced", 2);
             navigator.monitorSelection(row, guard);
@@ -571,7 +581,7 @@ class BossChatNavigatorDomTest {
             var chat = navigator.open(page.locator("a.btn-startchat:visible"), repeat, repeat, null, 1_500);
             assertEquals(accepted, chat != null);
             if (scenario.endsWith("-before-input") || "wrong-url-first".equals(scenario)) assertTrue(guard.isTripped());
-            if ("automatic-notice".equals(scenario)) {
+            if (scenario.startsWith("automatic-notice")) {
                 assertTrue(chat.platformGreetingSent());
                 assertNull(chat.input(), "平台已代发，不能获得可再次输入的会话");
             }
@@ -1032,6 +1042,151 @@ class BossChatNavigatorDomTest {
         verify(pool, never()).cancelBeforeClick(any());
         assertNotNull(batch.worker().report("selected", null).stopReason());
         assertEquals(1, batch.worker().report("selected", null).imageConfirmed());
+    }
+
+    @Test void selectedBatchDefersAnUnconfirmedOwnMessageAndContinuesTheNext() {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
+        var rows = batch.rows();
+        rows.getLast().setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview(
+                "f".repeat(64), "个人问候2", null, null, 0, null, null));
+        when(pool.selectionSettled(anyList())).thenReturn(true);
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        context.route("**/*", route -> {
+            var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
+                    .map(JobMatchCandidateEntity::getId).findFirst();
+            if (id.isEmpty()) { route.abort(); return; }
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                    <script>
+                    const id = %d;
+                    function enter() {
+                      console.log('entry:'+id);
+                      if (id === 1) {
+                        document.body.insertAdjacentHTML('beforeend','<li class="message-item item-myself">平台发送状态不明</li>');
+                        return;
+                      }
+                      document.body.insertAdjacentHTML('beforeend','<textarea class="input-area"></textarea>'
+                        + '<div class="chat-record"></div><button class="btn-send" onclick="send()">发送</button>');
+                    }
+                    function send() {
+                      const input = document.querySelector('textarea');
+                      document.querySelector('.chat-record').insertAdjacentHTML('beforeend',
+                        '<li class="message-item item-myself"><div class="message-content">'+input.value+'</div></li>');
+                      console.log('text:'+input.value);
+                    }
+                    </script>
+                    """.formatted(id.get())));
+        });
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            pacer.when(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()))
+                    .thenAnswer(call -> { call.<Locator>getArgument(1).fill(call.getArgument(2)); return null; });
+            int delivered = batch.worker().deliverCandidates(rows);
+            assertEquals(1, delivered, batch.worker().report("selected", null).toString());
+        }
+        assertEquals(List.of("entry:1", "entry:2", "text:个人问候2"), events);
+        verify(pool).deferDelivery("hold1", Reason.ENTRY_UNVERIFIED, rows.getFirst());
+        verify(pool).finishDelivery("hold2");
+        verify(pool, never()).deferDelivery("hold2", Reason.ENTRY_UNVERIFIED, rows.getLast());
+        assertNull(batch.worker().report("selected", null).stopReason());
+    }
+
+    @Test void selectedBatchContinuesWhenAJobHasNoUsableChatEntryBeforeSending() throws Exception {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
+        var rows = batch.rows();
+        rows.getLast().setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview(
+                "f".repeat(64), "个人问候2", null, null, 0, null, null));
+        var settlementChecks = new java.util.concurrent.atomic.AtomicInteger();
+        when(pool.deferBeforeAttempt(rows.getFirst())).thenReturn(true);
+        when(pool.selectionSettled(anyList())).thenAnswer(call ->
+                settlementChecks.incrementAndGet() > 1);
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        context.route("**/*", route -> {
+            var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
+                    .map(JobMatchCandidateEntity::getId).findFirst();
+            if (id.isEmpty()) { route.abort(); return; }
+            String body = id.get() == 1L ? "<div class='job-sec-text'>岗位职责说明</div>" : """
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                    <script>
+                    function enter() {
+                      console.log('entry:2');
+                      document.body.insertAdjacentHTML('beforeend','<textarea class="input-area"></textarea>'
+                        + '<div class="chat-record"></div><button class="btn-send" onclick="send()">发送</button>');
+                    }
+                    function send() {
+                      const input = document.querySelector('textarea');
+                      console.log('text:'+input.value);
+                      document.querySelector('.chat-record').insertAdjacentHTML('beforeend',
+                        '<li class="message-item item-myself"><div class="message-content">'+input.value+'</div></li>');
+                    }
+                    </script>
+                    """;
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
+                    .setBody("<html><body>" + body + "</body></html>"));
+        });
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            pacer.when(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()))
+                    .thenAnswer(call -> { call.<Locator>getArgument(1).fill(call.getArgument(2)); return null; });
+            assertEquals(1, batch.worker().deliverCandidates(rows), batch.worker().report("selected", null).toString());
+        }
+        assertEquals(List.of("entry:2", "text:个人问候2"), events);
+        verify(pool, never()).reserveDelivery("boss", List.of(rows.getFirst()));
+        verify(pool).reserveDelivery("boss", List.of(rows.getLast()));
+        verify(pool).deferBeforeAttempt(rows.getFirst());
+        assertEquals(2, settlementChecks.get(), "先识别本岗未结算，再确认隔离后已结算");
+        assertNull(batch.worker().report("selected", null).stopReason());
+    }
+
+    @Test void selectedBatchWithoutImageDefersAnUnconfirmedTextAndContinuesTheNext() {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
+        var rows = batch.rows();
+        var settings = (BossConfig) ReflectionTestUtils.getField(batch.worker(), "config");
+        settings.setSendImgResume(false);
+        for (var row : rows) row.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview(
+                "f".repeat(64), "个人问候" + row.getId(), null, null, 0, null, null));
+        when(pool.selectionSettled(anyList())).thenReturn(true);
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        context.route("**/*", route -> {
+            var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
+                    .map(JobMatchCandidateEntity::getId).findFirst();
+            if (id.isEmpty()) { route.abort(); return; }
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                    <script>
+                    const id = %d;
+                    function enter() {
+                      console.log('entry:'+id);
+                      document.body.insertAdjacentHTML('beforeend','<textarea class="input-area"></textarea>'
+                        + '<div class="chat-record"></div><button class="btn-send" onclick="send()">发送</button>');
+                    }
+                    function send() {
+                      const input = document.querySelector('textarea');
+                      console.log('text:'+input.value);
+                      if (id === 1) document.querySelector('.chat-record').replaceWith(
+                        document.querySelector('.chat-record').cloneNode(false));
+                      if (id === 2) document.querySelector('.chat-record').insertAdjacentHTML('beforeend',
+                        '<li class="message-item item-myself"><div class="message-content">'+input.value+'</div></li>');
+                    }
+                    </script>
+                    """.formatted(id.get())));
+        });
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            pacer.when(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()))
+                    .thenAnswer(call -> { call.<Locator>getArgument(1).fill(call.getArgument(2)); return null; });
+            assertEquals(1, batch.worker().deliverCandidates(rows), batch.worker().report("selected", null).toString());
+        }
+        assertEquals(List.of("entry:1", "text:个人问候1", "entry:2", "text:个人问候2"), events);
+        verify(pool).deferDelivery("hold1", Reason.TEXT_UNVERIFIED, rows.getFirst());
+        verify(pool).finishDelivery("hold2");
+        assertNull(batch.worker().report("selected", null).stopReason());
     }
 
     @Test void unboundPlatformReceiptsAreKeptForReviewAndNeverCauseBlindImagesOrRepeatedText() {

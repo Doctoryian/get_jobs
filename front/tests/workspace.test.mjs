@@ -112,6 +112,9 @@ test('批末核实与唯一在途占位独立校验，BOSS 代发、文字、图
   const deferred = ['ENTRY_UNVERIFIED', 'TEXT_UNVERIFIED', 'IMAGE_UNVERIFIED', 'PLATFORM_NO_IMAGE', 'PLATFORM_IMAGE_UNVERIFIED']
     .map((reason, index) => ({ ...item, reason, candidateId: index + 1 }))
   assert.equal(check(deferred), true)
+  const preAttempt = { ...item, attemptedAt: null }
+  assert.equal(check([preAttempt]), true)
+  assert.equal(check([{ ...preAttempt, state: 'REVIEWED' }]), true)
   const waitingReview = { ...status, selectedBatch: { id, version: 5, startedAt, items: deferred } }
   assert.match(deliveryBlock(waitingReview), /集中核实/)
   assert.equal(deliveryBlock(waitingReview, 0), '')
@@ -125,10 +128,12 @@ test('批末核实与唯一在途占位独立校验，BOSS 代发、文字、图
   assert.equal(check([...deferred, { candidateId: 6, platform: 'boss', state: 'TEXT_UNCERTAIN', reason: 'PLATFORM_TEXT' }],
     { deliverySlots: 0, pendingDelivery: { id: 'hold', batchId: id, platform: 'boss', startedAt, candidateIds: [6] } }), true)
   assert.equal(check([{ candidateId: 1, platform: 'boss', state: 'CONFIRMED', reason: 'PLATFORM_IMAGE' }]), true)
-  for (const patch of [{ platform: 'liepin' }, { attemptedAt: null }, { attemptedAt: 343 }, { attemptedAt: 'bad' },
+  for (const patch of [{ platform: 'liepin' }, { attemptedAt: 343 }, { attemptedAt: 'bad' },
     { state: 'WAITING' }, { reason: 'IMAGE' }, { state: 'CONFIRMED', reason: 'PLATFORM_IMAGE' }]) {
     assert.equal(check([{ ...item, ...patch }]), false)
   }
+  assert.equal(check([{ ...preAttempt, reason: 'TEXT_UNVERIFIED' }]), false)
+  assert.equal(check([{ ...preAttempt, state: 'INITIATED' }]), false)
   assert.equal(check([item], { deliverySlots: 0, pendingDelivery: { id: 'hold', batchId: id,
     platform: 'boss', startedAt, candidateIds: [1] } }), false)
 })

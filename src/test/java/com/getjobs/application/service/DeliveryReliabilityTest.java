@@ -572,6 +572,50 @@ class DeliveryReliabilityTest {
         assertTrue(pool.protectedFromAutomaticDelivery(rows.get(3).getId()));
     }
 
+    @Test void preAttemptBossFailureIsIsolatedWithoutCreatingAChargedDeliveryAttempt() {
+        config.writeConfig(KEY_DAILY_LIMIT, "5");
+        var first = selectedBoss(91);
+        var second = selectedBoss(92);
+        pool.beginSelection(List.of(first, second));
+        pool.checkSelectedItem(first);
+        int slotsBefore = pool.deliverySlots();
+
+        assertTrue(pool.deferBeforeAttempt(first));
+        var deferred = pool.selectedBatch();
+        assertEquals("DEFERRED", deferred.items().getFirst().state().name());
+        assertEquals("ENTRY_UNVERIFIED", deferred.items().getFirst().reason().name());
+        assertNull(deferred.items().getFirst().attemptedAt());
+        assertEquals(1, pool.deferredBeforeAttemptCount(List.of(first, second)));
+        assertTrue(pool.selectionSettled(List.of(first)));
+        assertFalse(pool.selectionSettled(List.of(first, second)));
+        assertEquals(0, pool.getTodayDeliveredCount());
+        assertEquals(0, risk.getHourlyDeliveredCount());
+        assertEquals(slotsBefore, pool.deliverySlots());
+        assertNull(pool.pendingDelivery());
+
+        assertEquals(1, pool.acknowledgeDeferred(new SelectedDeliveryQueue.Reference(deferred.id(), deferred.version())));
+        var reviewed = pool.selectedBatch().items().getFirst();
+        assertEquals("REVIEWED", reviewed.state().name());
+        assertNull(reviewed.attemptedAt());
+        assertEquals(0, pool.deferredBeforeAttemptCount(List.of(first, second)));
+        assertTrue(pool.protectedFromAutomaticDelivery(first.getId()));
+        assertFalse(pool.deferBeforeAttempt(first));
+        assertEquals(0, pool.getTodayDeliveredCount());
+        assertEquals(slotsBefore, pool.deliverySlots());
+    }
+
+    @Test void preAttemptDeferralCannotClearAnExistingDeliveryReservation() {
+        var item = selectedBoss(93);
+        pool.beginSelection(List.of(item));
+        pool.checkSelectedItem(item);
+        var hold = pool.reserveDelivery("boss", List.of(item));
+
+        assertFalse(pool.deferBeforeAttempt(item));
+        assertEquals(hold.id(), pool.pendingDelivery().id());
+        assertEquals("UNCERTAIN", pool.selectedBatch().items().getFirst().state().name());
+        assertEquals(1, pool.getTodayDeliveredCount());
+    }
+
     @Test void preClickReadinessFailureRestoresQuotaAndSelectedQueue() {
         pool.beginSelection(List.of(row));
         pool.checkSelectedItem(row);

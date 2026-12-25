@@ -183,10 +183,15 @@ public final class PlatformFeedback {
         String conflict = STOP.pattern() + "|" + QUOTA.pattern() + "|" + MISMATCH.pattern() + "|失败|未发送";
         Object title = layers.evaluateAll("""
                 (layers, {flag, conflict}) => {
-                  if (layers.length !== 1 || flag.feedbackChanges !== 1
-                      || flag.root !== document.documentElement || !flag.root.isConnected) return null;
+                  if (!flag.clicked || flag.root !== document.documentElement || !flag.root.isConnected) return null;
+                  // BOSS may populate a pre-existing status node in several mutations, or remove its
+                  // explicit success toast before sampling. Trust only the exact post-click receipt.
+                  if (flag.selectedBatch && flag.platformGreeting && layers.length === 0) return '已向BOSS发送消息';
+                  if (layers.length !== 1 || flag.selectedBatch && !flag.platformGreeting
+                      || !flag.selectedBatch && (flag.feedbackChanges !== 1 || !flag.additions)) return null;
                   const layer = layers[0];
-                  if (!flag.additions?.some(node => node.contains(layer)) || layer.closest(
+                  if (flag.selectedBatch && flag.greetingNode !== layer || !flag.selectedBatch
+                      && !flag.additions.some(node => node.contains(layer)) || layer.closest(
                     'textarea,input,[contenteditable=true],.message-item,.message-content,.chat-record,.chat-message .im-list,.job-sec-text,.job-detail'))
                     return null;
                   if (new RegExp(conflict).test(layer.innerText.replace(/\\s/g, ''))) return null;

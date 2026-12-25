@@ -598,7 +598,11 @@ public class ScheduledDeliveryService {
                 if (run.permit.pauseReason() != null) notes.add(run.permit.pauseReason());
                 boolean settled = resumeMatchService.selectionSettled(batch);
                 int deferred = resumeMatchService.deferredCount(batch);
-                if (deferred > 0) notes.add(pName + "待集中核实 " + deferred + " 岗（保留额度，不自动重发）");
+                if (deferred > 0) {
+                    int beforeAttempt = resumeMatchService.deferredBeforeAttemptCount(batch);
+                    notes.add(pName + "待集中核实 " + deferred + " 岗（发送前未占投递额度 " + beforeAttempt
+                            + "；已占投递额度 " + (deferred - beforeAttempt) + "；不自动重发）");
+                }
                 int skipped = batch.size() - sent - deferred;
                 if (settled && skipped > 0) notes.add(pName + "明确跳过 " + skipped + " 岗");
                 if (run.permit.getAsBoolean() || !settled || (fresh && report.stopReason() != null)) {

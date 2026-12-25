@@ -31,7 +31,9 @@ function stage(item: BatchItem, busy: boolean) {
     case 'UNCERTAIN': return busy ? '正在操作' : '结果待核实 · 勿重复提交'
     case 'TEXT_UNCERTAIN': return item.reason.startsWith('PLATFORM_') ? '平台已代发 · 核对图片结果' :
       busy ? '文字已点击 · 核对后续结果' : '文字已点击 · 后续结果待核实'
-    case 'DEFERRED': return reviewReasons[item.reason as keyof typeof reviewReasons]
+    case 'DEFERRED': return item.reason === 'ENTRY_UNVERIFIED' && item.attemptedAt == null
+      ? '发送前未满足条件 · 未发送、不占投递额度'
+      : reviewReasons[item.reason as keyof typeof reviewReasons]
     case 'REVIEWED': return '已人工核实 · 不重试'
     case 'INITIATED': return item.reason === 'PLATFORM_TEXT' ? '平台已代发 · 未重复发送文字' :
       item.reason === 'TEXT' ? '已点击文字发送 · 未确认收件' :
@@ -130,6 +132,8 @@ export default function SelectedDeliveryPanel({ batch, status, minimum, disabled
   const held = !!pendingAction
   const current = batch.items.find(item => item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN')
   const { waiting, skipped, initiated, images, applications, reviewed, ended, checking, pending, deferred } = tally(batch.items)
+  const preAttemptDeferred = deferred.filter(item => item.reason === 'ENTRY_UNVERIFIED' && item.attemptedAt == null).length
+  const attemptedDeferred = deferred.length - preAttemptDeferred
   const unfinished = waiting + checking
   const inactive = disabled || busy || working || (!!status.pendingDelivery && !held)
   const canContinue = !inactive && waiting > 0
@@ -172,7 +176,7 @@ export default function SelectedDeliveryPanel({ batch, status, minimum, disabled
 
   async function act(action: 'resume' | 'end' | 'acknowledge', chosen: CandidateItem[] = []) {
     if (inactive || held || locked.current || (action === 'acknowledge' ? !deferred.length : !unfinished)) return
-    if (action === 'acknowledge' && !window.confirm(`已在原平台核实下面 ${deferred.length} 岗的聊天和附件记录？仅标记已核实，不重发、不续投，也不退还额度。`)) return
+    if (action === 'acknowledge' && !window.confirm(`已核对下面 ${deferred.length} 岗的执行情况？其中 ${preAttemptDeferred} 岗未进入发送步骤、${attemptedDeferred} 岗已开始操作或结果待核实。仅标记已核实，不自动重试；已占用投递额度不返还。`)) return
     if (action === 'resume' && (!canContinue || stale || !chosen.length || blockFor(chosen))) return
     if (action === 'end' && !window.confirm(`结束本批剩余 ${unfinished} 个岗位？不会删除岗位、撤回已发出的操作或退还额度。`)) return
     locked.current = true
@@ -229,7 +233,10 @@ export default function SelectedDeliveryPanel({ batch, status, minimum, disabled
         </Button>}
       </div>
       <p className="text-xs text-muted-foreground">{busy ? '不必逐岗确认，任务会继续处理其余岗位。' :
-        held ? '请先处理上方暂停项，再集中核实。' : '对照 BOSS 聊天记录一次核实即可。'}这些岗位保留额度，不会自动重发。</p>
+        held ? '请先处理上方暂停项，再集中核实。' : '一次核对下面各岗位的执行情况即可。'}
+        {preAttemptDeferred > 0 && ` ${preAttemptDeferred} 岗未进入发送步骤，未占投递额度。`}
+        {attemptedDeferred > 0 && ` ${attemptedDeferred} 岗已开始操作或结果不明，核实前保留投递额度。`}
+        {' '}均不会自动重发。</p>
       <ol className="max-h-56 divide-y overflow-auto">
         {deferred.map(item => <li key={item.candidateId} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-2 [overflow-wrap:anywhere]">
           <a className="font-medium hover:underline" href={`/candidates?candidateId=${item.candidateId}`}

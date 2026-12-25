@@ -350,7 +350,15 @@ public class Boss {
             } else if (item.getSelectedBatchId() != null && !limitReached && !safetyGuard.isTripped()
                     && !isStopRequested()) {
                 if (!resumeMatchService.selectionSettled(List.of(item))) {
-                    stopRun("当前岗位或页面结果不明确，已暂停本批，请核实");
+                    if (resumeMatchService.deferBeforeAttempt(item)
+                            && resumeMatchService.selectionSettled(List.of(item))) {
+                        if (progressCallback != null) {
+                            progressCallback.accept("当前岗位未进入发送步骤，已单岗待核实；继续处理其他岗位", i + 1, total);
+                        }
+                        safetyGuard.humanPacedWaitAndMaybeBreak(this::isStopRequested, this::emitStatus);
+                    } else {
+                        stopRun("当前岗位或页面结果不明确，已暂停本批，请核实");
+                    }
                 } else {
                     safetyGuard.humanPacedWaitAndMaybeBreak(this::isStopRequested, this::emitStatus);
                 }
@@ -1713,13 +1721,26 @@ public class Boss {
     private ChatTarget sendGreeting(BossChatNavigator navigator, Locator button, boolean repeat, boolean allowRepeat,
                                     JobMatchCandidateEntity candidate, String id, String message) {
         var chat = navigator.open(button, repeat, allowRepeat, this::chatBlocked, 20_000);
-        if (chat == null || chat.repeat() != repeat || chatBlocked()) return null;
+        if (chat == null || chat.repeat() != repeat) {
+            if (!chatBlocked() && candidate.getSelectedBatchId() != null && navigator.canDeferCurrentReview())
+                throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
+            return null;
+        }
+        if (chatBlocked()) return null;
         Page target = chat.page();
         String chatUrl = target.url();
         if (!ResumeMatchService.isAllowedPlatformJobUrl("boss", chatUrl)
-                || (chatUrl.contains("/job_detail/") && !DeliverySelection.matchesTarget(candidate, chatUrl))) return null;
+                || (chatUrl.contains("/job_detail/") && !DeliverySelection.matchesTarget(candidate, chatUrl))) {
+            if (candidate.getSelectedBatchId() != null && navigator.canDeferCurrentReview(target))
+                throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
+            return null;
+        }
         if (chat.platformGreetingSent()) {
-            if (!DeliverySelection.matchesTarget(candidate, chatUrl)) return null;
+            if (!DeliverySelection.matchesTarget(candidate, chatUrl)) {
+                if (candidate.getSelectedBatchId() != null && navigator.canDeferCurrentReview(target))
+                    throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
+                return null;
+            }
             // 本地草稿并未发出，不把它写成本次实际发送的内容。
             candidate.setGreetingDraft(null);
             if (candidate.getSelectedBatchId() != null) resumeMatchService.noteSelectedSignal(candidate, Reason.PLATFORM_TEXT);
@@ -1728,14 +1749,20 @@ public class Boss {
         }
         Locator input = chat.input();
         boolean selected = candidate.getSelectedBatchId() != null;
-        if (selected && !waitForThread(navigator, chat)) return null;
+        if (selected && !waitForThread(navigator, chat)) {
+            if (navigator.canDeferCurrentReview(target)) throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
+            return null;
+        }
         // 输入前固定同一文档、输入框与消息列表，不能把一份旧草稿或切换后的聊天当成本岗。
         JSHandle thread = selected || wantsAttachment(candidate) && !safetyGuard.shouldSuppressFirstImgResume()
                 ? captureChatThread(input, message) : null;
         var current = new ChatTarget(target, chatUrl, thread, selected ? navigator : null, false, false);
         if (selected && (!chatStillActive(current) || !sameComposer(chat, current)
                 || PlatformFeedback.inspect(target, "boss") != PlatformFeedback.Signal.CLEAR
-                || !Boolean.TRUE.equals(input.evaluate("el => !(el.value ?? el.innerText ?? '').trim()")))) return null;
+                || !Boolean.TRUE.equals(input.evaluate("el => !(el.value ?? el.innerText ?? '').trim()")))) {
+            if (navigator.canDeferCurrentReview(target)) throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
+            return null;
+        }
         if (navigator.pauseForOutgoing(target, repeat)) return null;
         com.getjobs.worker.common.HumanBehaviorPacer.typeGreetingNaturally(target, input, message, this::isStopRequested);
         if (isStopRequested()) return null;
@@ -1743,7 +1770,10 @@ public class Boss {
         if (selected) {
             for (int i = 0; i < 30; i++) {
                 int count = send.count();
-                if (count > 1) return null;
+                if (count > 1) {
+                    if (navigator.canDeferCurrentReview(target)) throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
+                    return null;
+                }
                 if (count == 1 && send.isVisible() && !send.isDisabled()) break;
                 if (!chatStillActive(current) || !sameComposer(chat, current)
                         || PlatformFeedback.inspect(target, "boss") != PlatformFeedback.Signal.CLEAR
@@ -1752,7 +1782,10 @@ public class Boss {
             }
         }
         // 非定向沿用原有的 Playwright 可操作性等待；批次须在当前会话核对窗口内就绪。
-        if (send.count() != 1 || send.isDisabled() || selected && !send.isVisible()) return null;
+        if (send.count() != 1 || send.isDisabled() || selected && !send.isVisible()) {
+            if (selected && navigator.canDeferCurrentReview(target)) throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
+            return null;
+        }
         Object actual = input.evaluate("el => typeof el.value === 'string' ? el.value : el.innerText");
         if (!(actual instanceof String text) || !message.replace("\r\n", "\n").equals(text.replace("\r\n", "\n"))
                 || (candidate.getDeliveryReview() != null && !resumeMatchService.isSelectionCurrent(candidate))
@@ -1808,8 +1841,11 @@ public class Boss {
         boolean suppressed = requested && safetyGuard.shouldSuppressFirstImgResume();
         if (!requested || suppressed) {
             if (suppressed) note("当前节奏暂不发图片简历");
-            if (selected && !target.platformGreetingSent() && !observedOwnText(target))
+            if (selected && !target.platformGreetingSent() && !observedOwnText(target)) {
+                if (target.selectedNavigator().canDeferCurrentReview(target.page()))
+                    throw new DeliveryAttempt.ForReview(Reason.TEXT_UNVERIFIED);
                 safetyGuard.tripForHumanTakeover("boss", "文字已点击，聊天记录未获确认，额度已保留，请在原平台核实", null);
+            }
             return;
         }
         if (target.platformGreetingSent()) {

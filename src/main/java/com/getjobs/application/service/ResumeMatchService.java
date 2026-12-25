@@ -535,6 +535,11 @@ public class ResumeMatchService {
         queue().checkpoint(row, SelectedDeliveryQueue.State.CHECKING, SelectedDeliveryQueue.Reason.NONE);
     }
 
+    /** 发送前置条件未满足时仅隔离当前岗位；未创建操作占位，也不消耗投递额度。 */
+    public synchronized boolean deferBeforeAttempt(JobMatchCandidateEntity row) {
+        return queue().deferBeforeAttempt(row);
+    }
+
     public synchronized void skipSelected(JobMatchCandidateEntity row, SelectedDeliveryQueue.Reason reason) {
         if (!reason.refusal() && reason != SelectedDeliveryQueue.Reason.ALREADY
                 && reason != SelectedDeliveryQueue.Reason.CLOSED && reason != SelectedDeliveryQueue.Reason.FILTERED)
@@ -561,6 +566,15 @@ public class ResumeMatchService {
         var batch = queue().load();
         if (batch == null) return 0;
         return (int) batch.items().stream().filter(item -> item.state() == SelectedDeliveryQueue.State.DEFERRED)
+                .filter(item -> rows.stream().anyMatch(r -> batch.id().equals(r.getSelectedBatchId()) && item.matches(r)))
+                .count();
+    }
+
+    synchronized int deferredBeforeAttemptCount(List<JobMatchCandidateEntity> rows) {
+        var batch = queue().load();
+        if (batch == null) return 0;
+        return (int) batch.items().stream()
+                .filter(item -> item.state() == SelectedDeliveryQueue.State.DEFERRED && item.attemptedAt() == null)
                 .filter(item -> rows.stream().anyMatch(r -> batch.id().equals(r.getSelectedBatchId()) && item.matches(r)))
                 .count();
     }
