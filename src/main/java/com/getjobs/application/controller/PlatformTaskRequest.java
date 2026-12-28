@@ -30,7 +30,10 @@ record PlatformTaskRequest(String platform, JobPlatformService worker, Playwrigh
     }
 
     ResponseEntity<Map<String, Object>> selected(Map<String, Object> body) {
-        return start(null, body == null ? Map.of() : body);
+        if (body == null || !Boolean.TRUE.equals(body.get("sameAccount"))) {
+            return rejected("account_unconfirmed", "请先核对原登录账号和本次岗位、材料");
+        }
+        return start(null, body);
     }
 
     private ResponseEntity<Map<String, Object>> start(Integer cap, Map<String, Object> selection) {

@@ -92,11 +92,11 @@ const Select = React.forwardRef<HTMLDivElement, SelectProps>(
         const option = panel?.querySelector<HTMLButtonElement>('button[aria-pressed="true"]') ?? panel?.querySelector('button')
         if (panel && option) {
           option.focus({ preventScroll: true })
-          const top = panel.getBoundingClientRect().top + panel.clientTop
-          const bottom = top + panel.clientHeight
-          const choice = option.getBoundingClientRect()
-          if (choice.top < top) panel.scrollTop -= top - choice.top
-          else if (choice.bottom > bottom) panel.scrollTop += choice.bottom - bottom
+          // 动画会缩放可视矩形，滚动距离则始终使用未缩放的布局坐标。
+          const top = option.offsetTop
+          const bottom = top + option.offsetHeight
+          if (top < panel.scrollTop) panel.scrollTop = top
+          else if (bottom > panel.scrollTop + panel.clientHeight) panel.scrollTop = bottom - panel.clientHeight
         }
       }
 

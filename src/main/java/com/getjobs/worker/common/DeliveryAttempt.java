@@ -19,6 +19,13 @@ import java.util.function.Supplier;
 public final class DeliveryAttempt {
     private DeliveryAttempt() {}
 
+    /** 仅由 BOSS 入口准备阶段抛出；一旦调用点击（包括超时）便不能再退还占位。 */
+    public static final class BeforeClick extends RuntimeException {
+        public BeforeClick(RuntimeException cause) {
+            super("沟通入口尚未点击", cause, false, false);
+        }
+    }
+
     /** 仅限已绑定的 BOSS 勾选任务。null、异常、未知弹窗和接管信号不能走这条路径。 */
     public static final class ForReview extends RuntimeException {
         private final Reason reason;
@@ -133,7 +140,14 @@ public final class DeliveryAttempt {
         boolean clicked = false;
         boolean selectedBoss = "boss".equals(platform) && rows.size() == 1 && rows.getFirst().getSelectedBatchId() != null;
         try {
-            if (!ready.getAsBoolean() || pool.takeoverBlock() != null || stopped.getAsBoolean()
+            boolean readyNow = ready.getAsBoolean();
+            // 受理后可能切换服务商。只有已绑定本人核对批次的岗位可在无密钥时继续。
+            String aiBlock = readyNow && rows.getFirst().getSelectedBatchId() == null ? pool.automaticAiBlock() : null;
+            if (aiBlock != null) {
+                guard.tripForHumanTakeover(platform, aiBlock, null);
+                return false;
+            }
+            if (!readyNow || pool.takeoverBlock() != null || stopped.getAsBoolean()
                     || guard.isTripped() || Thread.currentThread().isInterrupted()) {
                 guard.tripForHumanTakeover(platform, "岗位、勾选或任务状态已变化，未点击，请重新核对", null);
                 return false;
@@ -142,6 +156,13 @@ public final class DeliveryAttempt {
             T result;
             try {
                 result = action.get();
+            } catch (BeforeClick notStarted) {
+                if (!selectedBoss) throw notStarted;
+                attempted = false;
+                if (notStarted.getCause() != null)
+                    log.warn("沟通入口准备中断：{}", notStarted.getCause().getClass().getSimpleName());
+                guard.tripForHumanTakeover(platform, "沟通前状态已变化，未点击，请重新核对", null);
+                return false;
             } catch (PlatformFeedback.Refused refusal) {
                 if (rows.size() != 1 || rows.getFirst().getSelectedBatchId() == null
                         || stopped.getAsBoolean() || guard.isTripped() || Thread.currentThread().isInterrupted())

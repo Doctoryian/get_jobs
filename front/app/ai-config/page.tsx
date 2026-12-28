@@ -288,6 +288,11 @@ export default function AiConfigPage() {
         title="AI 与通知"
         subtitle={DESKTOP_WORKSPACE ? '管理 AI 模型、生成策略和消息提醒。' : '各项服务独立配置。切换分区会保留本页输入，不会自动保存。'}
       />
+      <p role="note" className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm leading-6">
+        <strong>本机隐私：</strong>AI 服务商密钥和通知凭证（如 Webhook）以明文保存在本机数据库中。
+        {DESKTOP_WORKSPACE ? '删除便携版程序目录不会清除这些资料。' : '平台登录 Cookie 也以明文保存。卸载不会清除这些资料。'}
+        请勿分享数据库或其备份。
+      </p>
       <Suspense fallback={<p role="status">正在打开设置…</p>}>
         <SettingsTabs />
       </Suspense>

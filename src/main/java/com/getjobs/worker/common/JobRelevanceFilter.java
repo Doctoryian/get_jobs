@@ -294,10 +294,14 @@ public final class JobRelevanceFilter {
             boolean needGreeting
     ) {
         int threshold = clampScore(minScore, 40, 95);
-        if (aiService == null) {
-            return ScoreResult.unresolved("SCORE_FAILED", "AI 服务不可用，尚未评分");
-        }
         try {
+            var key = aiService == null ? AiService.ScoringKey.MISSING : aiService.scoringKey();
+            if (key == AiService.ScoringKey.MISSING) {
+                return ScoreResult.unresolved("NO_AI", "未接入 AI，请本人核对岗位和材料");
+            }
+            if (key != AiService.ScoringKey.PRESENT) {
+                return ScoreResult.unresolved("SCORE_FAILED", "AI 服务商或密钥配置异常，请修复后重新评分");
+            }
             String effectiveResume = resumeText;
             if (effectiveResume == null || effectiveResume.isBlank()) {
                 AiEntity aiConfig = aiService.getAiConfig();

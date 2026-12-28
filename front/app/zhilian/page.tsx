@@ -12,6 +12,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/zhilian/analysis/AnalysisContent'
 import PageHeader from '@/app/components/PageHeader'
 import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
+import { usePlatformDeliveryStatus } from '@/app/components/usePlatformDeliveryStatus'
 import { API_BASE } from '@/lib/api'
 
 interface ZhilianConfig {
@@ -40,8 +41,7 @@ function parseKeywordsFromDb(raw?: string): string {
 
 export default function ZhilianPage() {
   const [isLoggedIn, setIsLoggedIn] = useState(false)
-  const [isDelivering, setIsDelivering] = useState(false)
-  const [lastSummary, setLastSummary] = useState('')
+  const { isDelivering, lastSummary, statusRead, stop, syncDeliveryStatus } = usePlatformDeliveryStatus('zhilian')
   const [checkingLogin, setCheckingLogin] = useState(true)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
@@ -132,35 +132,9 @@ export default function ZhilianPage() {
     }
   }, [])
 
-  const syncDeliveryStatus = useCallback(async () => {
-    try {
-      const response = await fetch(`${API_BASE}/api/zhilian/status`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const data = await response.json()
-      if (typeof data?.isRunning === 'boolean') {
-        setIsDelivering(data.isRunning)
-        setLastSummary(typeof data.lastSummary === 'string' ? data.lastSummary : '')
-      }
-    } catch (error) {
-      console.warn('[智联] 投递状态刷新失败，保留上次状态', error)
-    }
-  }, [])
-
   useEffect(() => {
     void fetchAllData()
-    void syncDeliveryStatus()
-    const onFocus = () => { void syncDeliveryStatus() }
-    window.addEventListener('focus', onFocus)
-    return () => window.removeEventListener('focus', onFocus)
-  }, [fetchAllData, syncDeliveryStatus])
-
-  useEffect(() => {
-    if (!isDelivering) return
-    const timer = window.setInterval(() => {
-      void syncDeliveryStatus()
-    }, 4000)
-    return () => window.clearInterval(timer)
-  }, [isDelivering, syncDeliveryStatus])
+  }, [fetchAllData])
 
   const triggerLogout = async () => {
     try {
@@ -203,7 +177,7 @@ export default function ZhilianPage() {
       <PageHeader
         icon={<BiBriefcase className="text-2xl" />}
         title="智联招聘配置"
-        subtitle="配置智联招聘平台的求职参数"
+        subtitle="抓岗预览不提交申请。确认申请时，使用智联站内的简历，请先核对账号和材料。"
         iconClass="text-white"
         accentBgClass="bg-purple-500"
         actions={
@@ -225,12 +199,14 @@ export default function ZhilianPage() {
           <TabsTrigger value="analytics">投递分析</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="config" className="space-y-6 mt-6">
+        <TabsContent value="config" forceMount className="space-y-6 mt-6 data-[state=inactive]:hidden">
           <ResumeMatchPanel
             platform="zhilian"
             isLoggedIn={isLoggedIn}
             isDelivering={isDelivering}
+            statusRead={statusRead}
             lastSummary={lastSummary}
+            stop={stop}
             onDeliveryStateChange={syncDeliveryStatus}
           />
           <Card className="animate-in fade-in slide-in-from-bottom-5 duration-700">
@@ -243,7 +219,7 @@ export default function ZhilianPage() {
             <CardContent>
               <div className="space-y-4">
                 <p className="text-sm text-muted-foreground">请在浏览器标签页中登录智联招聘平台，登录成功后系统会自动检测登录状态。</p>
-                <p className="text-sm text-muted-foreground">登录后，可按已保存的规则重新找岗并投递，也可在候选预览中仅投递已选岗位。</p>
+                <p className="text-sm text-muted-foreground">抓岗预览不会提交申请。即使不接入 AI，也能勾选岗位并在核对后申请职位。申请是否受理请到原平台核实。</p>
                 <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
               </div>
             </CardContent>

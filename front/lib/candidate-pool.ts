@@ -36,7 +36,7 @@ export function verifiedBenefits(item: CandidateItem) {
 }
 
 export function clearPoolPrompt(scope: string) {
-  return '清空' + scope + '未操作的候选、普通归档及核实信息？不限于本页或筛选结果，不能撤销。已有操作、求职进度及「不再投递」的岗位保留。'
+  return '清空' + scope + '未操作的候选、普通归档及核实信息？不限于本页或筛选结果，不能撤销。已有操作记录、求职进度及「不再投递」的岗位保留。回执不明且未留下操作记录的岗位如被删除，防重保护也会移除，重抓后可能再次入选。'
 }
 
 export function clearPoolReceipt(scope: string, result: { success?: boolean; removed?: number } | null) {
@@ -116,6 +116,7 @@ export interface CandidateItem {
   } | null
   updatedAt?: string
   encryptId?: string
+  retryReview?: string | null
   deliveryReview?: {
     revision?: string | null
     message?: string | null
@@ -145,7 +146,7 @@ export interface CandidateItem {
 
 const domains = { boss: 'zhipin.com', liepin: 'liepin.com', '51job': '51job.com', zhilian: 'zhaopin.com' }
 export const unscoredLabels: Record<string, string> = {
-  SCORE_FAILED: '评分失败', NEEDS_REVIEW: '需人工核实', MISSING_INFO: '资料不足', NO_AI: '未开启评分',
+  SCORE_FAILED: '评分失败', NEEDS_REVIEW: '需人工核实', MISSING_INFO: '资料不足', NO_AI: '未启用 AI 评分',
 }
 
 export function candidateLink(item: CandidateItem) {
@@ -185,16 +186,34 @@ export function matchIssue(item: CandidateItem, minimum: number | null) {
   return item.score < threshold ? '低于当前门槛' : ''
 }
 
-export function canSelectCandidate(item: CandidateItem, minimum: number | null) {
-  return item.decision === 'MATCH' && item.delivered === 0 && !matchIssue(item, minimum) &&
+export function isManualReviewCandidate(item: CandidateItem) {
+  return item.decision === 'NO_AI' && item.delivered === 0 && !item.deliveryTrace
+}
+
+function eligibleForSelection(item: CandidateItem, minimum: number | null, manual: boolean) {
+  const decisionReady = manual ? isManualReviewCandidate(item) : item.decision === 'MATCH'
+  return decisionReady && item.delivered === 0 && !item.deliveryTrace && !matchIssue(item, minimum) &&
     !item.bossFacts?.blacklistReason && !item.bossFacts?.outsourcingReason && !!candidateLink(item)
 }
 
-export function canReviewCandidate(item: CandidateItem, minimum: number | null) {
+export function canSelectCandidate(item: CandidateItem, minimum: number | null, manual = false) {
+  return item.retryReview == null && eligibleForSelection(item, minimum, manual)
+}
+
+function hasReviewMaterials(item: CandidateItem) {
   const review = item.deliveryReview
-  return canSelectCandidate(item, minimum) && Number.isSafeInteger(item.id) && item.id > 0 &&
+  return Number.isSafeInteger(item.id) && item.id > 0 &&
     !review?.blockedReason && /^[a-f0-9]{64}$/.test(review?.revision ?? '') &&
     (item.platform !== 'boss' || !!review?.message?.trim())
+}
+
+export function canReviewCandidate(item: CandidateItem, minimum: number | null, manual = false) {
+  return canSelectCandidate(item, minimum, manual) && hasReviewMaterials(item)
+}
+
+export function canRetryCandidate(item: CandidateItem, minimum: number | null) {
+  return typeof item.retryReview === 'string' && /^[a-f0-9]{64}$/.test(item.retryReview) &&
+    eligibleForSelection(item, minimum, isManualReviewCandidate(item)) && hasReviewMaterials(item)
 }
 
 export interface RecoveryReview {
@@ -220,18 +239,22 @@ export function recoveryReview(batch: SelectedBatch, data: unknown, minimum: num
       [row.jobUrl, row.companyName, row.jobName, row.greetingDraft, row.jdSummary, row.location, row.salary,
         row.resumeLabel, row.resumeVersionId, row.deliveryReview?.message, row.deliveryReview?.repeatMessage,
         row.deliveryReview?.imageName].some(value => value != null && typeof value !== 'string') ||
-      !canReviewCandidate(row, minimum)) return null
+      !(canReviewCandidate(row, minimum, isManualReviewCandidate(row)) ||
+        (waiting.length === 1 && canRetryCandidate(row, minimum)))) return null
   }
   return blocked.size === 0 && index === review.items.length ? review : null
 }
 
 export function sameSelection(item: CandidateItem, selected?: CandidateItem) {
   return selected?.id === item.id && (selected.greetingDraft ?? '') === (item.greetingDraft ?? '') &&
+    (selected.retryReview ?? null) === (item.retryReview ?? null) &&
     !!item.deliveryReview?.revision && selected.deliveryReview?.revision === item.deliveryReview.revision
 }
 
-export function deliveryRequest(items: CandidateItem[]) {
+export function deliveryRequest(items: CandidateItem[], manual = false, confirmedRetry?: string) {
   return {
+    ...(manual ? { manual: true } : {}),
+    ...(confirmedRetry ? { confirmedRetry } : {}),
     candidateIds: items.map(item => item.id),
     expectedGreetings: Object.fromEntries(items.map(item => [item.id, item.greetingDraft ?? ''])),
     expectedReviews: Object.fromEntries(items.map(item => [item.id, item.deliveryReview?.revision])),
@@ -253,6 +276,10 @@ export function cardDecision(item: CandidateItem, minimum: number | null) {
   if (isClosedCandidate(item)) return { label: issue, hint: '暂停投递和跟进，等待平台明确恢复招聘。' }
   if (item.care?.archived) return { label: issue, hint: '仍会更新岗位变化。可在岗位条件中恢复。' }
   if (item.care?.stale) return { label: issue, hint: '重新抓岗核实在招情况，未观察不等于已关闭。' }
+  if (item.retryReview != null) return {
+    label: '上次回执不明',
+    hint: '已排除在普通勾选和全选之外。先查看原平台记录，确需再次尝试时单独核对。',
+  }
   const blocked = item.bossFacts?.blacklistReason || item.bossFacts?.outsourcingReason || item.deliveryReview?.blockedReason
   const evidence = (text?: string) => text?.trim().replace(/^(无|暂无|无明显风险|无明显缺口|无明显不足|无缺失技能)[。.]?$/, '')
   const risk = evidence(item.riskReason)
@@ -260,6 +287,11 @@ export function cardDecision(item: CandidateItem, minimum: number | null) {
   const next = missing ? '核对简历是否体现：' + missing : risk ? '重点核实：' + risk : ''
   if (issue) return { label: issue, hint: blocked || next || (issue === '低于当前门槛'
     ? '当前门槛为 ' + minimum + ' 分，先对照岗位要求检查简历。' : '刷新后重新核对当前评分与门槛。') }
+  if (isManualReviewCandidate(item)) return {
+    label: blocked ? '暂停操作' : '待本人核对',
+    hint: blocked || (canReviewCandidate(item, minimum, true)
+      ? '未使用 AI 评分。请核对岗位原文和实际材料，再勾选。' : '进入「无 AI · 本人核对」查看可选岗位和材料。'),
+  }
   if (item.decision !== 'MATCH') return {
     label: unscoredLabels[item.decision] || (item.decision === 'SKIP_AI' ? 'AI 未达标' : '暂不可投递'),
     hint: blocked || next || '查看岗位原文和匹配依据，核实后再决定。',

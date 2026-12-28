@@ -21,7 +21,7 @@ import {
 import { Button } from '@/components/ui/button'
 import { Card, CardContent } from '@/components/ui/card'
 import { API_BASE } from '@/lib/api'
-import { bossDetailBlock, deliveryBlock, isDeliveryStatus, postTask, type DeliveryStatus } from '@/lib/delivery-status'
+import { bossDetailBlock, deliveryBlock, isDeliveryStatus, platformAction, postTask, type DeliveryStatus } from '@/lib/delivery-status'
 import { BossCapacity, BossLastRun, BossSignals, OperationUsage, bossBlock, type BossQuota, type BossReport } from './BossStatus'
 import DeliveryReviewDialog from './DeliveryReviewDialog'
 import { SelectedBatchLink } from './SelectedDeliveryPanel'
@@ -38,6 +38,7 @@ interface ResumeVersionItem {
 }
 
 interface MatchProfile {
+  noAiKey?: boolean
   boundVersionId: string
   minScore: number
   pacePreset?: string
@@ -54,8 +55,10 @@ interface ResumeMatchPanelProps {
   platform: PlatformKey
   isLoggedIn?: boolean
   isDelivering?: boolean
+  statusRead: 'pending' | 'ready' | 'failed'
+  stop: { pending: boolean; accepted: () => void }
   lastSummary?: string
-  onDeliveryStateChange: () => Promise<void>
+  onDeliveryStateChange: (replace?: boolean) => Promise<void>
   boss?: {
     quota: BossQuota | null; lastRun?: BossReport; dirty: boolean; debugging: boolean
   }
@@ -89,8 +92,10 @@ export default function ResumeMatchPanel({
   platform,
   isLoggedIn = false,
   isDelivering = false,
+  statusRead,
   lastSummary,
   boss,
+  stop: { pending: stopPending, accepted: onStopAccepted },
   onDeliveryStateChange,
 }: ResumeMatchPanelProps) {
   const [profile, setProfile] = useState<MatchProfile>({
@@ -100,13 +105,18 @@ export default function ResumeMatchPanel({
     paceLabel: '标准均衡',
     versions: [],
   })
-  const [schedule, setSchedule] = useState<(DeliveryStatus & { enabled: boolean; timesText: string }) | null>(null)
+  const [schedule, setSchedule] = useState<(DeliveryStatus & { enabled: boolean; timesText: string }) | null>()
   const summaryRequest = useRef<AbortController | null>(null)
+  const profileRequest = useRef<AbortController | null>(null)
+  const queueWasActive = useRef(false)
+  const quotaCheckedFor = useRef<DeliveryStatus | null>(null)
   const [candidates, setCandidates] = useState<CandidateItem[]>([])
   const [total, setTotal] = useState(0)
   const request = useRef<AbortController | null>(null)
   const [loadingCandidates, setLoadingCandidates] = useState(false)
-  const [candidateFilter, setCandidateFilter] = useState<'all' | 'matched' | 'undelivered'>('matched')
+  const [filterChoice, setCandidateFilter] = useState<'all' | 'matched' | 'undelivered' | 'manual' | null>(null)
+  const needsManual = profile.noAiKey || schedule?.noAiKey
+  const candidateFilter = filterChoice ?? (needsManual ? 'manual' : 'matched')
   const [showPreview, setShowPreview] = useState(false)
   const [minimum, setMinimum] = useState<number | null>(null)
   const [selected, setSelected] = useState(new Map<number, CandidateItem>())
@@ -114,7 +124,7 @@ export default function ResumeMatchPanel({
   const [submitting, setSubmitting] = useState<'start' | 'scan' | 'deliver-selected' | 'stop' | 'clear' | null>(null)
   const [unknown, setUnknown] = useState('')
   const deliveringSelected = submitting === 'deliver-selected'
-  const [notice, setNotice] = useState<{ text: string; error?: boolean; startedAfter?: number } | null>(null)
+  const [notice, setNotice] = useState<{ text: string; error?: boolean; taskReceipt?: 'start' | 'stop' } | null>(null)
   const finishedAt = boss?.lastRun?.finishedAt ?? 0
 
   const loadGlobalSummary = useCallback(async (manual = false) => {
@@ -122,33 +132,53 @@ export default function ResumeMatchPanel({
     const controller = new AbortController()
     summaryRequest.current = controller
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
+    const read = async (path: string) => {
+      const response = await fetch(`${API_BASE}/api/match/${path}`, { cache: 'no-store', signal })
+      return response.ok ? response.json() : null
+    }
+    // 停止不依赖策略摘要。摘要慢或暂不可用时保留原值，不占用提交锁，也不阻塞下一次进度读取。
+    if (manual || !profileRequest.current || profileRequest.current.signal.aborted) {
+      profileRequest.current?.abort()
+      profileRequest.current = controller
+      void read('profile').catch(() => null).then(pj => {
+        if (!controller.signal.aborted && pj?.success === true && pj.data) {
+          setProfile({ ...pj.data, versions: Array.isArray(pj.data.versions) ? pj.data.versions : [] })
+        }
+      }).finally(() => {
+        if (profileRequest.current === controller) profileRequest.current = null
+      })
+    }
     try {
-      const [profRes, schedRes] = await Promise.all([
-        fetch(`${API_BASE}/api/match/profile`, { cache: 'no-store', signal }),
-        fetch(`${API_BASE}/api/match/schedule`, { cache: 'no-store', signal }),
-      ])
-      const [pj, sj] = await Promise.all([profRes.ok ? profRes.json() : null, schedRes.ok ? schedRes.json() : null])
+      const sj = await read('schedule').catch(() => null)
       if (controller.signal.aborted) return
-      if (pj?.success === true && pj.data) {
-        setProfile({ ...pj.data, versions: Array.isArray(pj.data.versions) ? pj.data.versions : [] })
+      const current = sj?.success === true && typeof sj.data?.enabled === 'boolean' && typeof sj.data?.timesText === 'string' &&
+        isDeliveryStatus(sj.data) ? sj.data : null
+      setSchedule(current)
+      if (current) {
+        const active = current.busy || current.running
+        if (queueWasActive.current && !active) {
+          quotaCheckedFor.current = current
+          void onDeliveryStateChange()
+        }
+        queueWasActive.current = active
       }
-      if (sj?.success !== true || typeof sj.data?.enabled !== 'boolean' || typeof sj.data?.timesText !== 'string' ||
-        !isDeliveryStatus(sj.data)) throw new Error('任务状态不完整')
-      setSchedule(sj.data)
-      if (manual) {
+      if (manual && current) {
         setUnknown('')
         setNotice(null)
+      } else {
+        setNotice(prev => prev?.taskReceipt === 'start' ||
+          (prev?.taskReceipt === 'stop' && current && !current.busy && !current.running) ? null : prev)
       }
-    } catch {
-      if (!controller.signal.aborted) setSchedule(null)
+    } finally {
+      if (summaryRequest.current === controller) summaryRequest.current = null
     }
-  }, [])
+  }, [onDeliveryStateChange])
 
   const loadCandidates = useCallback(async () => {
     request.current?.abort()
     const controller = new AbortController()
     request.current = controller
-    const { signal } = controller
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
     setLoadingCandidates(true)
     try {
       const params = new URLSearchParams({ platform, size: '25', review: 'true' })
@@ -156,59 +186,84 @@ export default function ResumeMatchPanel({
         params.set('decision', 'PENDING')
       } else if (candidateFilter === 'undelivered') {
         params.set('onlyUndelivered', 'true')
+      } else if (candidateFilter === 'manual') {
+        params.set('manual', 'true')
       }
       const res = await fetch(`${API_BASE}/api/match/candidates?${params}`, { cache: 'no-store', signal })
       if (!res.ok) throw new Error('读取候选列表失败')
       const json = await res.json()
-      if (signal.aborted) return
+      if (controller.signal.aborted) return
       if (!json?.success || !Array.isArray(json.items)) throw new Error('候选数据格式错误')
       const items: CandidateItem[] = json.items
       setCandidates(items)
       setTotal(json.total)
-      setNotice(prev => prev?.startedAfter != null && prev.startedAfter !== finishedAt ? null : prev)
       setMinimum(currentMinimum(json.minScore))
     } catch {
-      if (signal.aborted) return
+      if (controller.signal.aborted) return
       setCandidates([])
       setMinimum(null)
       setSelected(new Map())
       setTotal(0)
       setNotice({ text: '读取候选预览失败，请刷新后重试。', error: true })
     } finally {
-      if (!signal.aborted) setLoadingCandidates(false)
+      if (request.current === controller) {
+        request.current = null
+        if (!controller.signal.aborted) setLoadingCandidates(false)
+      }
     }
-  }, [platform, candidateFilter, finishedAt])
+  }, [platform, candidateFilter])
 
   useEffect(() => {
-    const refresh = () => { void loadCandidates(); void loadGlobalSummary() }
-    refresh()
+    void loadCandidates()
+    return () => request.current?.abort()
+  }, [loadCandidates, isDelivering, finishedAt])
+
+  useEffect(() => {
+    if (!summaryRequest.current) void loadGlobalSummary()
+  }, [loadGlobalSummary, isDelivering, finishedAt])
+  useEffect(() => () => {
+    summaryRequest.current?.abort()
+    profileRequest.current?.abort()
+    summaryRequest.current = null
+    profileRequest.current = null
+  }, [])
+
+  const activeQueue = !!(schedule?.busy || schedule?.running)
+  // 切回页面时仍显示上次进度。等本次进度返回，每份空闲快照最多触发一次矛盾额度复查。
+  const checkIdleQuota = statusRead === 'ready' && !isDelivering && !deliveryBlock(schedule) &&
+    boss?.quota?.remainingDeliveries === 0 && !boss.quota.deliveryRetryAt &&
+    !boss.quota.activeAlert && !boss.quota.cardQuotaError
+  useEffect(() => {
+    if (!checkIdleQuota || !schedule || summaryRequest.current || quotaCheckedFor.current === schedule) return
+    quotaCheckedFor.current = schedule
+    void onDeliveryStateChange()
+  }, [checkIdleQuota, schedule, onDeliveryStateChange])
+
+  const pollProgress = isDelivering || schedule === null || activeQueue
+  useEffect(() => {
+    const refresh = () => {
+      if (!request.current) void loadCandidates()
+      if (!summaryRequest.current) void loadGlobalSummary()
+    }
     window.addEventListener('focus', refresh)
-    return () => {
-      request.current?.abort()
-      summaryRequest.current?.abort()
-      window.removeEventListener('focus', refresh)
-    }
-  }, [isDelivering, loadCandidates, loadGlobalSummary])
+    const timer = pollProgress ? window.setInterval(() => {
+      refresh()
+      // 队列可能刚轮到本平台；平台自身开始轮询后不再重复发起读取。
+      if (activeQueue && !isDelivering && statusRead === 'ready') void onDeliveryStateChange(false)
+    }, 5000) : undefined
+    return () => { window.clearInterval(timer); window.removeEventListener('focus', refresh) }
+  }, [pollProgress, activeQueue, isDelivering, statusRead, onDeliveryStateChange, loadCandidates, loadGlobalSummary])
 
-  useEffect(() => {
-    if (!isDelivering && !schedule?.busy) return
-    const timer = window.setInterval(() => {
-      void loadCandidates()
-      void loadGlobalSummary()
-    }, 5000)
-    return () => window.clearInterval(timer)
-  }, [isDelivering, schedule?.busy, loadCandidates, loadGlobalSummary])
-
-  const submit = async (action: 'start' | 'scan' | 'deliver-selected' | 'stop') => {
-    if (submitting || (action !== 'stop' && busy)) return
+  const submit = async (action: 'start' | 'scan' | 'deliver-selected' | 'stop', sameAccount = false) => {
+    if (submitting || (action === 'stop' ? stopPending || !isDelivering : busy)) return
     if (action === 'scan' && previewBlock) return
-    if (action === 'start' && (selected.size || autoBlock || !window.confirm(
+    if (action === 'start' && (needsManual || schedule?.aiConfigError || selected.size || autoBlock || !window.confirm(
       `确认按已保存条件在${PLATFORM_LABELS[platform]}重新找岗？\n本轮最多操作 ${schedule?.deliverySlots} 个岗位。${platform === 'boss' || platform === 'liepin' ? '发起沟通，不代表已提交简历。' : '将在原站申请职位，请先核对平台简历。'}\n不会使用预览列表、勾选项或未保存的编辑。`
     ))) return
-    if (action === 'deliver-selected' && (!canConfirm || !reviewing)) return
+    if (action === 'deliver-selected' && (!sameAccount || !canConfirm || !reviewing)) return
     const payload = action === 'start' ? { confirmed: true } : action === 'scan' ? { maxPerKeyword: 20 }
-      : action === 'deliver-selected' && reviewing ? deliveryRequest(reviewing) : undefined
-    const label = { start: '自动投递', scan: '抓岗预览', 'deliver-selected': '定向投递', stop: '停止' }[action]
+      : action === 'deliver-selected' && reviewing ? { ...deliveryRequest(reviewing, candidateFilter === 'manual'), sameAccount } : undefined
+    const label = { start: platformAction(platform), scan: '抓岗预览', 'deliver-selected': '定向操作', stop: '停止' }[action]
     setSubmitting(action)
     if (action === 'deliver-selected') setReviewing(null)
     setNotice(null)
@@ -217,8 +272,13 @@ export default function ResumeMatchPanel({
       if (reply.kind === 'unknown') {
         setUnknown(reply.text)
       } else if (reply.kind === 'accepted') {
-        setNotice({ text: action === 'stop' ? '已请求停止，请等待当前任务退出。' : reply.text, startedAfter: finishedAt })
-        if (action === 'scan') setShowPreview(true)
+        setNotice({ text: action === 'stop' ? '已请求停止，请等待当前任务退出。' : reply.text,
+          taskReceipt: action === 'stop' ? 'stop' : 'start' })
+        if (action === 'stop') onStopAccepted()
+        if (action === 'scan') {
+          if (needsManual && !selected.size) setCandidateFilter('manual')
+          setShowPreview(true)
+        }
       } else {
         setNotice({ text: reply.text, error: true })
       }
@@ -226,7 +286,10 @@ export default function ResumeMatchPanel({
         setSelected(new Map())
         void loadCandidates()
       }
-      await Promise.all([onDeliveryStateChange(), loadGlobalSummary()])
+      // 旧进度不能授权下次启动；平台已确认运行后，停止不必等待全局进度。
+      setSchedule(undefined)
+      void loadGlobalSummary()
+      await onDeliveryStateChange()
     } finally {
       setSubmitting(null)
     }
@@ -278,7 +341,8 @@ export default function ResumeMatchPanel({
     }
   }
 
-  const selectableCandidates = candidates.filter(item => item.platform === platform && canReviewCandidate(item, minimum))
+  const manualMode = candidateFilter === 'manual'
+  const selectableCandidates = candidates.filter(item => item.platform === platform && canReviewCandidate(item, minimum, manualMode))
   const selection = selectableCandidates.filter(item => selected.has(item.id))
   const stale = selection.length !== selected.size || selection.some(item => !sameSelection(item, selected.get(item.id)))
 
@@ -298,17 +362,17 @@ export default function ResumeMatchPanel({
 
   const activeResumeLabel =
     profile.versions.find((v) => v.id === profile.boundVersionId)?.label ||
-    (profile.versions.length > 0 ? profile.versions[0].label : 'AI 简历简介')
+    (profile.versions.length > 0 ? profile.versions[0].label : needsManual ? '未绑定本机版本' : 'AI 简历简介')
 
   const isRecovery = profile.pacePreset === 'recovery'
-  const busy = !isLoggedIn || isDelivering || !!submitting || !!unknown || !!boss?.dirty
+  const busy = !isLoggedIn || statusRead !== 'ready' || isDelivering || !!submitting || !!unknown || !!boss?.dirty
   const previewBlock = deliveryBlock(schedule, 0) || bossBlock(boss?.quota, true, profile.previewReserve)
   const sharedBlock = deliveryBlock(schedule)
   const autoBlock = sharedBlock || !!boss?.debugging || bossBlock(boss?.quota)
   const unfinished = schedule?.selectedBatch?.items.filter(item => item.state === 'WAITING' || item.state === 'CHECKING' || item.state === 'DEFERRED')
   const selectionBlock = selected.size ? deliveryBlock(schedule, selected.size) ||
     (boss ? bossDetailBlock(selected.size, boss.quota) : '') : ''
-  const cannotClear = !!submitting || !!unknown || isDelivering || !schedule || schedule.busy || schedule.running ||
+  const cannotClear = !!submitting || !!unknown || statusRead !== 'ready' || isDelivering || !schedule || schedule.busy || schedule.running ||
     !!schedule.pendingDelivery || !!unfinished?.some(item => item.platform === platform)
   const canDeliver = !busy && !autoBlock && !selectionBlock && !loadingCandidates && !stale && selected.size > 0
   const canConfirm = canDeliver && reviewing?.length === selection.length &&
@@ -323,7 +387,7 @@ export default function ResumeMatchPanel({
           setReviewing(prev => prev?.map(replace) ?? null)
           setSelected(prev => prev.has(updated.id) ? new Map(prev).set(updated.id, updated) : prev)
         }}
-        onCancel={() => setReviewing(null)} onConfirm={() => void submit('deliver-selected')} />}
+        onCancel={() => setReviewing(null)} onConfirm={(_, sameAccount) => void submit('deliver-selected', sameAccount)} />}
       <CardContent className="space-y-3 pt-4 pb-4">
         {boss && <>
           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -338,9 +402,9 @@ export default function ResumeMatchPanel({
           <Link className="text-xs text-primary hover:underline" href="/candidates?platform=boss#reserve" prefetch={false}>调整预览预留次数</Link>
           <div className="grid gap-2 text-xs leading-5 sm:grid-cols-3">
             {[
-              ['抓岗预览', `每个关键词最多查看 ${Math.min(20, boss.quota?.maxCardsPerKeyword ?? 20)} 条详情，打分但不发消息。`],
-              ['按规则重新找岗并投递', '按已保存条件重新筛选并发起平台操作，不会重投预览列表，也不读取下方勾选。'],
-              ['勾选投递', '只处理下方勾选的岗位，逐一核实后联系。'],
+              ['抓岗预览', `每个关键词最多查看 ${Math.min(20, boss.quota?.maxCardsPerKeyword ?? 20)} 条详情，不发消息。AI 评分可选。`],
+              ['按规则找岗', needsManual ? '当前未接入 AI。请先预览，核对后再沟通。' : '重新找岗并发起沟通，不使用下方勾选。'],
+              ['只沟通已选岗位', '整批核对一次。发起沟通不等于对方已收到简历。'],
             ].map(([name, text]) => <div key={name} className="rounded-lg bg-muted/60 px-3 py-2">
               <strong className="text-foreground">{name}</strong><p className="text-muted-foreground">{text}</p>
             </div>)}
@@ -360,7 +424,7 @@ export default function ResumeMatchPanel({
               简历：{activeResumeLabel}
             </span>
             <span className="rounded-full border bg-background px-2 py-0.5 text-[11px] font-medium text-primary">
-              AI 门槛 ≥ {minimum ?? '—'} 分
+              {needsManual ? '未接入 AI · 可本人核对' : `AI 门槛 ≥ ${minimum ?? '—'} 分`}
             </span>
             <span
               className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${
@@ -389,15 +453,24 @@ export default function ResumeMatchPanel({
           </Link>
         </div>
 
+        {schedule?.aiConfigError && <p role="alert" className="text-sm text-destructive">{schedule.aiConfigError}</p>}
+        {needsManual && <p className="text-sm leading-6 text-muted-foreground">
+          无需 AI 密钥。先抓岗预览，再在「无 AI · 本人核对」勾选，一次核对整批后{platformAction(platform)}。
+          {platform === 'boss' && '可在候选总池手写开场白，或使用已保存的默认问候。'}
+        </p>}
         {unknown && <p role="alert" className="text-sm text-destructive">{unknown}</p>}
         <SelectedBatchLink status={schedule} platform={platform} />
         {!!unfinished?.length && !schedule?.selectedBatch?.items.some(item => item.platform === platform) &&
           <Link href="/candidates#selected-delivery" prefetch={false} className="text-sm text-primary underline">其他平台有未完成的定向任务，去核对</Link>}
-        {!isDelivering && !schedule?.busy && schedule?.pendingDelivery
+        {schedule === null || statusRead === 'failed' ? <p role="status" className="text-sm text-amber-800 dark:text-amber-300">
+          暂时无法读取任务进度，正在自动重查。不会重复提交，请勿重新启动。
+        </p> : schedule?.busy || schedule?.running ? <p role="status" className="text-sm text-primary">
+          任务进行中：{schedule.activeQueueLabel || '正在同步平台进度…'}
+        </p> : !isDelivering && schedule?.pendingDelivery
           ? <p role="alert" className="text-sm text-amber-800 dark:text-amber-300">
               上次操作结果待核实，已保留额度并暂停投递。<Link href="/candidates" prefetch={false} className="font-medium underline">到候选岗位核实</Link>
             </p>
-          : !isDelivering && sharedBlock && <p role="status" className="text-sm text-amber-800 dark:text-amber-300">投递暂停：{sharedBlock}</p>}
+          : schedule && !isDelivering && sharedBlock && <p role="status" className="text-sm text-amber-800 dark:text-amber-300">投递暂停：{sharedBlock}</p>}
 
         {isRecovery && (
           <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/35 dark:text-amber-200">
@@ -416,15 +489,22 @@ export default function ResumeMatchPanel({
               onClick={() => void submit('scan')}
             >
               <Filter className="mr-1.5 h-3.5 w-3.5" />
-              {submitting === 'scan' ? '正在提交预览…' : boss ? '抓岗预览（不投递）' : `先抓 ${PLATFORM_LABELS[platform]} JD 并 AI 打分（不投递）`}
+              {submitting === 'scan' ? '正在提交预览…' : boss ? '抓岗预览（AI 可选，不投递）' : `先抓 ${PLATFORM_LABELS[platform]} JD（AI 可选，不投递）`}
             </Button>
             {isDelivering
-              ? <Button type="button" size="sm" variant="destructive" disabled={!!submitting} onClick={() => void submit('stop')}>停止投递</Button>
+              ? <Button type="button" size="sm" variant="destructive" aria-label="停止投递" aria-busy={stopPending}
+                  disabled={!!submitting || stopPending} onClick={() => void submit('stop')}>
+                  {stopPending ? '正在停止…' : '停止投递'}
+                </Button>
               : selected.size ? <Button type="button" size="sm" variant="secondary"
                   onClick={() => { setShowPreview(true); requestAnimationFrame(() => document.getElementById('platform-selected')?.focus()) }}>
                   查看已选与核对条件 ({selected.size})
-                </Button> : <Button type="button" size="sm" onClick={() => void submit('start')} disabled={busy || !!autoBlock}>
-                  <Send aria-hidden />按规则重新找岗并投递
+                </Button> : needsManual ? <Button type="button" size="sm" onClick={() => {
+                  setCandidateFilter('manual')
+                  setShowPreview(true)
+                  requestAnimationFrame(() => document.getElementById('platform-selected')?.focus())
+                }}>核对无 AI 岗位</Button> : <Button type="button" size="sm" onClick={() => void submit('start')} disabled={busy || !!autoBlock || !!schedule?.aiConfigError}>
+                  <Send aria-hidden />按规则重新找岗并{platformAction(platform)}
                 </Button>}
             <Button size="sm" variant="ghost" type="button" disabled={!!submitting} onClick={() => {
               void onDeliveryStateChange()
@@ -432,7 +512,7 @@ export default function ResumeMatchPanel({
               void loadCandidates()
             }}><RefreshCw aria-hidden className="mr-1 size-3.5" />刷新任务状态</Button>
             <Link
-              href={`/candidates?platform=${platform}`}
+              href={`/candidates?platform=${platform}${manualMode ? '&manual=true' : ''}`}
               prefetch={false}
               className="inline-flex h-8 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium text-primary hover:bg-primary/5"
             >
@@ -451,13 +531,13 @@ export default function ResumeMatchPanel({
               if (next) void loadCandidates()
             }}
           >
-            {showPreview ? '收起本平台候选预览' : boss ? `勾选投递 · 查看候选 (${candidates.length}/${total})` : `快速预览本平台候选 (${candidates.length}/${total})`}
+            {showPreview ? '收起本平台候选预览' : `快速预览本平台候选 (${candidates.length}/${total})`}
             {showPreview ? <ChevronUp className="ml-1 h-3.5 w-3.5" /> : <ChevronDown className="ml-1 h-3.5 w-3.5" />}
           </Button>
         </div>
 
         {boss && <BossLastRun report={boss.lastRun} />}
-        {!isDelivering && lastSummary && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">最近一次任务：{lastSummary}</p>}
+        {statusRead === 'ready' && !pollProgress && lastSummary && <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">最近一次任务（非当前状态）：{lastSummary}</p>}
         {notice && (
           <div
             role={notice.error ? 'alert' : 'status'}
@@ -476,7 +556,7 @@ export default function ResumeMatchPanel({
           <div id="platform-selected" tabIndex={-1} className="scroll-mt-6 space-y-3 border-t pt-3 focus-visible:outline-primary">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                {(['matched', 'undelivered', 'all'] as const).map((f) => (
+                {(['matched', 'manual', 'undelivered', 'all'] as const).map((f) => (
                   <button
                     key={f}
                     type="button"
@@ -488,7 +568,7 @@ export default function ResumeMatchPanel({
                         : 'border-border text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    {f === 'matched' ? `仅达标 (≥${minimum ?? '—'}分)` : f === 'undelivered' ? '仅未投递' : '全部记录'}
+                    {f === 'matched' ? `仅达标 (≥${minimum ?? '—'}分)` : f === 'undelivered' ? '仅未操作' : f === 'manual' ? '无 AI · 本人核对' : '全部记录'}
                   </button>
                 ))}
                 <Button type="button" size="sm" variant="ghost" onClick={() => void loadCandidates()}>
@@ -500,11 +580,14 @@ export default function ResumeMatchPanel({
                   清空
                 </Button>
               </div>
+              {manualMode && <p role="status" className="w-full rounded-md bg-primary/5 px-3 py-2 text-xs text-primary">
+                仅列出抓岗时未启用 AI 评分的岗位。请打开原文核对要求，本次不会调用模型或生成匹配分。
+              </p>}
 
               <div className="flex flex-wrap items-center gap-2">
                 <Button type="button" size="sm" variant="outline" onClick={selectAllMatched}
                   disabled={loadingCandidates || deliveringSelected || stale || !selectableCandidates.length}>
-                  全选达标未投
+                  {manualMode ? '全选待人工核对' : '全选达标未投'}
                 </Button>
                 {selected.size > 0 && <Button type="button" size="sm" variant="ghost" disabled={deliveringSelected}
                   onClick={() => setSelected(new Map())}>取消勾选</Button>}
@@ -515,7 +598,7 @@ export default function ResumeMatchPanel({
                   onClick={() => setReviewing(selection)}
                 >
                   <Send className="mr-1 h-3.5 w-3.5" />
-                  仅投递已选岗位 ({selected.size})
+                  核对已选岗位 · {platformAction(platform)} ({selected.size})
                 </Button>
               </div>
             </div>
@@ -527,7 +610,7 @@ export default function ResumeMatchPanel({
             </p>}
             {candidates.length === 0 ? (
               <div className="rounded-lg border border-dashed p-5 text-center text-xs text-muted-foreground">
-                当前筛选下没有岗位。可切换筛选，或使用上方「{boss ? '抓岗预览（不投递）' : `先抓 ${PLATFORM_LABELS[platform]} JD 并 AI 打分（不投递）`}」。
+                当前筛选下没有岗位。可切换筛选，或使用上方「{boss ? '抓岗预览（AI 可选，不投递）' : `先抓 ${PLATFORM_LABELS[platform]} JD（AI 可选，不投递）`}」。
               </div>
             ) : (
               <div className="max-h-80 space-y-2 overflow-y-auto pr-1">
@@ -583,12 +666,16 @@ export default function ResumeMatchPanel({
                               {item.keyword ? ` · 词：${item.keyword}` : ''}
                             </div>
                             <BossSignals item={item} />
+                            {item.retryReview && <p className="mt-1 text-amber-800 dark:text-amber-300">
+                              上次回执不明，已排除在全选之外。
+                              <a href={`/candidates?candidateId=${item.id}`} className="font-medium underline underline-offset-2">单独核对这一岗</a>
+                            </p>}
                             {item.deliveryReview?.blockedReason && !isClosedCandidate(item) &&
                               <p className="text-amber-800 dark:text-amber-300">暂停定向操作：{item.deliveryReview.blockedReason}</p>}
                             {item.matchedEvidence && (
                               <p className="mt-1 text-emerald-700 dark:text-emerald-400">匹配证据：{item.matchedEvidence}</p>
                             )}
-                            {item.riskReason && item.riskReason !== '无' && (
+                            {item.decision !== 'NO_AI' && item.riskReason && item.riskReason !== '无' && (
                               <p className="mt-0.5 text-rose-600 dark:text-rose-400">风险/过滤：{item.riskReason}</p>
                             )}
                           </div>

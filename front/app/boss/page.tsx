@@ -15,7 +15,7 @@ import { Select } from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import PageHeader from '@/app/components/PageHeader'
 import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
-import type { BossQuota, BossReport } from '@/app/components/BossStatus'
+import { usePlatformDeliveryStatus } from '@/app/components/usePlatformDeliveryStatus'
 import AnalysisContent from '@/app/boss/analysis/AnalysisContent'
 import { API_BASE } from '@/lib/api'
 
@@ -130,14 +130,10 @@ export default function BossPage() {
   const [blacklistType, setBlacklistType] = useState('company') // 默认为公司
   const [loading, setLoading] = useState(true)
   const [isLoggedIn, setIsLoggedIn] = useState(false)
-  const [isDelivering, setIsDelivering] = useState(false)
   const [checkingLogin, setCheckingLogin] = useState(true)
-  const [quota, setQuota] = useState<BossQuota | null>(null)
-  const [lastRun, setLastRun] = useState<BossReport>()
   const [runMessage, setRunMessage] = useState('')
   const [dirty, setDirty] = useState(false)
   const [saving, setSaving] = useState(false)
-  const statusRevision = useRef(0)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
   // title 可选：这个弹框既用于保存结果，也用于投递启动失败等提示
@@ -172,44 +168,19 @@ export default function BossPage() {
     }
   }, [showResumePreview])
 
-  const syncDeliveryStatus = useCallback(async () => {
-    const version = ++statusRevision.current
-    void fetch('/api/risk/status', { cache: 'no-store' })
-      .then(response => response.ok ? response.json() : null)
-      .then(value => { if (version === statusRevision.current) setQuota(value?.data ?? null) })
-      .catch(() => { if (version === statusRevision.current) setQuota(null) })
-    try {
-      const response = await fetch(`${API_BASE}/api/boss/status`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const data = await response.json()
-      if (version !== statusRevision.current) return
-      if (typeof data?.isRunning === 'boolean') {
-        setIsDelivering(data.isRunning)
-        if (typeof data.isLoggedIn === 'boolean') {
-          setIsLoggedIn(data.isLoggedIn)
-          setCheckingLogin(false)
-        }
-        setLastRun(data.lastRun)
-        if (!data.isRunning && data.lastRun) setRunMessage('')
-      }
-    } catch (error) {
-      if (version === statusRevision.current) setRunMessage('运行状态暂时无法刷新，已保留上次状态，请勿重复启动。')
-      console.warn('[Boss] 投递状态刷新失败，保留上次状态', error)
-    }
+  const updateLogin = useCallback((loggedIn: boolean) => {
+    setIsLoggedIn(loggedIn)
+    setCheckingLogin(false)
   }, [])
+  const { isDelivering, setIsDelivering, lastRun, quota, statusRead, stop, syncDeliveryStatus } =
+    usePlatformDeliveryStatus('boss', API_BASE, updateLogin)
 
   useEffect(() => {
-    void syncDeliveryStatus()
-    const onFocus = () => { void syncDeliveryStatus() }
-    window.addEventListener('focus', onFocus)
-
     // 确保在客户端环境且 EventSource 可用
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
       console.warn('EventSource 不可用，无法连接SSE')
       setCheckingLogin(false)
-      return () => {
-        window.removeEventListener('focus', onFocus)
-      }
+      return
     }
 
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
@@ -251,24 +222,13 @@ export default function BossPage() {
       ],
     })
 
-    return () => {
-      window.removeEventListener('focus', onFocus)
-      client.close()
-    }
-  }, [syncDeliveryStatus])
-
-  useEffect(() => {
-    if (!isDelivering) return
-    const timer = window.setInterval(() => {
-      void syncDeliveryStatus()
-    }, 4000)
-    return () => window.clearInterval(timer)
-  }, [isDelivering, syncDeliveryStatus])
+    return () => client.close()
+  }, [])
 
   useEffect(() => {
     const next = Math.min(...[quota?.cardRetryAt, quota?.deliveryRetryAt].filter((time): time is number => !!time && time > Date.now()))
     if (!Number.isFinite(next) || isDelivering) return
-    const timer = window.setTimeout(() => void syncDeliveryStatus(), next - Date.now() + 500)
+    const timer = window.setTimeout(() => void syncDeliveryStatus(false), next - Date.now() + 500)
     return () => window.clearTimeout(timer)
   }, [quota, isDelivering, syncDeliveryStatus])
 
@@ -283,6 +243,7 @@ export default function BossPage() {
         return
       }
 
+      setRunMessage('')
       const fetchedResumeImage: ResumeImageInfo = data.resumeImage?.exists
         ? data.resumeImage
         : { exists: false }
@@ -683,11 +644,13 @@ export default function BossPage() {
           <TabsTrigger value="analytics">投递分析</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="config" className="space-y-6 mt-6">
+        <TabsContent value="config" forceMount className="space-y-6 mt-6 data-[state=inactive]:hidden">
           <ResumeMatchPanel
             platform="boss"
             isLoggedIn={isLoggedIn}
             isDelivering={isDelivering}
+            statusRead={statusRead}
+            stop={stop}
             onDeliveryStateChange={syncDeliveryStatus}
             boss={{ quota, lastRun, dirty: dirty || saving, debugging: config.debugger === 1 }}
           />
@@ -712,7 +675,7 @@ export default function BossPage() {
                   <label className="flex items-center gap-2"><input type="checkbox" className="size-4 accent-primary"
                     checked={config.debugger === 1} onChange={e => setConfig({ ...config, debugger: e.target.checked ? 1 : 0 })} />调试模式（只预览）</label>
                 </div>
-                {config.enableAi !== 1 && <p className="text-sm text-amber-800 dark:text-amber-300">自动投递未开启 AI 门槛，只按平台与本机规则筛选。抓岗预览仍会按配置请求匹配评分。</p>}
+                {config.enableAi !== 1 && <p className="text-sm text-amber-800 dark:text-amber-300">此开关只控制按规则沟通前的评分，不改变抓岗预览。没有 AI 密钥时，请先预览，再核对已选岗位后沟通。</p>}
                 <div className="space-y-2 rounded-lg border bg-muted/20 p-4">
                   <Label htmlFor="sayHi">自定义打招呼语</Label>
                   <textarea

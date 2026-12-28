@@ -15,16 +15,26 @@ public final class DeliverySelection {
     private record Expected(String greeting, String revision) {}
 
     private final Map<Long, Expected> items = new LinkedHashMap<>();
+    private final boolean manual;
+    private final String confirmedRetry;
 
-    private DeliverySelection() {}
+    private DeliverySelection(boolean manual, String confirmedRetry) {
+        this.manual = manual;
+        this.confirmedRetry = confirmedRetry;
+    }
 
     public static DeliverySelection parse(Map<String, Object> body) {
         if (body == null || !(body.get("candidateIds") instanceof List<?> ids) || ids.isEmpty() || ids.size() > 300
+                || (body.containsKey("manual") && !(body.get("manual") instanceof Boolean))
                 || !(body.get("expectedGreetings") instanceof Map<?, ?> drafts) || ids.size() != drafts.size()
                 || !(body.get("expectedReviews") instanceof Map<?, ?> reviews) || ids.size() != reviews.size()) {
             throw new IllegalArgumentException("请在当前页核对所选岗位、开场白及附件后重新提交。");
         }
-        var selection = new DeliverySelection();
+        if (body.containsKey("confirmedRetry") && (ids.size() != 1
+                || !(body.get("confirmedRetry") instanceof String proof) || !proof.matches("[a-f0-9]{64}"))) {
+            throw new IllegalArgumentException("再次尝试必须单独核对一个岗位。");
+        }
+        var selection = new DeliverySelection(Boolean.TRUE.equals(body.get("manual")), (String) body.get("confirmedRetry"));
         for (Object id : ids) {
             if (!(id instanceof Integer || id instanceof Long) || ((Number) id).longValue() <= 0
                     || !(drafts.get(id.toString()) instanceof String draft)
@@ -37,7 +47,15 @@ public final class DeliverySelection {
     }
 
     public List<JobMatchCandidateEntity> resolve(ResumeMatchService pool, String platform) {
-        var rows = pool.findCandidatesByIds(List.copyOf(items.keySet()));
+        var rows = resolveMaterials(pool, platform);
+        pool.checkRetryConfirmation(rows, confirmedRetry);
+        return rows;
+    }
+
+    // 建批已消耗原防重版本。排队完成后仍核对全部材料，但不得以旧确认标识再建一批。
+    List<JobMatchCandidateEntity> resolveMaterials(ResumeMatchService pool, String platform) {
+        var ids = List.copyOf(items.keySet());
+        var rows = manual ? pool.findCandidatesByIds(ids, true) : pool.findCandidatesByIds(ids);
         var checked = new LinkedHashMap<Long, JobMatchCandidateEntity>();
         for (var row : rows) {
             var expected = items.get(row.getId());
@@ -69,7 +87,9 @@ public final class DeliverySelection {
                     || row.getDeliveryReview().blockedReason() != null || !matchesTarget(row, row.getJobUrl())
                     || expected.put(row.getId(), row.getDeliveryReview()) != null) return false;
         }
-        for (var current : pool.findCandidatesByIds(List.copyOf(expected.keySet()))) {
+        var ids = List.copyOf(expected.keySet());
+        var rows = pool.isManualReviewCandidate(item) ? pool.findCandidatesByIds(ids, true) : pool.findCandidatesByIds(ids);
+        for (var current : rows) {
             var review = expected.remove(current.getId());
             if (review == null || !review.equals(current.getDeliveryReview())) return false;
         }

@@ -26,16 +26,14 @@ import java.util.function.Supplier;
 final class BossChatNavigator implements AutoCloseable {
     static final String INPUT = "div#chat-input.chat-input[contenteditable='true']:visible, textarea.input-area:visible";
     // 首聊的入口本身可能发出招呼。消息列表内的待发送占位（包括尚无尺寸的图片）也算迹象，不读消息正文。
-    private static final String SENT_MARKS = ".message-item.item-myself, .message-send, .send-success, .greet-boss-dialog";
-    private static final String SENDING_IN_THREAD =
-            ":is(.chat-record, .chat-message .im-list) :is(.item-myself, .sending, .send-progress, .send-fail, .send-error)";
+    private static final String OWN_MESSAGE = ".message-item.item-myself, .message-send, .send-success";
+    private static final String SENT_MARKS = OWN_MESSAGE + ", .greet-boss-dialog";
+    private static final String THREAD = ":is(.chat-record, .chat-message .im-list)";
+    private static final String SEND_STATE = ":is(.item-myself, .sending, .send-progress, .send-fail, .send-error)";
+    private static final String SENDING_IN_THREAD = THREAD + " " + SEND_STATE;
     private static final String OUTGOING = ":is(" + SENT_MARKS + "):visible, " + SENDING_IN_THREAD;
     // evaluateHandle 中使用标准 CSS，不混入 Playwright 的 :visible 扩展。
-    private static final String CONTACT_SIGNAL_ELEMENTS =
-            ".message-item.item-myself, .message-send, .send-success, .greet-boss-dialog, "
-                    + ".chat-record .item-myself, .chat-record .sending, .chat-record .send-progress, "
-                    + ".chat-record .send-fail, .chat-record .send-error, "
-                    + ".chat-message .im-list .item-myself, .chat-message .im-list .sending";
+    private static final String CONTACT_SIGNAL_ELEMENTS = SENT_MARKS + ", " + SENDING_IN_THREAD;
     private static final String EXISTING_CHAT = INPUT + ", .chat-window:visible, .chat-record:visible, "
             + ".chat-message .im-list:visible, " + OUTGOING;
     private static final String CURRENT_JOB = ".chat-header a[href*='/job_detail/']:visible, "
@@ -79,34 +77,46 @@ final class BossChatNavigator implements AutoCloseable {
         return Thread.currentThread().isInterrupted() || (stop != null && Boolean.TRUE.equals(stop.get()));
     }
 
-    Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
+    private String prepareEntry(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
         if (timeoutMs <= 0 || (repeat && !allowRepeat) || stopped(stop)) return null;
-        if (selected != null && !readyForSelectedEntry(button, repeat)) {
-            if (canDeferCurrentReview(origin)) throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
-            guard.tripForHumanTakeover("boss", "沟通入口或会话无法唯一绑定本岗位，请本人核实", null);
-            return null;
-        }
-        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        if (selected != null && !readyForSelectedEntry(button, repeat)) return null;
         String entryUrl = origin.url();
         // 首聊必须在点击入口前开始观察；否则入口同步发出的消息会在监听器安装前丢失。
         observing = !repeat || selected != null;
         if (observing) watchConversation(origin);
         if (!repeat && contactSignalDetected()) {
-            tripForFirstContactReview();
+            if (guard != null) guard.tripForHumanTakeover("boss", observationLost
+                    ? "沟通前会话观察中断，未点击，请本人核实" : "沟通前已见发出迹象，未点击，请本人核实", null);
             return null;
         }
         if (selected != null && !feedbackIntact(origin, true)) return null;
+        if (!repeat) {
+            // 观察窗口从入口点击前开始，但只有真正点击此按钮之后的新反馈才可能是本次回执。
+            button.evaluate("""
+                    (button, flag) => window.addEventListener('click', event => {
+                      flag.clicked = event.isTrusted && event.composedPath().includes(button)
+                        && button.innerText.trim() === '立即沟通' && !flag.seen;
+                    }, {capture: true, once: true})
+                    """, observations.get(origin));
+        }
+        return stopped(stop) ? null : entryUrl;
+    }
+
+    Chat open(Locator button, boolean repeat, boolean allowRepeat, Supplier<Boolean> stop, long timeoutMs) {
+        long deadline = System.nanoTime() + timeoutMs * 1_000_000L;
+        boolean batch = selectedBatch();
+        String entryUrl;
         try {
-            if (!repeat) {
-                // 观察窗口从入口点击前开始，但只有真正点击此按钮之后的新反馈才可能是本次回执。
-                button.evaluate("""
-                        (button, flag) => window.addEventListener('click', event => {
-                          flag.clicked = event.isTrusted && event.composedPath().includes(button)
-                            && button.innerText.trim() === '立即沟通' && !flag.seen;
-                        }, {capture: true, once: true})
-                        """, observations.get(origin));
-            }
-            if (stopped(stop)) return null;
+            entryUrl = prepareEntry(button, repeat, allowRepeat, stop, timeoutMs);
+        } catch (RuntimeException failure) {
+            if (batch) throw new DeliveryAttempt.BeforeClick(failure);
+            throw failure;
+        }
+        if (entryUrl == null) {
+            if (batch) throw new DeliveryAttempt.BeforeClick(null);
+            return null;
+        }
+        try {
             button.click(new Locator.ClickOptions().setTimeout(Math.min(timeoutMs, 5_000)));
         } catch (PlaywrightException navigationError) {
             log.warn("沟通入口点击结果不明，暂停后续操作：{}", navigationError.getClass().getSimpleName());
@@ -265,10 +275,11 @@ final class BossChatNavigator implements AutoCloseable {
         }
         try {
             JSHandle signal = page.evaluateHandle("""
-                ({selector, feedback, prompts, selectedBatch}) => {
+                ({selector, ownMessage, thread, sendState, feedback, prompts, selectedBatch}) => {
                   const readPrompt = %s;
                   const root = document.documentElement;
-                  const notice = text => /^(已向\\s*BOSS\\s*发送消息|留在此页|发送成功|已发送)$/i.test(text.trim());
+                  const explicitGreeting = text => /^已向\\s*BOSS\\s*发送消息$/i.test(text.trim());
+                  const notice = text => explicitGreeting(text) || /^(留在此页|发送成功|已发送)$/.test(text.trim());
                   const visible = node => {
                     if (!node || !node.isConnected || node.nodeType !== Node.ELEMENT_NODE) return false;
                     const style = getComputedStyle(node);
@@ -290,16 +301,16 @@ final class BossChatNavigator implements AutoCloseable {
                   };
                   const ignored = node => node.closest(
                     'textarea,input,[contenteditable=true],.message-content,.job-sec-text,.job-detail');
-                  const noticeText = text => {
+                  const noticeText = (text, previous) => {
                     const parent = text && text.parentElement;
-                    return !!parent && !ignored(parent) && visible(parent)
+                    return !!parent && !ignored(parent) && (!parent.isConnected || visible(parent))
                       && !!parent.closest('strong,b,p,span,h3,[role=alert],[role=status],.toast,.el-message,.ant-message-notice')
-                      && notice(text.data);
+                      && (notice(text.data) || !!previous && notice(previous));
                   };
                   const directNotice = node => {
                     if (!visible(node) || ignored(node)) return false;
                     return [...node.childNodes].filter(child => child.nodeType === Node.TEXT_NODE)
-                      .some(noticeText);
+                      .some(text => noticeText(text));
                   };
                   const greetingReceipt = node => {
                     if (node?.nodeType === Node.TEXT_NODE) return greetingReceipt(node.parentElement);
@@ -307,12 +318,12 @@ final class BossChatNavigator implements AutoCloseable {
                     const elements = [node, ...node.querySelectorAll(
                       '.greet-boss-dialog, [role=alert], [role=status], .toast, .el-message, .ant-message-notice')];
                     for (const element of elements) {
-                      if (!visible(element) || ignored(element)) continue;
+                      if (!visible(element) || ignored(element) || element.closest('.message-item,' + thread)) continue;
                       if (element.matches('.greet-boss-dialog')) {
                         const headings = [...element.querySelectorAll('.greet-boss-header h3')];
-                        if (headings.length === 1 && visible(headings[0]) && notice(headings[0].innerText)) return element;
+                        if (headings.length === 1 && visible(headings[0]) && explicitGreeting(headings[0].innerText)) return element;
                       } else if (element.matches('[role=alert],[role=status],.toast,.el-message,.ant-message-notice')
-                          && notice(element.innerText)) return element;
+                          && explicitGreeting(element.innerText)) return element;
                     }
                     return null;
                   };
@@ -320,7 +331,7 @@ final class BossChatNavigator implements AutoCloseable {
                     'strong,b,p,span,h3,[role=alert],[role=status],.toast,.el-message,.ant-message-notice')].some(directNotice);
                   const hasSignal = () => [...document.querySelectorAll(selector)].some(visible) || existingNotice();
                   const flag = { seen: hasSignal(), clicked: false, own: false, selectedBatch,
-                    platformGreeting: false, riskSeen: false,
+                    platformGreeting: false, greetingOpened: false, prompt: null,
                     greetingNode: null, feedbackChanges: 0, root, interrupted: false, layer: null, accepted: null,
                     titles: new Set() };
                   // 同一次脚本执行中挂载又移除的提示，在回调执行时已不在文档中。
@@ -328,8 +339,14 @@ final class BossChatNavigator implements AutoCloseable {
                     if (change.type === 'characterData') return change.oldValue && readPrompt(prompts, {
                       node: change.target, parent: change.target.parentElement, previous: change.oldValue, feedback
                     });
-                    return [...change.addedNodes].some(node => !node.isConnected
-                      && readPrompt(prompts, {node, parent: change.target, feedback}));
+                    let fallback;
+                    for (const node of change.addedNodes) {
+                      if (node.isConnected) continue;
+                      const marker = readPrompt(prompts, {node, parent: change.target, feedback});
+                      if (prompts.includes(marker)) return marker;
+                      if (marker) fallback = marker;
+                    }
+                    return fallback;
                   };
                   // 页面上的当前弹层仍交给 PlatformFeedback 分类。未经核实就消失、被替换或改写的弹层不能当作无反馈。
                   const inspectChanges = changes => {
@@ -344,13 +361,17 @@ final class BossChatNavigator implements AutoCloseable {
                     }
                     const layers = [...document.querySelectorAll(feedback)].filter(visibleLayer);
                     const previous = flag.layer;
-                    const promptSeen = !!readPrompt(prompts);
-                    const vanishedRisk = changes.some(vanished);
-                    if (promptSeen || vanishedRisk) flag.riskSeen = true;
+                    let prompt = readPrompt(prompts);
+                    for (const change of changes) {
+                      if (prompts.includes(prompt)) break;
+                      prompt = vanished(change) || prompt;
+                    }
+                    // readPrompt 只返回固定提示词。绝不保存页面正文。
+                    if (prompts.includes(prompt)) flag.prompt = prompt;
                     const retainedGreeting = flag.selectedBatch && flag.platformGreeting && previous === flag.greetingNode
-                      && !!previous && notice(previous.matches('.greet-boss-dialog')
+                      && !!previous && explicitGreeting(previous.matches('.greet-boss-dialog')
                         ? previous.querySelector('.greet-boss-header h3')?.innerText ?? '' : previous.innerText);
-                    if (promptSeen || layers.length > 1 || vanishedRisk
+                    if (prompt || layers.length > 1
                         || (previous && previous !== layers[0] && previous !== flag.accepted && !retainedGreeting)
                         || (previous && !retainedGreeting
                           && changes.some(c => previous.contains(c.target) && c.type !== 'attributes'))) {
@@ -361,9 +382,13 @@ final class BossChatNavigator implements AutoCloseable {
                   };
                   const hasFeedback = node => node.nodeType === Node.ELEMENT_NODE
                     && (node.matches(feedback) || node.querySelector(feedback));
-                  const introduced = node => {
+                  const introduced = (node, parent) => {
                     if (node.nodeType === Node.TEXT_NODE) return notice(node.data);
                     if (node.nodeType !== Node.ELEMENT_NODE) return false;
+                    // 同一轮渲染内出现又撤掉，本人消息已无布局；只防重发，不能作为成功回执。
+                    if (!node.isConnected && (node.matches(selector) || node.querySelector(selector)
+                        || parent?.closest(thread) && (node.matches(sendState) || node.querySelector(sendState))
+                        || notice(node.textContent))) return true;
                     if (node.matches(selector) && visible(node)) return true;
                     if (node.querySelector(selector) && [...node.querySelectorAll(selector)].some(visible)) return true;
                     if (directNotice(node)) return true;
@@ -373,6 +398,22 @@ final class BossChatNavigator implements AutoCloseable {
                       if (noticeText(text)) return true;
                     }
                     return false;
+                  };
+                  // MutationRecord 的 target 只有最终 class；同一轮出现又撤回的发送标记需按旧值判断。
+                  const prior = document.createElement('span');
+                  const messageSelector = ownMessage + ', ' + thread + ' ' + sendState;
+                  const wasInThread = (node, changes) => node.closest(thread) || changes.some(c =>
+                    c.removedNodes.length && c.target.closest?.(thread) && [...c.removedNodes].some(n => n.contains(node)));
+                  const messageChanged = (change, changes) => {
+                    const node = change.target;
+                    if (change.type === 'attributes') {
+                      prior.className = change.attributeName === 'class' ? change.oldValue ?? '' : '';
+                      return prior.matches(ownMessage) || node.matches(ownMessage)
+                        || (prior.matches(sendState) || node.matches(sendState)) && wasInThread(node, changes);
+                    }
+                    return [...change.addedNodes].some(n => n.nodeType === Node.ELEMENT_NODE
+                      && (n.matches(messageSelector) || n.querySelector(messageSelector)
+                        || (n.matches(sendState) || n.querySelector(sendState)) && wasInThread(node, changes)));
                   };
                   const observer = new MutationObserver(changes => {
                     inspectChanges(changes);
@@ -390,9 +431,12 @@ final class BossChatNavigator implements AutoCloseable {
                           flag.greetingNode = receipt;
                         }
                       }
-                      if (change.type === 'childList' ? [...change.addedNodes].some(introduced)
-                          : change.type === 'characterData' ? noticeText(change.target)
-                          : change.target.nodeType === Node.ELEMENT_NODE && change.target.matches(selector)) {
+                      const message = messageChanged(change, changes);
+                      // 尚未从回执进入会话时，另一条正在发送或失败的消息与代发成功不能同时采信。
+                      if (message && flag.platformGreeting && !flag.greetingOpened) flag.interrupted = true;
+                      if (message || (change.type === 'childList' ? [...change.addedNodes].some(node => introduced(node, target))
+                          : change.type === 'characterData' ? noticeText(change.target, change.oldValue)
+                          : change.target.nodeType === Node.ELEMENT_NODE && change.target.matches(selector))) {
                         flag.additions = !flag.seen && flag.clicked && change.type === 'childList'
                           ? [...change.addedNodes] : null;
                         flag.seen = true;
@@ -404,12 +448,13 @@ final class BossChatNavigator implements AutoCloseable {
                     }
                   });
                   observer.observe(document.documentElement, {subtree: true, childList: true, characterData: true,
-                      characterDataOldValue: !!prompts.length,
+                      characterDataOldValue: true, attributeOldValue: true,
                       attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'role', 'open']});
                   inspectChanges([]);
                   return flag;
                 }
                 """.formatted(PlatformFeedback.BOSS_PROMPT_READER), Map.of("selector", CONTACT_SIGNAL_ELEMENTS,
+                        "ownMessage", OWN_MESSAGE, "thread", THREAD, "sendState", SEND_STATE,
                         "feedback", PlatformFeedback.BOSS_FEEDBACK_ELEMENTS,
                         "prompts", selected == null ? List.of() : PlatformFeedback.BOSS_PAGE_PROMPTS,
                         "selectedBatch", selectedBatch()));
@@ -432,6 +477,7 @@ final class BossChatNavigator implements AutoCloseable {
                 (el, s) => {
                   if (s.interrupted || s.root !== document.documentElement || !s.layer?.contains(el)) return false;
                   s.accepted = s.layer;
+                  if (s.accepted === s.greetingNode) s.greetingOpened = true;
                   return true;
                 }
                 """, observations.get(page), new Locator.EvaluateOptions().setTimeout(500)));
@@ -445,47 +491,64 @@ final class BossChatNavigator implements AutoCloseable {
             if (popups.size() == 1 && (page == popups.getFirst() || !requireClear && page == origin)
                     && observedWithoutConflict(popups.getFirst(), requireClear) && popups.size() == 1) return true;
         }
+        if (guard.isTripped()) return false;
         PlatformFeedback.Signal signal = page.isClosed() ? PlatformFeedback.Signal.UNKNOWN
                 : PlatformFeedback.inspect(page, "boss");
-        if (selectedBatch() && observationLost && signal == PlatformFeedback.Signal.CLEAR
-                && !accountGateObserved(page))
-            throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
-        guard.tripForHumanTakeover("boss", "页面曾出现验证、限额或未确认的反馈，或观察已中断，已暂停，请核实", null);
+        String reason = switch (signal) {
+            case LIMIT, RESTRICTED -> signal.pauseMessage();
+            default -> observationRisk ? PlatformFeedback.Signal.RESTRICTED.pauseMessage()
+                    : observationLost ? "会话观察中断，无法确认是否已发送，请在原平台核实"
+                    : "页面弹层或会话反馈发生冲突，请先核实原平台提示和聊天记录";
+        };
+        guard.tripForHumanTakeover("boss", reason, null);
         return false;
     }
 
     private boolean observedWithoutConflict(Page page, boolean requireClear) {
         var signal = observations.get(page);
         if (observationLost || signal == null) return false;
-        Object observed = signal.evaluate("""
+        Object observed;
+        try {
+            observed = signal.evaluate("""
                 (s, clear) => {
-                  if (s.root !== document.documentElement || !s.root.isConnected || s.interrupted || (clear && s.layer))
-                    return null;
+                  if (s.prompt) return s.prompt;
+                  if (s.root !== document.documentElement || !s.root.isConnected) return 'document-replaced';
+                  if (s.interrupted || (clear && s.layer)) return null;
                   const titles = [...s.titles];
                   s.titles.clear();
                   return titles;
                 }
                 """, requireClear);
-        return !observationLost && observed instanceof List<?> titles && titles.stream().allMatch(title ->
-                title instanceof String text && DeliverySafetyGuard.detectPageRiskAnomaly("boss", null, text, null) == null);
+        } catch (PlaywrightException lost) {
+            observationLost = true;
+            log.debug("本岗会话观察已中断：{}", lost.getClass().getSimpleName());
+            return false;
+        }
+        if (observed instanceof String marker) {
+            if (PlatformFeedback.BOSS_PAGE_PROMPTS.contains(marker)) {
+                observationRisk = true;
+                guard.tripForHumanTakeover("boss", PlatformFeedback.bossPromptRisk(marker).pauseMessage(), null);
+            } else {
+                guard.tripForHumanTakeover("boss", "会话观察中断，无法确认是否已发送，请在原平台核实", null);
+            }
+            return false;
+        }
+        if (observationLost || !(observed instanceof List<?> titles)) return false;
+        for (Object title : titles) {
+            if (!(title instanceof String text)) return false;
+            if (DeliverySafetyGuard.detectPageRiskAnomaly("boss", null, text, null) != null) {
+                observationRisk = true;
+                return false;
+            }
+        }
+        return true;
     }
 
     private boolean accountGateObserved(Page page) {
-        if (observationRisk) return true;
-        if (!page.isClosed()) {
-            var signal = PlatformFeedback.inspect(page, "boss");
-            if (signal == PlatformFeedback.Signal.LIMIT || signal == PlatformFeedback.Signal.RESTRICTED
-                    || signal == PlatformFeedback.Signal.UNKNOWN) return true;
-        }
-        for (JSHandle observation : new ArrayList<>(observations.values())) {
-            try {
-                if (Boolean.TRUE.equals(observation.evaluate("s => !!s.riskSeen"))) return true;
-            } catch (PlaywrightException unavailable) {
-                observationLost = true;
-                log.debug("读取本岗风险观察状态失败：{}", unavailable.getClass().getSimpleName());
-            }
-        }
-        return false;
+        if (!feedbackIntact(page, false) || page.isClosed()) return true;
+        var signal = PlatformFeedback.inspect(page, "boss");
+        return signal == PlatformFeedback.Signal.LIMIT || signal == PlatformFeedback.Signal.RESTRICTED
+                || signal == PlatformFeedback.Signal.UNKNOWN;
     }
 
     boolean canDeferCurrentReview(Page page) {
@@ -625,13 +688,24 @@ final class BossChatNavigator implements AutoCloseable {
         return true;
     }
 
-    boolean readyForSelectedEntry(Locator button, boolean repeat) {
+    boolean entryIdentityIntact() {
         return popups.isEmpty() && !origin.isClosed() && DeliverySelection.matchesTarget(selected, origin.url())
-                && currentJobLinkMatches(origin, true)
-                && button.count() == 1 && button.isVisible() && !button.isDisabled()
+                && currentJobLinkMatches(origin, true);
+    }
+
+    boolean entryControlsReady(Locator button, boolean repeat) {
+        return button.count() == 1 && button.isVisible() && !button.isDisabled()
                 && (repeat ? "继续沟通" : "立即沟通").equals(button.innerText().strip())
-                && origin.locator(EXISTING_CHAT).count() == 0 && findConfirmation(origin) == null
-                && PlatformFeedback.inspect(origin, "boss") == PlatformFeedback.Signal.CLEAR;
+                && origin.locator(EXISTING_CHAT).count() == 0 && findConfirmation(origin) == null;
+    }
+
+    boolean readyForSelectedEntry(Locator button, boolean repeat) {
+        boolean ready = entryIdentityIntact() && entryControlsReady(button, repeat);
+        var signal = PlatformFeedback.inspect(origin, "boss");
+        if (signal == PlatformFeedback.Signal.LIMIT || signal == PlatformFeedback.Signal.RESTRICTED
+                || signal == PlatformFeedback.Signal.UNKNOWN)
+            guard.tripForHumanTakeover("boss", signal.pauseMessage(), null);
+        return ready && signal == PlatformFeedback.Signal.CLEAR;
     }
 
     private boolean authorizedRepeatDialog(Locator confirmation, PlatformFeedback.Signal signal) {

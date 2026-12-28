@@ -115,8 +115,10 @@ public abstract class StandardJobService extends ManagedJobService {
                 }
             }
             String outcome = run.stopped() ? "已停止" : run.pauseReason() == null ? "结束" : "已暂停";
-            lastSummary = label + (scan ? "预览" : items == null ? "自动投递" : "定向投递") + outcome + "："
-                    + (scan ? "达标 " + count + " 个，未发送" : "已点击 " + count
+            String action = "liepin".equals(platform) ? "发起沟通" : "申请职位";
+            String preview = scan ? unscoredPreview() : null;
+            lastSummary = label + (scan ? "预览" : (items == null ? "按规则" : "定向") + action) + outcome + "："
+                    + (scan ? (preview != null ? preview : "AI 达标 " + count + " 个") + "，未发送" : "已点击 " + count
                     + (items == null ? "" : "/" + items.size()) + " 个岗位，结果请在原平台核实")
                     + (run.pauseReason() == null ? "" : "；" + run.pauseReason());
             if (notified) notifications.onTaskFinish(platform, count, lastSummary);
@@ -127,8 +129,10 @@ public abstract class StandardJobService extends ManagedJobService {
         }
     }
 
+    @Override
     public Map<String, Object> getStatus() {
-        return Map.of("platform", getPlatformName(), "isRunning", isRunning(),
-                "isLoggedIn", playwrightManager.isLoggedIn(getPlatformName()), "lastSummary", lastSummary);
+        var status = super.getStatus();
+        status.put("lastSummary", lastSummary);
+        return status;
     }
 }

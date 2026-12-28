@@ -23,9 +23,9 @@ export function SearchJourney({ desk, preferences, compact }: {
         <FlowArt kind="file" />
         <span>导入简历<ArrowUpRight aria-hidden="true" /></span>
       </Link>
-      <Link prefetch={false} href="/assistant" aria-label="AI 匹配与优化：打开 AI 求职助理">
+      <Link prefetch={false} href="/assistant" aria-label="AI 匹配与优化（可选）：打开 AI 求职助理">
         <FlowArt kind="core" />
-        <span>AI 匹配与优化<ArrowUpRight aria-hidden="true" /></span>
+        <span>AI 匹配（可选）<ArrowUpRight aria-hidden="true" /></span>
       </Link>
       <Link prefetch={false} href="/candidates" aria-label="核对候选与投递">
         <FlowArt kind="result" />

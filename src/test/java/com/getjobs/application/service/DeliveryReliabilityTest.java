@@ -75,6 +75,7 @@ import static org.mockito.Mockito.*;
 /** 真实 SQLite 事务、调度和点击边界；页面、通知和招聘平台全部隔离。 */
 class DeliveryReliabilityTest {
     private final PlaywrightManager browser = mock(PlaywrightManager.class);
+    private final AiService ai = mock(AiService.class);
     private final JobStartGate gate = new JobStartGate();
     private final Locator button = mock(Locator.class);
     private final Job51JobService jobs = mock(Job51JobService.class);
@@ -108,10 +109,11 @@ class DeliveryReliabilityTest {
         interceptor.setTransactionAttributeSource(new AnnotationTransactionAttributeSource());
         proxy.addAdvice(interceptor);
         config = (ConfigService) proxy.getProxy();
+        when(ai.scoringKey()).thenReturn(AiService.ScoringKey.PRESENT);
         config.batchUpdateConfigs(Map.of(KEY_DAILY_LIMIT, "1", KEY_ENABLED, "false", KEY_MODE, "deliver",
                 KEY_PLATFORMS, "liepin", KEY_TIMES, "09:30", ResumeMatchService.KEY_CROSS_PLATFORM_DEDUP, "false"));
         risk = new AccountRiskService(config, null);
-        pool = spy(new ResumeMatchService(mock(JobMatchCandidateMapper.class), config, null,
+        pool = spy(new ResumeMatchService(mock(JobMatchCandidateMapper.class), config, ai,
                 null, null, null, null, new ObjectMapper()));
         ReflectionTestUtils.setField(pool, "accountRiskService", risk);
         doReturn(1L).when(pool).beginRound();
@@ -125,8 +127,8 @@ class DeliveryReliabilityTest {
         row.setDecision("MATCH");
         row.setDelivered(0);
         pool.attachDeliveryReviews(List.of(row), 70);
-        doReturn(List.of(row)).when(pool).findCandidatesByIds(List.of(1L));
-        selection = Map.of("candidateIds", List.of(1L), "expectedGreetings", Map.of("1", ""),
+        doReturn(List.of(row)).when(pool).findCandidatesByIds(List.of(1L), false);
+        selection = Map.of("sameAccount", true, "candidateIds", List.of(1L), "expectedGreetings", Map.of("1", ""),
                 "expectedReviews", Map.of("1", row.getDeliveryReview().revision()));
 
         var page = mock(Page.class);
@@ -231,6 +233,11 @@ class DeliveryReliabilityTest {
                 for (String body : List.of("", "{}", "{\"confirmed\":false}", "{\"confirmed\":\"true\"}")) {
                     assertTrue(http.post(endpoint, body, 400).contains("确认"));
                 }
+                when(ai.scoringKey()).thenReturn(AiService.ScoringKey.MISSING);
+                assertTrue(http.post(endpoint, confirmed, 400).contains("本人核对"));
+                when(ai.scoringKey()).thenReturn(AiService.ScoringKey.INVALID);
+                assertTrue(http.post(endpoint, confirmed, 400).contains("配置异常"));
+                when(ai.scoringKey()).thenReturn(AiService.ScoringKey.PRESENT);
                 assertTrue(http.post(endpoint, confirmed, 200).contains("已受理"));
             }
             verify(workers.getFirst(), times(2)).startAsync(eq(false), isNull(), isNull(), any());
@@ -253,7 +260,11 @@ class DeliveryReliabilityTest {
             assertEquals(2, scheduler.loadConfig().dailyLimit());
             assertFalse(scheduler.loadConfig().enabled());
             assertFalse(gate.busy());
-            var pending = pool.reserveDelivery("liepin", List.of(row));
+            // 核实过的旧岗不能再混入下面的两岗清单；另取一岗验证通用占位的 HTTP 边界。
+            var previous = new JobMatchCandidateEntity();
+            previous.setId(3L);
+            previous.setPlatform("liepin");
+            var pending = pool.reserveDelivery("liepin", List.of(previous));
             http.request("match/candidates", "DELETE", "", base, 409);
             http.post("match/ack-delivery", "{\"reviewed\":true,\"id\":\"old\"}", 409);
             http.post("match/ack-delivery", json.writeValueAsString(Map.of("id", pending.id())), 400);
@@ -262,6 +273,9 @@ class DeliveryReliabilityTest {
             assertNull(pool.pendingDelivery());
             assertEquals(1, pool.getTodayDeliveredCount());
             verify(browser, never()).ensureReady();
+            assertTrue(pool.protectedFromAutomaticDelivery(previous.getId()));
+            assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                    () -> pool.checkRetryConfirmation(List.of(row, previous), null));
             var other = secondCandidate();
             withQueue(() -> {
                 assertTrue(api.deliverSelectedAcrossPlatforms(twoJobs(other)).getStatusCode().is2xxSuccessful());
@@ -333,6 +347,84 @@ class DeliveryReliabilityTest {
             assertTrue(scheduler.getStatusMap().get("lastSummary").toString().contains("额度已用完"));
             assertFalse(gate.busy());
         });
+    }
+
+    @Test void unknownProviderCannotArmRulesOrClickEvenWithLegacyCredentials() {
+        var service = new AiService(config, null);
+        try {
+            ReflectionTestUtils.setField(pool, "aiService", service);
+            config.writeConfig("AI_PROVIDER", "retired-provider");
+            var revision = scheduler.loadConfig().revision();
+            withQueue(() -> {
+                assertThrows(Rejected.class, () -> scheduler.startQueueRun("deliver", List.of("boss"), null, null, "桌面", null));
+                assertThrows(Rejected.class, () -> scheduler.updateIfCurrent(revision, true, null, null, null, null, "deliver", true));
+                assertTrue(tasks.isEmpty());
+                assertFalse(gate.busy());
+            });
+            var status = scheduler.getStatusMap();
+            assertEquals(false, status.get("noAiKey"));
+            assertTrue(String.valueOf(status.get("aiConfigError")).contains("服务商"));
+            config.writeConfig("API_KEY", "synthetic");
+            assertNotNull(pool.automaticStartBlock(), "不能读取过往的旧密钥来允许自动操作");
+            row.setPlatform("boss");
+            var guard = pool.createSafetyGuard(1);
+            assertFalse(DeliveryAttempt.click(pool, guard, "boss", List.of(row), () -> false, () -> true, button::click));
+            verify(button, never()).click();
+            assertEquals(0, pool.getTodayDeliveredCount());
+            assertNull(pool.pendingDelivery());
+        } finally {
+            service.closeHttpClient();
+        }
+    }
+
+    @Test void missingKeyDoesNotArmAutomaticTasksOrBlockPreview() {
+        config.writeConfig(KEY_PLATFORMS, "51job");
+        when(ai.scoringKey()).thenReturn(AiService.ScoringKey.MISSING);
+        var revision = scheduler.loadConfig().revision();
+        withQueue(() -> {
+            assertTrue(assertThrows(Rejected.class, () ->
+                    scheduler.startQueueRun("deliver", List.of("boss"), null, null, "桌面", null))
+                    .getMessage().contains("本人核对"));
+            assertThrows(Rejected.class, () -> scheduler.deliverNow(revision));
+            assertThrows(Rejected.class, () ->
+                    scheduler.updateIfCurrent(revision, true, null, null, null, null, "deliver", true));
+            assertFalse(scheduler.loadConfig().enabled());
+            assertEquals(true, scheduler.getStatusMap().get("noAiKey"));
+            assertTrue(tasks.isEmpty());
+            assertFalse(gate.busy());
+            assertTrue(scheduler.triggerNow(revision));
+            tasks.remove().run();
+            verify(jobs).executeDeliveryWithOptions(eq(true), isNull(), anyInt(), any(), any());
+            verify(button, never()).click();
+            assertEquals(0, pool.getTodayDeliveredCount());
+            assertNull(pool.pendingDelivery());
+            var saved = scheduler.updateIfCurrent(revision, true, null, null, null, null, "scan", false);
+            assertEquals(true, saved.get("enabled"));
+            assertEquals("scan", saved.get("mode"));
+        });
+    }
+
+    @Test void keyLostAfterAdmissionPreventsHandoffAndEvenALastMomentAutomaticClick() {
+        withQueue(() -> {
+            assertEquals(200, single.startLiepinJob(Map.of("confirmed", true)).getStatusCode().value());
+            when(ai.scoringKey()).thenReturn(AiService.ScoringKey.MISSING);
+            tasks.remove().run();
+            verify(browser, never()).ensureReady();
+            assertFalse(gate.busy());
+        });
+        row.setPlatform("boss");
+        row.setDecision("NO_AI");
+        var guard = pool.createSafetyGuard(1);
+        when(ai.scoringKey()).thenReturn(AiService.ScoringKey.PRESENT);
+        assertFalse(DeliveryAttempt.click(pool, guard, "boss", List.of(row), () -> false, () -> {
+            when(ai.scoringKey()).thenReturn(AiService.ScoringKey.MISSING);
+            return true;
+        }, button::click));
+        verify(button, never()).click();
+        assertTrue(guard.getTrippedReason().contains("本人核对"));
+        assertEquals(0, pool.getTodayDeliveredCount());
+        assertEquals(0, risk.getHourlyDeliveredCount());
+        assertNull(pool.pendingDelivery());
     }
 
     @Test void trialNeverDeliversEvenWhenSavedModeIsDelivery() {
@@ -430,7 +522,7 @@ class DeliveryReliabilityTest {
         var c = selectedBoss(13);
         var rows = List.of(a, b, c);
         pool.beginSelection(rows);
-        doReturn(List.of(a)).when(pool).findCandidatesByIds(List.of(a.getId()));
+        doReturn(List.of(a)).when(pool).findCandidatesByIds(List.of(a.getId()), false);
         doReturn(true).when(pool).isRecordedSelectionCurrent(b);
         var guard = pool.createSafetyGuard(3);
         assertFalse(DeliveryAttempt.perform(pool, guard, "boss", List.of(a), () -> false, () -> true,
@@ -490,7 +582,7 @@ class DeliveryReliabilityTest {
     @ValueSource(strings = {"transaction", "wrong-stage", "stop", "unselected", "wrong-platform"})
     void unsafeDeferralNeverReleasesTheSingleHold(String scenario) {
         var item = scenario.equals("wrong-platform") ? row : selectedBoss(55);
-        doReturn(List.of(item)).when(pool).findCandidatesByIds(List.of(item.getId()));
+        doReturn(List.of(item)).when(pool).findCandidatesByIds(List.of(item.getId()), false);
         doReturn(true).when(pool).isRecordedSelectionCurrent(item);
         if (!scenario.equals("unselected")) pool.beginSelection(List.of(item));
         var guard = pool.createSafetyGuard(1);
@@ -528,10 +620,10 @@ class DeliveryReliabilityTest {
             case "image" -> SelectedDeliveryQueue.Reason.IMAGE_UNVERIFIED;
             default -> SelectedDeliveryQueue.Reason.PLATFORM_IMAGE_UNVERIFIED;
         };
-        doReturn(List.of(item)).when(pool).findCandidatesByIds(List.of(item.getId()));
+        doReturn(List.of(item)).when(pool).findCandidatesByIds(List.of(item.getId()), false);
         assertFalse(DeliveryAttempt.perform(pool, guard, "boss", List.of(item), () -> false,
                 () -> pool.isSelectionCurrent(item), () -> {
-                    doReturn(List.of(changed)).when(pool).findCandidatesByIds(List.of(item.getId()));
+                    doReturn(List.of(changed)).when(pool).findCandidatesByIds(List.of(item.getId()), false);
                     if (stage.equals("entry")) throw new DeliveryAttempt.ForReview(reason);
                     pool.noteSelectedSignal(item, stage.equals("platform-image")
                             ? SelectedDeliveryQueue.Reason.PLATFORM_TEXT : SelectedDeliveryQueue.Reason.TEXT);
@@ -564,12 +656,35 @@ class DeliveryReliabilityTest {
         var ready = pool.selectedBatch();
         var remaining = rows.subList(4, 19);
         var ref = new SelectedDeliveryQueue.Reference(ready.id(), ready.version());
-        doReturn(remaining).when(pool).findCandidatesByIds(remaining.stream().map(JobMatchCandidateEntity::getId).toList());
+        doReturn(remaining).when(pool).findCandidatesByIds(remaining.stream().map(JobMatchCandidateEntity::getId).toList(), false);
         assertEquals(remaining, pool.reviewSelection(ref).items());
         assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> pool.resumeSelection(ref, rows));
         pool.resumeSelection(ref, remaining);
         assertEquals(4, pool.getTodayDeliveredCount());
         assertTrue(pool.protectedFromAutomaticDelivery(rows.get(3).getId()));
+    }
+
+    @Test void missingLegacyBeforeAttemptIdsRemainProtectedUntilSingleReview() throws Exception {
+        config.writeConfig(KEY_DAILY_LIMIT, "5");
+        var row = selectedBoss(90);
+        pool.beginSelection(List.of(row));
+        pool.checkSelectedItem(row);
+        assertTrue(pool.deferBeforeAttempt(row));
+        var batch = pool.selectedBatch();
+        pool.acknowledgeDeferred(new SelectedDeliveryQueue.Reference(batch.id(), batch.version()));
+        var json = new ObjectMapper();
+        var legacy = (com.fasterxml.jackson.databind.node.ObjectNode)
+                json.readTree(config.getConfigValue(SelectedDeliveryQueue.KEY));
+        assertEquals(90L, legacy.at("/beforeAttemptIds/0").asLong());
+        legacy.remove("beforeAttemptIds");
+        config.writeConfig(SelectedDeliveryQueue.KEY, legacy.toString());
+
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> pool.checkRetryConfirmation(List.of(row), null),
+                "旧记录缺少 beforeAttemptIds 时不得推断为从未点击");
+        assertEquals("REVIEWED", pool.selectedBatch().items().getFirst().state().name());
+        assertFalse(pool.selectedBatch().items().getFirst().beforeAttempt(), "旧记录不得向页面宣称未发送");
+        assertTrue(pool.protectedFromAutomaticDelivery(row.getId()));
     }
 
     @Test void preAttemptBossFailureIsIsolatedWithoutCreatingAChargedDeliveryAttempt() {
@@ -585,6 +700,7 @@ class DeliveryReliabilityTest {
         assertEquals("DEFERRED", deferred.items().getFirst().state().name());
         assertEquals("ENTRY_UNVERIFIED", deferred.items().getFirst().reason().name());
         assertNull(deferred.items().getFirst().attemptedAt());
+        assertTrue(deferred.items().getFirst().beforeAttempt());
         assertEquals(1, pool.deferredBeforeAttemptCount(List.of(first, second)));
         assertTrue(pool.selectionSettled(List.of(first)));
         assertFalse(pool.selectionSettled(List.of(first, second)));
@@ -597,11 +713,30 @@ class DeliveryReliabilityTest {
         var reviewed = pool.selectedBatch().items().getFirst();
         assertEquals("REVIEWED", reviewed.state().name());
         assertNull(reviewed.attemptedAt());
+        assertTrue(reviewed.beforeAttempt());
         assertEquals(0, pool.deferredBeforeAttemptCount(List.of(first, second)));
         assertTrue(pool.protectedFromAutomaticDelivery(first.getId()));
         assertFalse(pool.deferBeforeAttempt(first));
         assertEquals(0, pool.getTodayDeliveredCount());
         assertEquals(slotsBefore, pool.deliverySlots());
+        pool.skipSelected(second, SelectedDeliveryQueue.Reason.FILTERED);
+        pool.beginSelection(List.of(row));
+        pool.skipSelected(row, SelectedDeliveryQueue.Reason.FILTERED);
+        var restarted = new ResumeMatchService(mock(JobMatchCandidateMapper.class), config, ai,
+                null, null, null, null, new ObjectMapper());
+        assertTrue(restarted.protectedFromAutomaticDelivery(first.getId()));
+        assertDoesNotThrow(() -> restarted.beginSelection(List.of(first)), "发送前隔离即使换批也能本人正常选择");
+        assertFalse(restarted.selectedBatch().items().getFirst().beforeAttempt(),
+                "新批次 WAITING 不得继承上一批的发送前证据");
+        restarted.checkSelectedItem(first);
+        assertFalse(restarted.selectedBatch().items().getFirst().beforeAttempt(), "CHECKING 不是未发送证明");
+        ReflectionTestUtils.setField(restarted, "accountRiskService", risk);
+        var reservation = restarted.reserveDelivery("boss", List.of(first));
+        assertFalse(restarted.selectedBatch().items().getFirst().beforeAttempt(), "在途操作不能沿用未发送证明");
+        restarted.acknowledgeDelivery(reservation.id());
+        assertFalse(restarted.selectedBatch().items().getFirst().beforeAttempt());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> restarted.checkRetryConfirmation(List.of(first), null));
     }
 
     @Test void preAttemptDeferralCannotClearAnExistingDeliveryReservation() {
@@ -752,8 +887,8 @@ class DeliveryReliabilityTest {
         second.setDelivered(0);
         second.setScore(95);
         pool.attachDeliveryReviews(List.of(second), 70);
-        doReturn(List.of(row, second)).when(pool).findCandidatesByIds(List.of(1L, 2L));
-        Map<String, Object> batch = Map.of("candidateIds", List.of(1L, 2L),
+        doReturn(List.of(row, second)).when(pool).findCandidatesByIds(List.of(1L, 2L), false);
+        Map<String, Object> batch = Map.of("sameAccount", true, "candidateIds", List.of(1L, 2L),
                 "expectedGreetings", Map.of("1", "", "2", ""), "expectedReviews",
                 Map.of("1", row.getDeliveryReview().revision(), "2", second.getDeliveryReview().revision()));
         withQueue(() -> {
@@ -894,9 +1029,9 @@ class DeliveryReliabilityTest {
         second.setDecision("MATCH");
         second.setDelivered(0);
         pool.attachDeliveryReviews(List.of(second), 70);
-        doReturn(List.of(row, second)).when(pool).findCandidatesByIds(List.of(1L, 2L));
+        doReturn(List.of(row, second)).when(pool).findCandidatesByIds(List.of(1L, 2L), false);
         doReturn(false).when(pool).markCandidateAction(row);
-        Map<String, Object> batch = Map.of("candidateIds", List.of(1L, 2L),
+        Map<String, Object> batch = Map.of("sameAccount", true, "candidateIds", List.of(1L, 2L),
                 "expectedGreetings", Map.of("1", "", "2", ""), "expectedReviews",
                 Map.of("1", row.getDeliveryReview().revision(), "2", second.getDeliveryReview().revision()));
         withQueue(() -> {
@@ -1167,14 +1302,15 @@ class DeliveryReliabilityTest {
         second.setDecision("MATCH");
         second.setDelivered(0);
         pool.attachDeliveryReviews(List.of(second), 70);
-        doReturn(List.of(row, second)).when(pool).findCandidatesByIds(List.of(1L, 2L));
-        doReturn(List.of(second)).when(pool).findCandidatesByIds(List.of(2L));
+        doReturn(List.of(row, second)).when(pool).findCandidatesByIds(List.of(1L, 2L), false);
+        doReturn(List.of(second)).when(pool).findCandidatesByIds(List.of(2L), false);
         config.writeConfig(KEY_DAILY_LIMIT, "5");
         return second;
     }
 
     private Map<String, Object> twoJobs(JobMatchCandidateEntity second) {
-        return Map.of("candidateIds", List.of(1L, 2L), "expectedGreetings", Map.of("1", "", "2", ""),
+        return Map.of("sameAccount", true, "manual", "NO_AI".equals(row.getDecision()),
+                "candidateIds", List.of(1L, 2L), "expectedGreetings", Map.of("1", "", "2", ""),
                 "expectedReviews", Map.of("1", row.getDeliveryReview().revision(), "2", second.getDeliveryReview().revision()));
     }
 
@@ -1214,13 +1350,27 @@ class DeliveryReliabilityTest {
     private Map<String, Object> continuation(JobMatchCandidateEntity job) {
         var current = batch();
         return Map.of("batchId", current.path("id").asText(), "version", current.path("version").asLong(),
-                "confirmed", true, "sameAccount", true, "candidateIds", List.of(job.getId()),
+                "confirmed", true, "sameAccount", true, "manual", "NO_AI".equals(job.getDecision()), "candidateIds", List.of(job.getId()),
                 "expectedGreetings", Map.of(job.getId().toString(), ""),
                 "expectedReviews", Map.of(job.getId().toString(), job.getDeliveryReview().revision()));
     }
 
-    @Test void resumingRequiresOriginalAccountConfirmationAndOnlyAcceptsUntouchedRowsOnce() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void resumingRequiresOriginalAccountConfirmationAndOnlyAcceptsUntouchedRowsOnce(boolean manual) {
         var second = secondCandidate();
+        if (manual) {
+            when(ai.scoringKey()).thenReturn(AiService.ScoringKey.MISSING);
+            for (var candidate : List.of(row, second)) {
+                candidate.setDecision("NO_AI");
+                candidate.setScore(0);
+                doReturn(List.of()).when(pool).findCandidatesByIds(List.of(candidate.getId()), false);
+                doReturn(List.of(candidate)).when(pool).findCandidatesByIds(List.of(candidate.getId()), true);
+            }
+            pool.attachDeliveryReviews(List.of(row, second), 70, true);
+            doReturn(List.of()).when(pool).findCandidatesByIds(List.of(1L, 2L), false);
+            doReturn(List.of(row, second)).when(pool).findCandidatesByIds(List.of(1L, 2L), true);
+        }
         var detail = browser.getLiepinPage().context().newPage();
         var receipt = contactReceipt(detail);
         doThrow(new IllegalStateException("lost")).doAnswer(call -> { receipt.set(true); return null; }).when(button).click();
@@ -1234,6 +1384,14 @@ class DeliveryReliabilityTest {
             assertEquals(409, api.resumeBatch(saved).getStatusCode().value());
             assertEquals(409, api.resumeBatch(continuation(row)).getStatusCode().value());
             var proceed = continuation(second);
+            var ready = (SelectedDeliveryQueue.Review) api.reviewBatch(proceed).getBody().get("data");
+            assertEquals(List.of(second), ready.items());
+            assertTrue(ready.blockedIds().isEmpty());
+            if (manual) {
+                var wrongMode = new java.util.HashMap<>(proceed);
+                wrongMode.remove("manual");
+                assertEquals(409, api.resumeBatch(wrongMode).getStatusCode().value());
+            }
             var noAccount = new java.util.HashMap<>(proceed);
             noAccount.remove("sameAccount");
             assertEquals(400, api.resumeBatch(noAccount).getStatusCode().value());
@@ -1243,7 +1401,7 @@ class DeliveryReliabilityTest {
             assertTrue(tasks.isEmpty());
             var original = second.getDeliveryReview();
             second.setSalary("材料变化");
-            pool.attachDeliveryReviews(List.of(second), 70);
+            pool.attachDeliveryReviews(List.of(second), 70, manual);
             assertEquals(409, api.resumeBatch(proceed).getStatusCode().value());
             assertEquals(409, api.resumeBatch(continuation(second)).getStatusCode().value());
             var preview = (SelectedDeliveryQueue.Review) api.reviewBatch(proceed).getBody().get("data");
@@ -1427,6 +1585,7 @@ class DeliveryReliabilityTest {
         assertNull(restarted.pendingDelivery());
         assertEquals(1, restarted.getTodayDeliveredCount());
         restarted.skipSelected(second, SelectedDeliveryQueue.Reason.FILTERED);
+        confirmSingleRetry(restarted);
         restarted.beginSelection(List.of(row));
         // 只有本人另开清单并完成本岗操作，才结束对原编号的自动防重。
         var explicit = restarted.reserveDelivery("liepin", List.of(row));
@@ -1474,7 +1633,7 @@ class DeliveryReliabilityTest {
         assertTrue(pool.protectedFromAutomaticDelivery(row.getId()));
         assertFalse(pool.protectedFromAutomaticDelivery(33L));
         assertEquals("[1]", config.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED"));
-        var restarted = new ResumeMatchService(mock(JobMatchCandidateMapper.class), config, null,
+        var restarted = new ResumeMatchService(mock(JobMatchCandidateMapper.class), config, ai,
                 null, null, null, null, new ObjectMapper());
         ReflectionTestUtils.setField(restarted, "accountRiskService", risk);
         assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
@@ -1489,11 +1648,106 @@ class DeliveryReliabilityTest {
         var next = restarted.reserveDelivery("liepin", List.of(other));
         restarted.finishDelivery(next.id());
         assertTrue(restarted.protectedFromAutomaticDelivery(row.getId()));
+        confirmSingleRetry(restarted);
         restarted.beginSelection(List.of(row));
         var explicit = restarted.reserveDelivery("liepin", List.of(row));
         restarted.finishDelivery(explicit.id());
         assertFalse(restarted.protectedFromAutomaticDelivery(row.getId()));
         assertEquals(3, restarted.getTodayDeliveredCount());
+    }
+
+    private void confirmSingleRetry(ResumeMatchService service) {
+        var rows = List.of(row);
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> service.beginSelection(rows));
+        service.attachDeliveryReviews(rows, 70);
+        assertNotNull(row.getRetryReview());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> service.beginSelection(rows),
+                "看到单岗入口不代表确认再次尝试");
+        service.checkRetryConfirmation(rows, row.getRetryReview());
+    }
+
+    @Test void singleRetryCannotBeSmuggledReplayedOrReusedAcrossAQueueChange() throws Exception {
+        var other = secondCandidate();
+        var stale = DeliverySelection.parse(selection).resolve(pool, null);
+        pool.beginSelection(List.of(row));
+        pool.acknowledgeDelivery(pool.reserveDelivery("liepin", List.of(row)).id());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> pool.beginSelection(stale));
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> DeliverySelection.parse(selection).resolve(pool, "liepin"));
+        var request = new java.util.HashMap<>(selection);
+        for (Object bad : List.of(true, 1, "", "true", "broken")) {
+            request.put("confirmedRetry", bad);
+            assertThrows(IllegalArgumentException.class, () -> DeliverySelection.parse(request));
+        }
+        pool.attachDeliveryReviews(List.of(row), 70);
+        request.put("confirmedRetry", row.getRetryReview());
+        var retry = DeliverySelection.parse(request);
+        var resolved = retry.resolve(pool, null);
+        var mixed = new java.util.HashMap<>(request);
+        mixed.put("candidateIds", List.of(1L, 2L));
+        mixed.put("expectedReviews", Map.of("1", row.getDeliveryReview().revision(), "2", other.getDeliveryReview().revision()));
+        mixed.put("expectedGreetings", Map.of("1", "", "2", ""));
+        assertThrows(IllegalArgumentException.class, () -> DeliverySelection.parse(mixed));
+        mixed.remove("confirmedRetry");
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> DeliverySelection.parse(mixed).resolve(pool, null));
+        assertEquals(1, pool.getTodayDeliveredCount());
+        pool.beginSelection(resolved);
+        var waiting = pool.selectedBatch();
+        var ref = new SelectedDeliveryQueue.Reference(waiting.id(), waiting.version());
+        var review = pool.reviewSelection(ref);
+        var renewed = review.items().getFirst().getRetryReview();
+        assertNotNull(renewed);
+        assertNotEquals(request.get("confirmedRetry"), renewed);
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> pool.resumeSelection(ref, resolved));
+        request.put("confirmedRetry", renewed);
+        pool.resumeSelection(ref, DeliverySelection.parse(request).resolve(pool, "liepin"));
+        pool.acknowledgeDelivery(pool.reserveDelivery("liepin", List.of(row)).id());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class, () -> retry.resolve(pool, null),
+                "另一次回执不明、材料未变也不能重放旧确认");
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> DeliverySelection.parse(request).resolve(pool, null));
+        assertEquals(2, pool.getTodayDeliveredCount());
+        assertTrue(pool.protectedFromAutomaticDelivery(1L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void laterPreClickIsolationDoesNotEraseAnEarlierUncertainClick(boolean automatic) throws Exception {
+        var item = selectedBoss(93);
+        item.setDecision("MATCH");
+        item.setScore(90);
+        item.setGreetingDraft("本人核对");
+        pool.attachDeliveryReviews(List.of(item), 70);
+        if (!automatic) pool.beginSelection(List.of(item));
+        pool.acknowledgeDelivery(pool.reserveDelivery("boss", List.of(item)).id());
+        pool.attachDeliveryReviews(List.of(item), 70);
+        pool.checkRetryConfirmation(List.of(item), item.getRetryReview());
+        pool.beginSelection(List.of(item));
+        pool.checkSelectedItem(item);
+        assertTrue(pool.deferBeforeAttempt(item));
+        var batch = pool.selectedBatch();
+        assertTrue(batch.items().getFirst().beforeAttempt(), "本次确实没有点击");
+        pool.acknowledgeDeferred(new SelectedDeliveryQueue.Reference(batch.id(), batch.version()));
+        assertFalse(pool.selectedBatch().items().getFirst().beforeAttempt(), "核实后不能覆盖更早的未知回执");
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> pool.checkRetryConfirmation(List.of(item), null));
+        assertEquals(1, pool.getTodayDeliveredCount());
+        var json = new ObjectMapper();
+        var damaged = (com.fasterxml.jackson.databind.node.ObjectNode) json.readTree(config.getConfigValue(SelectedDeliveryQueue.KEY));
+        assertTrue(damaged.path("beforeAttemptIds").isArray());
+        assertTrue(damaged.path("beforeAttemptIds").isEmpty());
+        damaged.remove("beforeAttemptIds");
+        config.writeConfig(SelectedDeliveryQueue.KEY, damaged.toString());
+        assertThrows(org.springframework.dao.OptimisticLockingFailureException.class,
+                () -> pool.checkRetryConfirmation(List.of(item), null),
+                "旧版只记得最近一次未点击，不能清除更早的回执不明保护");
+        pool.attachDeliveryReviews(List.of(item), 70);
+        assertNotNull(item.getRetryReview());
+        assertDoesNotThrow(() -> pool.checkRetryConfirmation(List.of(item), item.getRetryReview()));
+        damaged.putArray("beforeAttemptIds").add(999);
+        config.writeConfig(SelectedDeliveryQueue.KEY, damaged.toString());
+        assertThrows(IllegalStateException.class, () -> pool.beginSelection(List.of(item)));
     }
 
     @Test void genericReviewAndReleaseRollBackTogether() {

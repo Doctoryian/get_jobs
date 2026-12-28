@@ -19,6 +19,8 @@ export interface BatchItem {
   companyName?: string | null
   jobName?: string | null
   attemptedAt?: string | null
+  /** 仅后端在有完整证据时返回；缺失表示历史未知。 */
+  beforeAttempt?: boolean
 }
 
 export interface SelectedBatch {
@@ -28,9 +30,15 @@ export interface SelectedBatch {
   items: BatchItem[]
 }
 
+export function beforeDeliveryAttempt(item: BatchItem) {
+  return item.beforeAttempt === true
+}
+
 export interface DeliveryStatus {
   busy: boolean
   running: boolean
+  noAiKey?: boolean
+  aiConfigError?: string
   deliverySlots: number
   hourlyRemaining?: number
   perRunLimit?: number
@@ -65,11 +73,13 @@ function validBatch(batch: SelectedBatch | null | undefined, hold: DeliveryStatu
       (bossOnlyReasons.includes(item.reason) && item.platform !== 'boss') ||
       (item.reason === 'APPLICATION' && !['51job', 'zhilian'].includes(item.platform))) return false
     const isolated = (deferredReasons as readonly string[]).includes(item.reason)
-    const preAttemptReview = item.reason === 'ENTRY_UNVERIFIED' &&
-      (item.state === 'DEFERRED' || item.state === 'REVIEWED') && item.attemptedAt == null
     const validAttemptTime = typeof item.attemptedAt === 'string' &&
       /^\d{4}-\d\d-\d\dT\d\d:\d\d(:\d\d)?$/.test(item.attemptedAt)
-    if (!preAttemptReview && (isolated !== (item.attemptedAt != null) || (isolated && !validAttemptTime))) return false
+    if (item.beforeAttempt !== undefined && typeof item.beforeAttempt !== 'boolean') return false
+    // 旧记录或更早的回执不明：允许显示已核实的历史，但不能据此断言从未点击。
+    if (item.reason === 'ENTRY_UNVERIFIED' && item.attemptedAt == null) {
+      if (item.state !== 'REVIEWED' && !beforeDeliveryAttempt(item)) return false
+    } else if (beforeDeliveryAttempt(item) || isolated !== (item.attemptedAt != null) || (isolated && !validAttemptTime)) return false
     ids.add(item.candidateId)
     if (item.state === 'UNCERTAIN' || item.state === 'TEXT_UNCERTAIN') {
       if (!hold || hold.batchId !== batch.id || hold.platform !== item.platform || !Array.isArray(hold.candidateIds) ||
@@ -83,6 +93,8 @@ function validBatch(batch: SelectedBatch | null | undefined, hold: DeliveryStatu
 export function isDeliveryStatus(data: unknown): data is DeliveryStatus {
   const state = data as DeliveryStatus | null
   if (!state || typeof state.busy !== 'boolean' || typeof state.running !== 'boolean' ||
+    (state.noAiKey !== undefined && typeof state.noAiKey !== 'boolean') ||
+    (state.aiConfigError !== undefined && (typeof state.aiConfigError !== 'string' || !state.aiConfigError.trim() || state.noAiKey)) ||
     !Number.isSafeInteger(state.deliverySlots) || state.deliverySlots < 0 ||
     !Number.isSafeInteger(state.dailyLimit) || state.dailyLimit < 1 || state.dailyLimit > 80 ||
     (state.todayDeliveredCount !== null && (!Number.isSafeInteger(state.todayDeliveredCount) || state.todayDeliveredCount < 0)) ||
@@ -125,7 +137,7 @@ export function deliveryBlock(status?: DeliveryStatus | null, count = 1, scope: 
       return '上批还有待核实岗位，请先在「最近定向任务」中集中核实'
   }
   if (!Number.isSafeInteger(status.deliverySlots) || status.deliverySlots < 0) return '未能核实可用额度，请刷新'
-  if (status.deliverySlots === 0) return '当前没有可用投递额度'
+  if (status.deliverySlots === 0) return '当前没有可用对外操作额度'
   return count > status.deliverySlots ? `本次最多可操作 ${status.deliverySlots} 个岗位，请减少勾选后重新核对` : ''
 }
 
@@ -134,6 +146,17 @@ export function bossDetailBlock(count: number, quota?: { remainingCardClicks?: n
   const left = Math.min(quota.remainingCardClicks, quota.maxCardClicksPerRun ?? quota.remainingCardClicks)
   if (!Number.isSafeInteger(left) || left < 0) return '暂时无法核实 BOSS 详情额度，请刷新'
   return count > left ? `本轮 BOSS 详情最多复核 ${left} 个岗位，请减少勾选` : ''
+}
+
+export function platformAction(platform: string) {
+  if (platform === 'boss' || platform === 'liepin') return '发起沟通'
+  if (platform === '51job' || platform === 'zhilian') return '申请职位'
+  return '沟通或申请'
+}
+
+export function selectedAction(platforms: string[]) {
+  const actions = new Set(platforms.map(platformAction))
+  return actions.size === 1 ? platformAction(platforms[0]) : '沟通或申请'
 }
 
 export function actionPreview(platforms: string[]) {

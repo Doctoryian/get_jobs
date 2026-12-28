@@ -79,7 +79,8 @@ public record CandidateView(String radar, String sort, String signal, Long round
             if (checkEligibility()) review.accept(chunk);
             for (var row : chunk) {
                 if (checkEligibility()) {
-                    boolean eligible = row.getDeliveryReview() != null && row.getDeliveryReview().revision() != null;
+                    boolean eligible = row.getRetryReview() == null && row.getDeliveryReview() != null
+                            && row.getDeliveryReview().revision() != null;
                     if (eligible != "READY".equals(lane)) continue;
                 }
                 if (onlyDoubleRest && !CandidateCare.doubleRest(row)) continue;

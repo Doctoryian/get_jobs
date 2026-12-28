@@ -79,6 +79,9 @@ public final class SelectedDeliveryQueue {
     record Entry(long candidateId, String platform, String revision, String family, State state, Reason reason,
                  String attemptedAt) {
         Entry change(State next, Reason why) { return new Entry(candidateId, platform, revision, family, next, why, attemptedAt); }
+        boolean beforeAttempt() {
+            return "boss".equals(platform) && reason == Reason.ENTRY_UNVERIFIED && attemptedAt == null;
+        }
         boolean validState() {
             if (attemptedAt != null) {
                 LocalDateTime.parse(attemptedAt);
@@ -115,12 +118,16 @@ public final class SelectedDeliveryQueue {
     }
 
     record Batch(String id, long version, String startedAt, String reservation, List<Entry> items, List<Hint> hints,
-                 Set<Long> reviewedIds) {
+                 Set<Long> reviewedIds, Set<Long> beforeAttemptIds) {
         Batch {
             if (!UUID.fromString(id).toString().equals(id) || hints.size() > 30) throw damaged();
             hints = List.copyOf(hints);
             reviewedIds = Set.copyOf(reviewedIds);
             if (reviewedIds.stream().anyMatch(value -> value < 1 || value > 9_007_199_254_740_991L)) throw damaged();
+            // 旧版没有 beforeAttemptIds；缺字段时无法证明“从未点击”，必须保守保护，不能凭当前状态推断历史。
+            if (beforeAttemptIds == null) beforeAttemptIds = Set.of();
+            beforeAttemptIds = Set.copyOf(beforeAttemptIds);
+            if (!reviewedIds.containsAll(beforeAttemptIds)) throw damaged();
             LocalDateTime.parse(startedAt);
             if (version < 1 || version > 9_007_199_254_740_991L || items.isEmpty() || items.size() > 300) throw damaged();
             items = List.copyOf(items);
@@ -132,6 +139,8 @@ public final class SelectedDeliveryQueue {
                         || !item.family().matches("[a-f0-9]{64}") || item.state() == null
                         || item.reason() == null || !item.validState()) throw damaged();
                 if (item.state().pending()) pending++;
+                if (item.state() == State.REVIEWED && !item.beforeAttempt() && beforeAttemptIds.contains(item.candidateId()))
+                    throw damaged();
             }
             if (reservation != null && !UUID.fromString(reservation).toString().equals(reservation)) throw damaged();
             if (pending != (reservation == null ? 0 : 1)) throw damaged();
@@ -153,12 +162,19 @@ public final class SelectedDeliveryQueue {
                     }
                     // 解除占位不等于确定未发出。替换批次也不能让定时任务重试这个编号。
                     var protectedIds = new HashSet<>(reviewedIds);
+                    var before = new HashSet<>(beforeAttemptIds);
                     switch (changed.state()) {
-                        case REVIEWED -> protectedIds.add(candidate);
-                        case INITIATED, CONFIRMED, PARTIAL -> protectedIds.remove(candidate);
+                        case REVIEWED -> {
+                            protectedIds.add(candidate);
+                            before.remove(candidate);
+                        }
+                        case INITIATED, CONFIRMED, PARTIAL -> {
+                            protectedIds.remove(candidate);
+                            before.remove(candidate);
+                        }
                         default -> { /* 未操作或仍未确认，保留既有保护 */ }
                     }
-                    return new Batch(id, version + 1, startedAt, hold, next, history, protectedIds);
+                    return new Batch(id, version + 1, startedAt, hold, next, history, protectedIds, before);
                 }
             }
             throw stale();
@@ -176,7 +192,7 @@ public final class SelectedDeliveryQueue {
     }
 
     public record Item(long candidateId, String platform, State state, Reason reason, String jobName, String companyName,
-                       String attemptedAt) {}
+                       String attemptedAt, boolean beforeAttempt) {}
     public record View(String id, long version, String startedAt, List<Item> items) {}
     public record Reference(String batchId, long version) {
         public static Reference parse(Map<String, Object> body) {
@@ -247,7 +263,8 @@ public final class SelectedDeliveryQueue {
                 rows.stream().map(row -> new Entry(row.getId(), row.getPlatform(), row.getDeliveryReview().revision(),
                         family(row), State.WAITING, Reason.NONE, null)).toList(),
                 previous == null ? List.of() : previous.hints().stream().filter(Hint::recent).toList(),
-                previous == null ? Set.of() : previous.reviewedIds());
+                previous == null ? Set.of() : previous.reviewedIds(),
+                previous == null ? Set.of() : previous.beforeAttemptIds());
         save(batch);
         rows.forEach(row -> row.setSelectedBatchId(batch.id()));
     }
@@ -279,7 +296,8 @@ public final class SelectedDeliveryQueue {
             if (next < rows.size() && item.matches(rows.get(next))) next++;
         }
         if (next == 0 || next != rows.size()) throw stale();
-        save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null, batch.items(), batch.hints(), batch.reviewedIds()));
+        save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null, batch.items(), batch.hints(),
+                batch.reviewedIds(), batch.beforeAttemptIds()));
         rows.forEach(row -> row.setSelectedBatchId(batch.id()));
     }
 
@@ -287,34 +305,42 @@ public final class SelectedDeliveryQueue {
         var batch = requireUnfinished(ref);
         var ended = batch.items().stream().map(item -> item.state().unfinished()
                 ? item.change(State.ENDED, Reason.NONE) : item).toList();
-        save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null, ended, batch.hints(), batch.reviewedIds()));
+        save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null, ended, batch.hints(),
+                batch.reviewedIds(), batch.beforeAttemptIds()));
     }
 
     /** 本人核实当前版本的清单后一次写入。绝不解除在途占位、恢复任务或标记成功。 */
-    int acknowledgeDeferred(Reference ref) {
+    int acknowledgeDeferred(Reference ref, Set<Long> automaticReviewed) {
         var batch = load();
         if (batch == null || !batch.id().equals(ref.batchId()) || batch.version() != ref.version()
                 || batch.reservation() != null || !batch.needsReview()) throw stale();
         var protectedIds = new HashSet<>(batch.reviewedIds());
+        var before = new HashSet<>(batch.beforeAttemptIds());
         var changed = new ArrayList<Entry>();
         int count = 0;
         for (var item : batch.items()) {
             if (item.state() == State.DEFERRED) {
-                protectedIds.add(item.candidateId());
+                // 本次没点过，不能抵消更早定向或按规则找岗时可能已经发出的操作。
+                long id = item.candidateId();
+                boolean firstReview = protectedIds.add(id);
+                if (!item.beforeAttempt() || automaticReviewed.contains(id)) before.remove(id);
+                else if (firstReview) before.add(id);
                 item = item.change(State.REVIEWED, item.reason());
                 count++;
             }
             changed.add(item);
         }
-        save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null, changed, batch.hints(), protectedIds));
+        save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null, changed, batch.hints(), protectedIds, before));
         return count;
     }
 
     void retainReviewed(Batch batch, Set<Long> remaining) {
         if (!batch.reviewedIds().equals(remaining)) {
             if (batch.reservation() != null || !batch.reviewedIds().containsAll(remaining)) throw stale();
+            var before = new HashSet<>(batch.beforeAttemptIds());
+            before.retainAll(remaining);
             save(new Batch(batch.id(), batch.version() + 1, batch.startedAt(), null,
-                    batch.items(), batch.hints(), remaining));
+                    batch.items(), batch.hints(), remaining, before));
         }
     }
 

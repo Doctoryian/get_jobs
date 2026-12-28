@@ -12,6 +12,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/liepin/analysis/AnalysisContent'
 import PageHeader from '@/app/components/PageHeader'
 import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
+import { usePlatformDeliveryStatus } from '@/app/components/usePlatformDeliveryStatus'
 import { API_BASE } from '@/lib/api'
 
 interface LiepinConfig {
@@ -61,39 +62,18 @@ export default function LiepinPage() {
   const [saveResult, setSaveResult] = useState<{ success: boolean; message: string } | null>(null)
   const [isCustomCity, setIsCustomCity] = useState(false) // 是否手动输入城市
   const [isLoggedIn, setIsLoggedIn] = useState(false)
-  const [isDelivering, setIsDelivering] = useState(false)
-  const [lastSummary, setLastSummary] = useState('')
+  const { isDelivering, setIsDelivering, lastSummary, statusRead, stop, syncDeliveryStatus } = usePlatformDeliveryStatus('liepin')
   const [checkingLogin, setCheckingLogin] = useState(true)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showLogoutResultDialog, setShowLogoutResultDialog] = useState(false)
   const [logoutResult, setLogoutResult] = useState<{ success: boolean; message: string } | null>(null)
 
-  const syncDeliveryStatus = useCallback(async () => {
-    try {
-      const response = await fetch(`${API_BASE}/api/liepin/status`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) })
-      if (!response.ok) throw new Error(`HTTP ${response.status}`)
-      const data = await response.json()
-      if (typeof data?.isRunning === 'boolean') {
-        setIsDelivering(data.isRunning)
-        setLastSummary(typeof data.lastSummary === 'string' ? data.lastSummary : '')
-      }
-    } catch (error) {
-      console.warn('[猎聘] 投递状态刷新失败，保留上次状态', error)
-    }
-  }, [])
-
   useEffect(() => {
-    void syncDeliveryStatus()
-    const onFocus = () => { void syncDeliveryStatus() }
-    window.addEventListener('focus', onFocus)
-
     // 确保在客户端环境且 EventSource 可用
     if (typeof window === 'undefined' || typeof EventSource === 'undefined') {
       console.warn('EventSource 不可用，无法连接SSE')
       setCheckingLogin(false)
-      return () => {
-        window.removeEventListener('focus', onFocus)
-      }
+      return
     }
 
     const client = createSSEWithBackoff(`${API_BASE}/api/jobs/login-status/stream`, {
@@ -135,19 +115,8 @@ export default function LiepinPage() {
       ],
     })
 
-    return () => {
-      window.removeEventListener('focus', onFocus)
-      client.close()
-    }
-  }, [syncDeliveryStatus])
-
-  useEffect(() => {
-    if (!isDelivering) return
-    const timer = window.setInterval(() => {
-      void syncDeliveryStatus()
-    }, 4000)
-    return () => window.clearInterval(timer)
-  }, [isDelivering, syncDeliveryStatus])
+    return () => client.close()
+  }, [])
 
   // 将输入的逗号分隔字符串转换为 JSON 数组字符串保存到数据库
   const serializeKeywordsForDb = (display?: string): string => {
@@ -255,7 +224,7 @@ export default function LiepinPage() {
       <PageHeader
         icon={<BiSearch className="text-2xl" />}
         title="猎聘配置"
-        subtitle="配置猎聘平台的求职参数"
+        subtitle="抓岗预览不发消息。确认后在猎聘发起沟通，不代表已提交简历。"
         iconClass="text-white"
         accentBgClass="bg-purple-500"
         actions={
@@ -277,12 +246,14 @@ export default function LiepinPage() {
           <TabsTrigger value="analytics">投递分析</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="config" className="space-y-6 mt-6">
+        <TabsContent value="config" forceMount className="space-y-6 mt-6 data-[state=inactive]:hidden">
         <ResumeMatchPanel
           platform="liepin"
           isLoggedIn={isLoggedIn}
           isDelivering={isDelivering}
+          statusRead={statusRead}
           lastSummary={lastSummary}
+          stop={stop}
           onDeliveryStateChange={syncDeliveryStatus}
         />
         {/* 平台说明 */}
@@ -292,12 +263,12 @@ export default function LiepinPage() {
               <BiBriefcase className="text-primary" />
               猎聘平台说明
             </CardTitle>
-            <CardDescription>登录与投递操作提示</CardDescription>
+            <CardDescription>登录与沟通提示</CardDescription>
           </CardHeader>
           <CardContent>
             <div className="space-y-4">
               <p className="text-sm text-muted-foreground">请在浏览器标签页中登录 猎聘 平台，登录成功后系统会自动检测登录状态。</p>
-              <p className="text-sm text-muted-foreground">登录后，可按已保存的规则重新找岗并投递，也可在候选预览中仅投递已选岗位。</p>
+              <p className="text-sm text-muted-foreground">抓岗预览不会联系招聘方。即使不接入 AI，也能勾选岗位并在核对后发起沟通。沟通不等于简历送达，请到原平台核实。</p>
               <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
             </div>
           </CardContent>

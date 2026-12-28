@@ -142,7 +142,8 @@ public class ResumeMatchController {
             @RequestParam(value = "prefer", defaultValue = "") String prefer,
             @RequestParam(value = "commuteMax", required = false) Integer commuteMax,
             @RequestParam(value = "strict", defaultValue = "false") boolean strict,
-            @RequestParam(value = "review", defaultValue = "false") boolean review
+            @RequestParam(value = "review", defaultValue = "false") boolean review,
+            @RequestParam(value = "manual", defaultValue = "false") boolean manual
     ) {
         if (roundId != null && roundId < 1) return ResponseEntity.badRequest().body(Map.of("success", false, "message", "观察轮次无效"));
         var round = resumeMatchService.roundSummary(roundId);
@@ -157,8 +158,8 @@ public class ResumeMatchController {
             return ResponseEntity.badRequest().body(Map.of("success", false, "message", "候选岗位查询参数无效"));
         }
         var result = resumeMatchService.listCandidates(platform, minScore, onlyUndelivered, decision, query,
-                onlyDoubleRest, hideRedFlags, page, size, candidateId, options);
-        if (review) resumeMatchService.attachDeliveryReviews(result.items(), result.minimum());
+                onlyDoubleRest, hideRedFlags, page, size, candidateId, options, manual);
+        if (review) resumeMatchService.attachDeliveryReviews(result.items(), result.minimum(), manual);
         return ResponseEntity.ok(Map.of("success", true, "items", result.items(), "count", result.items().size(),
                 "total", result.total(), "page", result.page(), "size", result.size(), "minScore", result.minimum(),
                 "round", round));
@@ -288,6 +289,10 @@ public class ResumeMatchController {
     /** 跨平台批量勾选定向投递（自动按平台分组串行投递）。 */
     @PostMapping("/deliver-selected")
     public ResponseEntity<Map<String, Object>> deliverSelectedAcrossPlatforms(@RequestBody Map<String, Object> body) {
+        if (body == null || !Boolean.TRUE.equals(body.get("sameAccount"))) {
+            return ResponseEntity.badRequest().body(Map.of("success", false,
+                    "message", "请先核对所选平台仍是原登录账号，并确认本次岗位和材料"));
+        }
         try {
             Map<String, Object> res = scheduledDeliveryService.startSelectedBatchDelivery(DeliverySelection.parse(body), null);
             return ResponseEntity.ok(Map.of(

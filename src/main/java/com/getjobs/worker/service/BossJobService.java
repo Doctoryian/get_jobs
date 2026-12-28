@@ -13,7 +13,6 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -120,6 +119,7 @@ public class BossJobService extends ManagedJobService {
             if (worker != null || interruption != null) {
                 var report = worker != null ? worker.report(mode, interruption)
                         : new Boss.RunReport(mode, System.currentTimeMillis(), 0, 0, 0, 0, 0, 0, Map.of(), interruption);
+                if (scanOnly) report = report.withPreview(unscoredPreview());
                 lastRun = report;
                 if (report.stopReason() != null && !scanOnly) run.pause(report.stopReason());
                 String summary = report.summary();
@@ -133,10 +133,7 @@ public class BossJobService extends ManagedJobService {
 
     @Override
     public Map<String, Object> getStatus() {
-        Map<String, Object> status = new HashMap<>();
-        status.put("platform", PLATFORM);
-        status.put("isRunning", isRunning());
-        status.put("isLoggedIn", playwrightManager.isLoggedIn(PLATFORM));
+        var status = super.getStatus();
         status.put("lastRun", lastRun);
         return status;
     }

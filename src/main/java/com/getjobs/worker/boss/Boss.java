@@ -93,7 +93,18 @@ public class Boss {
     private String stopReason;
 
     public record RunReport(String mode, long finishedAt, int inspected, int details, int filtered, int eligible,
-                            int initiated, int imageConfirmed, Map<String, Integer> reasons, String stopReason) {
+                            int initiated, int imageConfirmed, Map<String, Integer> reasons, String stopReason,
+                            String unscoredPreview) {
+        public RunReport(String mode, long finishedAt, int inspected, int details, int filtered, int eligible,
+                         int initiated, int imageConfirmed, Map<String, Integer> reasons, String stopReason) {
+            this(mode, finishedAt, inspected, details, filtered, eligible, initiated, imageConfirmed, reasons, stopReason, null);
+        }
+
+        public RunReport withPreview(String preview) {
+            return new RunReport(mode, finishedAt, inspected, details, filtered, eligible, initiated, imageConfirmed,
+                    reasons, stopReason, preview);
+        }
+
         private String label() {
             return switch (mode) {
                 case "scan" -> "仅预览，不发送";
@@ -103,15 +114,17 @@ public class Boss {
         }
 
         public String brief() {
-            String outcome = "scan".equals(mode) ? "达标 " + eligible : "发起沟通 " + initiated;
+            String outcome = "scan".equals(mode) ? (unscoredPreview != null ? unscoredPreview : "AI 达标 " + eligible)
+                    : "发起沟通 " + initiated;
             String reason = stopReason != null ? stopReason : reasons.entrySet().stream()
                     .max(Map.Entry.comparingByValue()).map(e -> e.getKey() + " " + e.getValue()).orElse("");
             return label() + " · 详情 " + details + " · " + outcome + (reason.isBlank() ? "" : " · " + reason);
         }
 
         public String summary() {
-            String counts = String.format("%s · 检查 %d · 尝试查看详情 %d · 过滤 %d · 可处理 %d · 发起沟通 %d · 图片确认 %d",
-                    label(), inspected, details, filtered, eligible, initiated, imageConfirmed);
+            String counts = String.format("%s · 检查 %d · 尝试查看详情 %d · 过滤 %d · ", label(), inspected, details, filtered)
+                    + ("scan".equals(mode) ? (unscoredPreview != null ? unscoredPreview : "AI 达标 " + eligible)
+                    : String.format("可处理 %d · 发起沟通 %d · 图片确认 %d", eligible, initiated, imageConfirmed));
             StringJoiner notes = new StringJoiner("；");
             if (stopReason != null) notes.add(stopReason);
             reasons.forEach((name, n) -> notes.add(name + " " + n));
@@ -256,7 +269,7 @@ public class Boss {
     }
 
     /**
-     * 对用户在「候选 JD 匹配预览」中人工勾选的高分 Boss 岗位执行精准投递。
+     * 对本人已核对的 BOSS 岗位发起沟通，含 AI 达标和明确选择的无 AI 批次。
      */
     public int deliverCandidates(java.util.List<com.getjobs.application.entity.JobMatchCandidateEntity> candidates) {
         if (candidates == null || candidates.isEmpty()) {
@@ -313,7 +326,8 @@ public class Boss {
                 resumeMatchService.skipSelected(item, Reason.CLOSED);
                 continue;
             }
-            if (!"MATCH".equals(item.getDecision()) || !Integer.valueOf(0).equals(item.getDelivered())
+            boolean manualReview = resumeMatchService != null && resumeMatchService.isManualReviewCandidate(item);
+            if (!("MATCH".equals(item.getDecision()) || manualReview) || !Integer.valueOf(0).equals(item.getDelivered())
                     || (item.getBossFacts() != null && item.getBossFacts().blocked())) {
                 filter("已操作或命中过滤规则");
                 resumeMatchService.skipSelected(item, Reason.FILTERED);
@@ -339,7 +353,7 @@ public class Boss {
             job.setJobArea(item.getLocation() != null ? item.getLocation() : "");
             job.setJobInfo(item.getJdSummary() != null ? item.getJdSummary() : "");
             if (progressCallback != null) {
-                progressCallback.accept("精准投递已选岗位：" + job.getJobName(), i + 1, total);
+                progressCallback.accept("核对已选沟通岗位：" + job.getJobName(), i + 1, total);
             }
             String preferredMsg = item.getDeliveryReview().message();
             resumeMatchService.checkSelectedItem(item);
@@ -889,11 +903,20 @@ public class Boss {
                         matchedEvidence = scoreRes.matchedEvidence();
                         riskReason = scoreRes.riskReason();
                         if (!scoreRes.matched()) {
+                            var saved = saveBossCandidate(keyword, bossCompany, jobName, jobSalary, locationText,
+                                    detailUrlHint, jobEncryptId, jobDesc, candidateScore, scoreRes.decision(),
+                                    matchedEvidence, riskReason, null, false, routedVersionId, routedResumeLabel);
+                            if ("NO_AI".equals(scoreRes.decision())) {
+                                if (saved != null) {
+                                    note("未使用 AI 评分");
+                                    if (progressCallback != null) progressCallback.accept(
+                                            "已记录未评分岗位，请到「无 AI · 本人核对」查看：" + job.getJobName(), i + 1, count);
+                                }
+                                continue;
+                            }
                             filter("SKIP_AI".equals(scoreRes.decision()) ? "评分未达标" : "评分待核实");
                             log.info("AI未达标或未判定（{}，门槛{}），跳过投递（未打开聊天） | 简历：{} | 公司：{} | 岗位：{} | 薪资：{} | 原因：{}",
                                     scoreRes.decision(), minScore, routedResumeLabel, job.getCompanyName(), job.getJobName(), job.getSalary(), riskReason);
-                            saveBossCandidate(keyword, bossCompany, jobName, jobSalary, locationText, detailUrlHint, jobEncryptId, jobDesc,
-                                    candidateScore, scoreRes.decision(), matchedEvidence, riskReason, null, false, routedVersionId, routedResumeLabel);
                             if (progressCallback != null) {
                                 progressCallback.accept("岗位未达标或需核实，已跳过：" + job.getJobName(), i + 1, count);
                             }
@@ -1545,6 +1568,7 @@ public class Boss {
     private boolean deliverOnDetailPage(String keyword, Job job, String detailUrl, String preGeneratedAiMessage,
                                         Page existingPopup, JobMatchCandidateEntity candidate) {
         boolean initiated = false;
+        boolean selected = candidate != null && candidate.getSelectedBatchId() != null;
         var review = candidate == null ? null : candidate.getDeliveryReview();
         boolean allowRepeat = review == null ? Boolean.TRUE.equals(config.getAllowRepeatChat())
                 : review.repeatMessage() != null && Boolean.TRUE.equals(config.getAllowRepeatChat());
@@ -1552,14 +1576,23 @@ public class Boss {
         if (existingPopup == null && chatBlocked()) return false;
         Page detailPage = existingPopup != null ? existingPopup : page.context().newPage();
         try (BossChatNavigator navigator = new BossChatNavigator(detailPage)) {
-            boolean selected = candidate != null && candidate.getSelectedBatchId() != null;
             navigator.monitorSelection(selected ? candidate : null, safetyGuard);
             // 已产生的弹窗仍归本轮清理；停止或接管后不再发起导航，也不等待页面加载。
             if (chatBlocked()) return false;
             if (existingPopup == null) {
                 Response response = detailPage.navigate(detailUrl, new Page.NavigateOptions().setTimeout(20_000));
                 if (response != null && !response.ok()) {
-                    checkDetailPageRiskAndTrip(detailPage);
+                    // 拒绝访问页可能没有正文，不能作为普通的单岗入口缺失继续请求。
+                    String block = switch (response.status()) {
+                        case 401 -> "BOSS 返回 401，请先核实登录状态";
+                        case 403 -> "BOSS 返回 403，访问受限，请在原平台核实";
+                        case 429 -> "BOSS 返回 429，请求频率受限，请暂停操作";
+                        default -> null;
+                    };
+                    if (block != null) triggerBossTakeoverAlert("岗位详情", block);
+                    // 错误页也可能携带验证弹层；检查本身失败时不能当作普通的单岗 404。
+                    else if (!checkDetailPageRiskAndTrip(detailPage, selected) && selected && response.status() >= 500)
+                        stopRun("BOSS 服务暂不可用（HTTP " + response.status() + "），未点击，请稍后核实");
                     return note("详情访问失败，待核实");
                 }
             } else {
@@ -1606,16 +1639,18 @@ public class Boss {
                 }
                 if (chatBtn.count() > 1) return note("存在多个沟通入口，未点击，请核对原岗位");
                 if (chatBtn.count() == 1 && chatBtn.isVisible() && !chatBtn.isDisabled()) {
-                    String buttonText = chatBtn.textContent();
-                    if (buttonText != null && buttonText.contains("继续沟通")
-                            && !allowRepeat) {
+                    String buttonText = selected ? chatBtn.innerText().strip() : chatBtn.textContent();
+                    boolean followUp = selected ? "继续沟通".equals(buttonText)
+                            : buttonText != null && buttonText.contains("继续沟通");
+                    boolean firstContact = selected ? "立即沟通".equals(buttonText)
+                            : buttonText != null && buttonText.contains("立即沟通");
+                    if (followUp && !allowRepeat) {
                         if (selected) resumeMatchService.skipSelected(candidate, Reason.ALREADY);
                         return note("已沟通，未开启重复沟通");
                     }
-                    if (buttonText != null && (buttonText.contains("立即沟通")
-                            || (buttonText.contains("继续沟通") && allowRepeat))) {
+                    if (firstContact || followUp) {
                         foundChatBtn = true;
-                        repeatChat = buttonText.contains("继续沟通");
+                        repeatChat = followUp;
                         break;
                     }
                 }
@@ -1679,6 +1714,16 @@ public class Boss {
                     : (isValidString(aiMessage) ? aiMessage : config.getSayHi());
             if (message == null || message.isBlank()) return note("缺少开场白，未发送");
 
+            // 预留前只分类一次平台反馈；短暂的验证/限额提示不能被下一次空读降级为单岗问题。
+            if (selected) {
+                if (!navigator.entryIdentityIntact()) {
+                    stopRun("沟通前岗位或会话身份已变化，请重新核对本批");
+                    return false;
+                }
+                boolean ready = navigator.entryControlsReady(chatBtn, repeatChat);
+                if (PlatformFeedback.before(detailPage, candidate, resumeMatchService, safetyGuard)) return false;
+                if (!ready) return note("沟通入口或原有会话未就绪，未点击");
+            }
             eligible++;
             boolean repeat = repeatChat;
             initiated = DeliveryAttempt.perform(resumeMatchService, safetyGuard, "boss", List.of(candidate),
@@ -1700,6 +1745,10 @@ public class Boss {
             return initiated;
         } catch (com.microsoft.playwright.PlaywrightException failure) {
             log.warn("详情或沟通页面不可用：{}", failure.getClass().getSimpleName());
+            if (selected && !initiated && !limitReached && !safetyGuard.isTripped()) {
+                stopRun("页面状态无法核实，已暂停，请检查登录及页面状态");
+                return false;
+            }
             note("页面操作中断，需核实");
             return initiated;
         }
@@ -2669,9 +2718,13 @@ public class Boss {
 
 
     private boolean checkDetailPageRiskAndTrip(Page targetPage) {
+        return checkDetailPageRiskAndTrip(targetPage, false);
+    }
+
+    private boolean checkDetailPageRiskAndTrip(Page targetPage, boolean inspectLayers) {
         if (targetPage == null) return false;
         try {
-            var risk = PlatformFeedback.bossPageRisk(targetPage);
+            var risk = inspectLayers ? PlatformFeedback.inspect(targetPage, "boss") : PlatformFeedback.bossPageRisk(targetPage);
             if (risk != PlatformFeedback.Signal.CLEAR) {
                 String anomaly = risk.pauseMessage();
                 emitStatus("[风控护航] " + anomaly);

@@ -129,6 +129,20 @@ public class AiService {
         return value != null && !value.startsWith("****") && value.matches("[!-~]{1,4096}");
     }
 
+    public enum ScoringKey { MISSING, INVALID, PRESENT }
+
+    /** 只检查当前服务商的本地凭据，不联网鉴权。配置损坏不能当作有密钥或主动不接入。 */
+    @Transactional(readOnly = true)
+    public ScoringKey scoringKey() {
+        if (configService == null) return ScoringKey.MISSING;
+        String provider = configService.getActiveAiProvider();
+        if (!provider.isEmpty() && !AiProviderCatalog.isKnown(provider)) return ScoringKey.INVALID;
+        String prefix = provider.isEmpty() ? "" : AiProviderCatalog.keyPrefix(provider);
+        String key = configService.getConfigValue(prefix + "API_KEY");
+        if (key == null || key.isBlank()) return ScoringKey.MISSING;
+        return isValidCredential(key) ? ScoringKey.PRESENT : ScoringKey.INVALID;
+    }
+
     /** 判断是否启用 AI 异常保守跳过（默认 true，AI 波动/超时宁可跳过绝不盲投）。 */
     public boolean isAiFailClosed() {
         if (configService == null) return true;

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { actionPreview, bossDetailBlock, deliveryBlock, isDeliveryStatus, scheduleIssue, sameSchedule, taskReply } from '../lib/delivery-status.ts'
+import { actionPreview, beforeDeliveryAttempt, bossDetailBlock, deliveryBlock, isDeliveryStatus, scheduleIssue, sameSchedule, taskReply } from '../lib/delivery-status.ts'
 import { applicationWorklist, nextApplicationWorklistGroup } from '../lib/application-worklist.ts'
 import {
-  applyPreferences, readPreferences, parseMinutes, verifiedBenefits, clearPoolPrompt, clearPoolReceipt, candidateLink, canReviewCandidate, canSelectCandidate, deliveryRequest, jdLabel, matchIssue, sameSelection, scoreLabel, transferCandidate, recoveryReview,
+  applyPreferences, readPreferences, parseMinutes, verifiedBenefits, clearPoolPrompt, clearPoolReceipt, candidateLink, canRetryCandidate, canReviewCandidate, canSelectCandidate, deliveryRequest, jdLabel, matchIssue, sameSelection, scoreLabel, transferCandidate, recoveryReview,
 } from '../lib/candidate-pool.ts'
 import { archiveSameCompanyRoleSiblings, indexCrossSourceApplications, indexRejectedCompanyRoles, roleFamily } from '../lib/cross-source.ts'
 import {
@@ -91,6 +91,11 @@ test('缺失或矛盾的额度、待核实岗位及状态字段不能冒充可�
   const status = { busy: false, running: false, deliverySlots: 2, dailyLimit: 4, todayDeliveredCount: 2,
     deliveryBlockedReason: null, previewBlockedReason: null }
   assert.equal(isDeliveryStatus(status), true)
+  assert.equal(isDeliveryStatus({ ...status, noAiKey: true }), true)
+  assert.equal(isDeliveryStatus({ ...status, noAiKey: 'false' }), false)
+  assert.equal(isDeliveryStatus({ ...status, aiConfigError: '服务商配置异常' }), true)
+  for (const aiConfigError of [false, {}, ' ']) assert.equal(isDeliveryStatus({ ...status, aiConfigError }), false)
+  assert.equal(isDeliveryStatus({ ...status, noAiKey: true, aiConfigError: '配置异常' }), false)
   assert.equal(isDeliveryStatus({ ...status, todayDeliveredCount: null, deliverySlots: 0, deliveryBlockedReason: '记录异常' }), true)
   const pending = { id: 'one', startedAt: '2026-12-20T10:02', platform: '51job', candidateIds: [1, 2] }
   const held = { ...status, pendingDelivery: pending, deliverySlots: 0 }
@@ -112,9 +117,19 @@ test('批末核实与唯一在途占位独立校验，BOSS 代发、文字、图
   const deferred = ['ENTRY_UNVERIFIED', 'TEXT_UNVERIFIED', 'IMAGE_UNVERIFIED', 'PLATFORM_NO_IMAGE', 'PLATFORM_IMAGE_UNVERIFIED']
     .map((reason, index) => ({ ...item, reason, candidateId: index + 1 }))
   assert.equal(check(deferred), true)
-  const preAttempt = { ...item, attemptedAt: null }
+  const preAttempt = { ...item, attemptedAt: null, beforeAttempt: true }
   assert.equal(check([preAttempt]), true)
   assert.equal(check([{ ...preAttempt, state: 'REVIEWED' }]), true)
+  assert.equal(beforeDeliveryAttempt(preAttempt), true)
+  const legacy = { ...item, state: 'REVIEWED', attemptedAt: null }
+  for (const row of [legacy, { ...legacy, beforeAttempt: false }]) {
+    assert.equal(check([row]), true)
+    assert.equal(beforeDeliveryAttempt(row), false)
+  }
+  for (const row of [{ ...legacy, beforeAttempt: 'true' }, { ...legacy, reason: 'TEXT_UNVERIFIED' },
+    { ...legacy, state: 'DEFERRED', beforeAttempt: false }, { ...item, beforeAttempt: true }]) {
+    assert.equal(check([row]), false)
+  }
   const waitingReview = { ...status, selectedBatch: { id, version: 5, startedAt, items: deferred } }
   assert.match(deliveryBlock(waitingReview), /集中核实/)
   assert.equal(deliveryBlock(waitingReview, 0), '')
@@ -158,6 +173,10 @@ test('定向清单只允许同一批次、原平台、原顺序的未开始岗�
     decision: 'MATCH', delivered: 0, score: 92, deliveryReview: { revision: 'a'.repeat(64) } })
   const review = { batchId: current.id, version: 5, items: [row(2), row(4)], blockedIds: [3] }
   assert.deepEqual(recoveryReview(current, review, 70), review)
+  const retry = { ...row(2), retryReview: 'd'.repeat(64) }
+  assert.equal(recoveryReview(current, { ...review, items: [retry, row(4)] }, 70), null)
+  const single = { ...review, items: [retry], blockedIds: [] }
+  assert.deepEqual(recoveryReview({ ...current, items: [current.items[1]] }, single, 70), single)
   const interrupted = { ...current, items: current.items.map(item =>
     item.candidateId === 2 ? { ...item, state: 'CHECKING' } : item) }
   assert.equal(isDeliveryStatus({ ...status, selectedBatch: interrupted }), true)
@@ -952,7 +971,7 @@ const candidate = {
 }
 
 test('过久未观察和手动归档保留记录，但旧页面核对版本不能再勾选', () => {
-  const row = { ...candidate, id: 401, score: 81, delivered: 0, deliveryReview: { revision: 'a'.repeat(64) } }
+  const row = { ...candidate, id: 401, score: 81, delivered: 0, deliveryTrace: null, deliveryReview: { revision: 'a'.repeat(64) } }
   for (const care of [{ archived: true }, { stale: true }]) {
     assert.equal(canSelectCandidate({ ...row, care }, 75), false)
     assert.equal(canReviewCandidate({ ...row, care }, 75), false)
@@ -989,7 +1008,7 @@ test('卡片优先说明真实阻断，再按证据提示改简历或核对，�
   assert.match(cardDecision({ ...row, deliveryReview: { blockedReason: '材料有变' } }, 75).hint, /材料有变/)
   assert.equal(cardDecision({ ...row, care: { excluded: true, archived: true } }, 75).label, '不再投递')
   assert.equal(cardDecision({ ...row, decision: 'SKIP_CLOSED' }, 75).label, '岗位已关闭')
-  assert.equal(cardDecision({ ...row, decision: 'NO_AI', score: 0 }, 75).label, '未开启评分')
+  assert.equal(cardDecision({ ...row, decision: 'NO_AI', score: 0 }, 75).label, '待本人核对')
   assert.equal(cardDecision({ ...row, delivered: 1 }, 75).label, '已有操作')
   assert.match(cardDecision({ ...row, companyBrief: { riskLevel: 'HIGH' } }, 75).hint, /企业/)
   assert.match(cardDecision({ ...row, missingSkills: '无', riskReason: '无' }, 75).hint, /自动化报表/)
@@ -1033,7 +1052,7 @@ test('偏好本机读取只接受枚举和整数，不把住宅地址或未知�
 })
 
 test('手选和全选都按当前门槛判断，不拿历史 MATCH 代替资格', () => {
-  const row = { ...candidate, delivered: 0, score: 75 }
+  const row = { ...candidate, delivered: 0, deliveryTrace: null, score: 75 }
   assert.equal(matchIssue(row, 75), '')
   assert.equal(matchIssue(row, 85), '低于当前门槛')
   assert.equal(matchIssue({ ...row, bossFacts: { closed: true } }, 75), '岗位已关闭')
@@ -1050,7 +1069,7 @@ test('手选和全选都按当前门槛判断，不拿历史 MATCH 代替资格'
 })
 
 test('定向请求只包含已核对的整批编号、草稿和版本；材料缺失、刷新变化或错岗不能沿用确认', () => {
-  const row = { ...candidate, id: 401, score: 75, delivered: 0, greetingDraft: '原稿', deliveryReview: { revision: 'a'.repeat(64) } }
+  const row = { ...candidate, id: 401, score: 75, delivered: 0, deliveryTrace: null, greetingDraft: '原稿', deliveryReview: { revision: 'a'.repeat(64) } }
   assert.equal(canReviewCandidate(row, 75), true)
   assert.equal(canReviewCandidate(row, 76), false)
   for (const review of [null, {}, { revision: 'short' }, { ...row.deliveryReview, blockedReason: '已操作' }]) {
@@ -1063,6 +1082,44 @@ test('定向请求只包含已核对的整批编号、草稿和版本；材料�
   assert.deepEqual(deliveryRequest([row]), {
     candidateIds: [401], expectedGreetings: { 401: '原稿' }, expectedReviews: { 401: 'a'.repeat(64) },
   })
+})
+
+test('回执不明不能普通勾选或自动带回确认；单岗重试仍核对材料、门槛和防重版本', () => {
+  const proof = 'd'.repeat(64)
+  for (const manual of [true, false]) {
+    const row = { ...candidate, decision: manual ? 'NO_AI' : 'MATCH', score: manual ? 0 : 90,
+      delivered: 0, deliveryTrace: null, retryReview: proof, deliveryReview: { revision: 'a'.repeat(64) } }
+    assert.equal(canSelectCandidate(row, 75, manual), false)
+    assert.equal(canReviewCandidate(row, 75, manual), false)
+    assert.equal(canRetryCandidate(row, 75), true)
+    assert.equal(canRetryCandidate(row, 95), manual)
+    assert.equal(sameSelection(row, { ...row, retryReview: null }), false)
+    assert.equal(sameSelection(row, { ...row, retryReview: 'e'.repeat(64) }), false)
+    assert.equal(deliveryRequest([row], manual).confirmedRetry, undefined)
+    assert.equal(deliveryRequest([row], manual, proof).confirmedRetry, proof)
+    for (const change of [{ retryReview: 'not-valid' }, { deliveryTrace: trace }, { radar: { actionPending: true } },
+      { decision: 'SKIP_CLOSED' }, { care: { excluded: true } }, { deliveryReview: null }, { delivered: 1 }]) {
+      assert.equal(canRetryCandidate({ ...row, ...change }, 75), false)
+    }
+    assert.equal(canReviewCandidate({ ...row, retryReview: null, deliveryTrace: trace }, 75, manual), false)
+  }
+  assert.match(clearPoolPrompt('本机'), /防重保护.*重抓后可能再次入选/)
+})
+
+test('无 AI 仅在本人核对模式可选，不能借此跳过失效、过滤、材料或上次操作核查', () => {
+  const row = { ...candidate, id: 7, score: 0, decision: 'NO_AI', delivered: 0, deliveryTrace: null,
+    deliveryReview: { revision: 'b'.repeat(64) } }
+  assert.equal(canReviewCandidate(row, 95), false)
+  assert.equal(canReviewCandidate(row, 95, true), true)
+  assert.equal(scoreLabel(row), '未评分')
+  assert.equal(deliveryRequest([row], true).manual, true)
+  for (const decision of ['MATCH', 'SKIP_AI', 'SCORE_FAILED', 'NEEDS_REVIEW', 'MISSING_INFO', 'SKIP_CLOSED', 'SKIP_BLACKLIST']) {
+    assert.equal(canReviewCandidate({ ...row, decision, score: 98 }, 70, true), false, decision)
+  }
+  for (const change of [{ delivered: 1 }, { deliveryTrace: {} }, { care: { excluded: true } }, { care: { stale: true } },
+    { radar: { actionPending: true } }, { deliveryReview: null }, { jobUrl: 'https://invalid.example/job' }]) {
+    assert.equal(canReviewCandidate({ ...row, ...change }, 70, true), false)
+  }
 })
 
 test('BOSS 关闭、外包、黑名单或错误详情地址不允许勾选，关闭也不能新建投递待办', () => {

@@ -10,6 +10,7 @@ import { Label } from '@/components/ui/label'
 import { Select } from '@/components/ui/select'
 import PageHeader from '@/app/components/PageHeader'
 import ResumeMatchPanel from '@/app/components/ResumeMatchPanel'
+import { usePlatformDeliveryStatus } from '@/app/components/usePlatformDeliveryStatus'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AnalysisContent from '@/app/51job/analysis/AnalysisContent'
 import { API_BASE } from '@/lib/api'
@@ -30,8 +31,7 @@ const MAX_SALARY_SELECTIONS = 5
 export default function Job51Page() {
   const API = process.env.API_BASE_URL || `${API_BASE}`
   const [isLoggedIn, setIsLoggedIn] = useState(false)
-  const [isDelivering, setIsDelivering] = useState(false)
-  const [lastSummary, setLastSummary] = useState('')
+  const { isDelivering, lastSummary, statusRead, stop, syncDeliveryStatus } = usePlatformDeliveryStatus('51job', API)
   const [checkingLogin, setCheckingLogin] = useState(true)
   const [showLogoutDialog, setShowLogoutDialog] = useState(false)
   const [showSaveDialog, setShowSaveDialog] = useState(false)
@@ -250,38 +250,11 @@ export default function Job51Page() {
     }
   }
 
-  const syncDeliveryStatus = async () => {
-    try {
-      const response = await fetch(`${API}/api/51job/status`, { cache: 'no-store', signal: AbortSignal.timeout(15_000) })
-      if (!response.ok) return
-      const data = await response.json()
-      if (typeof data?.isRunning === 'boolean') {
-        setIsDelivering(data.isRunning)
-        setLastSummary(typeof data.lastSummary === 'string' ? data.lastSummary : '')
-      }
-    } catch {
-      // ignore transient polling errors
-    }
-  }
-
-  // 启动时加载一次配置，同时完成后端可用性探测与投递状态同步
+  // 只在启动时加载配置，进度刷新不覆盖筛选草稿。
   useEffect(() => {
     void fetchAllData()
-    void syncDeliveryStatus()
-    const onFocus = () => { void syncDeliveryStatus() }
-    window.addEventListener('focus', onFocus)
-    return () => window.removeEventListener('focus', onFocus)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [API])
-
-  useEffect(() => {
-    if (!isDelivering) return
-    const timer = window.setInterval(() => {
-      void syncDeliveryStatus()
-    }, 4000)
-    return () => window.clearInterval(timer)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isDelivering, API])
 
   const triggerLogout = async () => {
     try {
@@ -356,7 +329,7 @@ export default function Job51Page() {
       <PageHeader
         icon={<BiBriefcase className="text-2xl" />}
         title="51job配置"
-        subtitle="配置51job平台的求职参数"
+        subtitle="抓岗预览不提交申请。确认申请时，使用前程无忧站内的简历，请先核对账号和材料。"
         iconClass="text-white"
         accentBgClass="bg-blue-500"
         actions={
@@ -378,12 +351,14 @@ export default function Job51Page() {
           <TabsTrigger value="analytics">投递分析</TabsTrigger>
         </TabsList>
 
-        <TabsContent value="config" className="space-y-6 mt-6">
+        <TabsContent value="config" forceMount className="space-y-6 mt-6 data-[state=inactive]:hidden">
           <ResumeMatchPanel
             platform="51job"
             isLoggedIn={isLoggedIn}
             isDelivering={isDelivering}
+            statusRead={statusRead}
             lastSummary={lastSummary}
+            stop={stop}
             onDeliveryStateChange={syncDeliveryStatus}
           />
           {/* 平台说明 */}
@@ -397,7 +372,7 @@ export default function Job51Page() {
             <CardContent>
               <div className="space-y-4">
                 <p className="text-sm text-muted-foreground">请在浏览器标签页中登录 51job 平台，登录成功后系统会自动检测登录状态。</p>
-                <p className="text-sm text-muted-foreground">登录后，可按已保存的规则重新找岗并投递，也可在候选预览中仅投递已选岗位。</p>
+                <p className="text-sm text-muted-foreground">抓岗预览不会提交申请。即使不接入 AI，也能勾选岗位并在核对后申请职位。申请是否受理请到原平台核实。</p>
                 <p className="text-sm text-muted-foreground">点击“保存配置”按钮可手动保存当前登录相关信息到数据库。</p>
               </div>
             </CardContent>

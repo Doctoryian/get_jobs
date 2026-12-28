@@ -124,31 +124,31 @@ public final class PlatformFeedback {
                     return false;
                   };
                   const inLayer = removed?.parent?.closest(removed.feedback);
+                  let unknownLayer = false;
                   if (removed) {
                     if (excluded(removed.parent)) return null;
                     if (body.nodeType === Node.TEXT_NODE) {
                       const text = (removed.previous ?? body.data).replace(/\\s/g, '');
-                      if (inLayer && text) return '未核实弹层';
-                      return markers.find(m => text.includes(m)) ?? null;
+                      return markers.find(m => text.includes(m)) ?? (inLayer && text ? '未核实弹层' : null);
                     }
                     if (body.nodeType !== Node.ELEMENT_NODE || excluded(body)) return null;
-                    if (body.matches(removed.feedback) || [...body.querySelectorAll(removed.feedback)].some(el => !excluded(el)))
-                      return '未核实弹层';
+                    unknownLayer = body.matches(removed.feedback)
+                      || [...body.querySelectorAll(removed.feedback)].some(el => !excluded(el));
                   }
                   const visible = (removed ? body.textContent : body.innerText).replace(/\\s/g, '');
-                  if (!inLayer && !markers.some(m => visible.includes(m))) return null;
+                  if (!inLayer && !markers.some(m => visible.includes(m))) return unknownLayer ? '未核实弹层' : null;
                   const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
                   let tail = '';
                   while (walker.nextNode()) {
                     const node = walker.currentNode, el = node.parentElement;
                     if (excluded(el, node)) continue;
                     const text = tail + node.data.replace(/\\s/g, '');
-                    if (inLayer && text) return '未核实弹层';
+                    if (inLayer && text) unknownLayer = true;
                     const found = markers.find(m => text.includes(m));
                     if (found) return found;
                     tail = text.slice(-24);
                   }
-                  return null;
+                  return unknownLayer ? '未核实弹层' : null;
                 }
                 """;
 
@@ -156,8 +156,11 @@ public final class PlatformFeedback {
         if (DeliverySafetyGuard.detectPageRiskAnomaly("boss", page.url(), page.title(), null) != null)
             return Signal.RESTRICTED;
         Object prompt = page.evaluate(BOSS_PROMPT_READER, BOSS_PAGE_PROMPTS);
-        if (!(prompt instanceof String text)) return Signal.CLEAR;
-        return QUOTA.matcher(text).find() ? Signal.LIMIT : Signal.RESTRICTED;
+        return prompt instanceof String text ? bossPromptRisk(text) : Signal.CLEAR;
+    }
+
+    public static Signal bossPromptRisk(String marker) {
+        return QUOTA.matcher(marker).find() ? Signal.LIMIT : Signal.RESTRICTED;
     }
 
     public static Signal inspect(Page page, String platform) {
@@ -186,7 +189,9 @@ public final class PlatformFeedback {
                   if (!flag.clicked || flag.root !== document.documentElement || !flag.root.isConnected) return null;
                   // BOSS may populate a pre-existing status node in several mutations, or remove its
                   // explicit success toast before sampling. Trust only the exact post-click receipt.
-                  if (flag.selectedBatch && flag.platformGreeting && layers.length === 0) return '已向BOSS发送消息';
+                  if (flag.selectedBatch && flag.platformGreeting && layers.length === 0
+                      && !flag.interrupted && !flag.greetingNode.isConnected && !flag.greetingNode.matches('.greet-boss-dialog')
+                      && /^已向\\s*BOSS\\s*发送消息$/i.test(flag.greetingNode.textContent.trim())) return '已向BOSS发送消息';
                   if (layers.length !== 1 || flag.selectedBatch && !flag.platformGreeting
                       || !flag.selectedBatch && (flag.feedbackChanges !== 1 || !flag.additions)) return null;
                   const layer = layers[0];

@@ -131,9 +131,9 @@ public interface CandidateObservationQueries {
     @Options(useGeneratedKeys = true, keyProperty = "id")
     void insertRound(Map<String, Object> round);
 
-    // 最近 20 轮以外只留每个岗位最后一次观察（包括最后明确在招时间）。
+    // 最近 20 轮以外保留末次观察和待核实操作；新观察不能覆盖旧操作的防重依据。
     @Update("""
-            DELETE FROM gj_candidate_observation AS old WHERE round_id <= #{cutoff} AND EXISTS (
+            DELETE FROM gj_candidate_observation AS old WHERE round_id <= #{cutoff} AND old.action_pending=0 AND EXISTS (
                 SELECT 1 FROM gj_candidate_observation AS newer
                 WHERE newer.candidate_id = old.candidate_id AND newer.round_id > old.round_id)
             """)

@@ -36,12 +36,26 @@ public class JobMatchCandidateEntity {
     @TableField(exist = false)
     private boolean archivedForDelivery;
 
+    /** 列表查询时检查所有轮次，不把本轮未操作误当成从未操作。 */
+    @JsonIgnore
+    @TableField(exist = false)
+    private boolean recordedAction;
+
     /** 只对主动核对材料的本地请求生成，不入库；图片仅返回文件名及大小。 */
     public record DeliveryReview(String revision, String message, String repeatMessage, String imageName,
                                  long imageSize, @JsonIgnore String imageDigest, String blockedReason) {}
 
     @TableField(exist = false)
     private DeliveryReview deliveryReview;
+
+    /** 当前防重记录与材料的单岗核对标识，不是投递许可。 */
+    @TableField(exist = false)
+    private String retryReview;
+
+    /** 仅从本人明确提交、且已校验的单岗确认单传到建批锁内，不从列表推断同意。 */
+    @JsonIgnore
+    @TableField(exist = false)
+    private String confirmedRetry;
 
     /** 只由受理时写入内存，防止普通抓岗误推进本人的定向清单。 */
     @JsonIgnore

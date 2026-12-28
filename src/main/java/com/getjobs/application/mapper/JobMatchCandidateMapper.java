@@ -48,19 +48,22 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
     // 旧过滤记录用 10、15 等内部值排序，闭岗后也不能把它们标成历史匹配分。
     String READ_SCORE = "(CASE WHEN " + LEGACY_FAILURE + " OR (" + CLOSED_BOSS
             + " AND decision NOT IN ('MATCH', 'SKIP_AI')) THEN 0 ELSE score END)";
+    String RECORDED_ACTION = "(delivery_trace IS NOT NULL OR id IN "
+            + "(SELECT candidate_id FROM gj_candidate_observation WHERE action_pending=1))";
 
     static void selectPoolFields(QueryWrapper<JobMatchCandidateEntity> view) {
         var info = TableInfoHelper.getTableInfo(JobMatchCandidateEntity.class);
         String original = info.chooseSelect(field -> !List.of("decision", "score", "matched_evidence", "risk_reason")
                 .contains(field.getColumn()));
-        view.select(original, READ_DECISION + " AS decision", READ_SCORE + " AS score",
+        view.select(original, READ_DECISION + " AS decision", READ_SCORE + " AS score", RECORDED_ACTION + " AS recordedAction",
                 "CASE WHEN " + LEGACY_FAILURE + " THEN '' ELSE matched_evidence END AS matched_evidence",
                 "CASE WHEN " + LEGACY_FAILURE + " THEN '旧版评分异常，请重新评分' ELSE risk_reason END AS risk_reason");
     }
 
     static LambdaQueryWrapper<JobMatchCandidateEntity> analyticsFields() {
-        return new QueryWrapper<JobMatchCandidateEntity>().select("platform", "keyword", "delivered",
-                "CASE WHEN " + READ_DECISION + "='MATCH' AND " + HELD + " THEN 'MATCH_HELD' ELSE "
+        return new QueryWrapper<JobMatchCandidateEntity>().select("id", "platform", "keyword", "delivered",
+                "CASE WHEN " + READ_DECISION + "='MATCH' AND (" + HELD + " OR " + RECORDED_ACTION
+                        + ") THEN 'MATCH_HELD' ELSE "
                         + READ_DECISION + " END AS decision", READ_SCORE + " AS score").lambda();
     }
 
@@ -79,9 +82,17 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
     }
 
     static void filterClearable(LambdaQueryWrapper<JobMatchCandidateEntity> query) {
-        query.eq(JobMatchCandidateEntity::getDelivered, 0).isNull(JobMatchCandidateEntity::getDeliveryTrace)
-                .apply("NOT " + EXCLUDED)
-                .apply("id NOT IN (SELECT candidate_id FROM gj_candidate_observation WHERE action_pending=1)");
+        filterUnacted(query);
+        query.apply("NOT " + EXCLUDED);
+    }
+
+    private static void filterUnacted(LambdaQueryWrapper<JobMatchCandidateEntity> query) {
+        query.eq(JobMatchCandidateEntity::getDelivered, 0).apply("NOT " + RECORDED_ACTION);
+    }
+
+    static void filterManual(LambdaQueryWrapper<JobMatchCandidateEntity> query) {
+        filterUnacted(query);
+        filterDecision(query.apply("NOT " + HELD), "NO_AI");
     }
 
     static void filterDecision(LambdaQueryWrapper<JobMatchCandidateEntity> q, String decision) {
@@ -89,7 +100,8 @@ public interface JobMatchCandidateMapper extends BaseMapper<JobMatchCandidateEnt
     }
 
     static void filterPending(LambdaQueryWrapper<JobMatchCandidateEntity> q, int minimum) {
-        filterDecision(q.eq(JobMatchCandidateEntity::getDelivered, 0), "MATCH");
+        filterUnacted(q);
+        filterDecision(q, "MATCH");
         q.between(JobMatchCandidateEntity::getScore, minimum, 100).apply("NOT " + HELD);
     }
 

@@ -177,6 +177,9 @@ public class ScheduledDeliveryService {
         map.put("scheduleError", scheduleError);
         map.put("busy", jobStartGate.busy());
         map.put("previewBlockedReason", resumeMatchService.takeoverBlock());
+        var key = resumeMatchService.scoringKey();
+        map.put("noAiKey", key == AiService.ScoringKey.MISSING);
+        if (key == AiService.ScoringKey.INVALID) map.put("aiConfigError", ResumeMatchService.AI_CONFIG_INVALID);
         try {
             ResumeMatchService.DeliveryBudget budget;
             SelectedDeliveryQueue.View batch;
@@ -350,8 +353,10 @@ public class ScheduledDeliveryService {
         if (dailyLimit != null) values.put(KEY_DAILY_LIMIT, dailyLimit.toString());
         if (mode != null) values.put(KEY_MODE, mode);
         ScheduleConfig next = checkedSchedule(values);
-        if (next.enabled() && "deliver".equals(next.mode()) && (!confirmed || revision == null)) {
-            throw new Rejected("请先核对已保存的规则，并确认开启定时自动投递");
+        if (next.enabled() && "deliver".equals(next.mode())) {
+            if (!confirmed || revision == null) throw new Rejected("请先核对已保存的规则，并确认开启定时自动投递");
+            String block = resumeMatchService.automaticAiBlock();
+            if (block != null) throw new Rejected(block);
         }
         var changes = Map.of(KEY_ENABLED, String.valueOf(next.enabled()), KEY_TIMES, String.join(",", next.times()),
                 KEY_WEEKDAYS_ONLY, String.valueOf(next.weekdaysOnly()), KEY_PLATFORMS, String.join(",", next.platforms()),
@@ -457,7 +462,7 @@ public class ScheduledDeliveryService {
                 ? clampInt(scanMaxPerKeyword, 5, 50)
                 : 20;
         String label = (triggerLabel == null || triggerLabel.isBlank())
-                ? (preview ? "全平台抓岗打分" : "全平台定量投递")
+                ? (preview ? "全平台抓岗预览" : "全平台沟通或申请")
                 : triggerLabel;
         int acceptedLimit = limit;
         QueueRun run = reserveQueue(label, expected);
@@ -484,15 +489,12 @@ public class ScheduledDeliveryService {
         Map<String, List<JobMatchCandidateEntity>> grouped;
         try {
             grouped = prepareSelection(selection);
+            String block = selectedLoginBlock(run, grouped.keySet());
+            if (block != null) throw new Rejected(block);
             var rows = grouped.values().stream().flatMap(List::stream).toList();
             if (ref == null) {
                 resumeMatchService.beginSelection(rows);
             } else {
-                for (String platform : grouped.keySet()) {
-                    if (!playwrightManager.isLoggedIn(platform)) {
-                        throw new Rejected(ResumeMatchService.platformLabel(platform) + "未登录，请先登录原账号再核对");
-                    }
-                }
                 resumeMatchService.resumeSelection(ref, rows);
             }
         } catch (RuntimeException | Error failure) {
@@ -503,6 +505,17 @@ public class ScheduledDeliveryService {
         dispatchReserved(run, statusListener, () -> executeSelectedBatch(run, selection, grouped, statusListener));
         return Map.of("accepted", accepted, "skipped", 0,
                 "platforms", List.copyOf(grouped.keySet()));
+    }
+
+    /** 只核实登录是否有效；是否为本人核对的账号仍由用户在确认单声明。 */
+    private String selectedLoginBlock(QueueRun run, Set<String> platforms) {
+        for (String platform : platforms) {
+            if (run.permit.stopped()) break;
+            if (!playwrightManager.isLoggedIn(platform)) {
+                return ResumeMatchService.platformLabel(platform) + "未登录，请先登录原账号再核对";
+            }
+        }
+        return run.permit.stopped() ? "已请求停止，本批未启动" : null;
     }
 
     private Map<String, List<JobMatchCandidateEntity>> prepareSelection(DeliverySelection selection) {
@@ -541,15 +554,14 @@ public class ScheduledDeliveryService {
         try {
             // 入队到获得执行权之间，任一岗位失效都不能让剩余岗位自动开始。
             if (!run.permit.stopped()) {
-                selection.resolve(resumeMatchService, null);
-                if (grouped.containsKey("boss")) {
-                    String block = resumeMatchService.bossSelectionBlock(grouped.get("boss").size());
-                    if (block != null) {
-                        String message = "排队期间详情额度发生变化，本批未启动：" + block;
-                        saveLastRun(startedAt, message);
-                        if (statusListener != null) statusListener.accept(message);
-                        return;
-                    }
+                selection.resolveMaterials(resumeMatchService, null);
+                String block = grouped.containsKey("boss") ? resumeMatchService.bossSelectionBlock(grouped.get("boss").size()) : null;
+                if (block != null) block = "排队期间详情额度发生变化，本批未启动：" + block;
+                else if (grouped.size() > 1) block = selectedLoginBlock(run, grouped.keySet());
+                if (block != null) {
+                    saveLastRun(startedAt, block);
+                    if (statusListener != null) statusListener.accept(block);
+                    return;
                 }
             }
             int remaining = grouped.values().stream().mapToInt(List::size).sum();
@@ -744,6 +756,7 @@ public class ScheduledDeliveryService {
                     ? HumanBehaviorPacer.shuffledCopy(platforms)
                     : platforms;
 
+            boolean scoredPreview = preview && resumeMatchService.scoringKey() == AiService.ScoringKey.PRESENT;
             int idx = 0;
             for (String platform : orderedRunPlatforms) {
                 if (run.permit.stopped()) {
@@ -794,12 +807,13 @@ public class ScheduledDeliveryService {
                 if ("scan".equals(mode)) {
                     int matched = service.executeDeliveryWithOptions(true, null, scanMaxPerKeyword, logCb, run.permit);
                     totalRunScannedMatches += matched;
-                    notes.add(pName + ":" + outcome(platform, previous, "达标" + matched + "个"));
+                    notes.add(pName + ":" + outcome(platform, previous, scoredPreview ? "AI 达标" + matched + "个" : "预览结束"));
                 } else {
                     int sent = service.executeDeliveryWithOptions(false, remaining, null, logCb, run.permit);
                     // 各平台已计入今日额度，此处只做汇总。
                     totalRunDelivered += sent;
-                    notes.add(pName + ":" + outcome(platform, previous, "操作" + sent + "个"));
+                    String action = "liepin".equals(platform) || "boss".equals(platform) ? "发起沟通" : "点击申请";
+                    notes.add(pName + ":" + outcome(platform, previous, action + sent + "个"));
                 }
                 if (run.permit.pauseReason() != null) break;
             }
@@ -807,11 +821,16 @@ public class ScheduledDeliveryService {
             if (run.permit.pauseReason() != null) notes.add(run.permit.pauseReason());
             int afterToday = preview ? 0 : resumeMatchService.getTodayDeliveredCount();
             String outcome = triggerLabel + (run.permit.pauseReason() != null ? " 已暂停" : run.permit.stopped() ? " 已停止" : " 完成");
-            String summary = "scan".equals(mode)
-                    ? String.format("%s：发现达标候选 %d 个（%s）",
-                    outcome, totalRunScannedMatches, String.join("；", notes))
-                    : String.format("%s：本轮操作 %d 个岗位，今日已用额度 %d/%d（%s）。请在原平台核实投递结果。",
-                    outcome, totalRunDelivered, afterToday, dailyLimit, String.join("；", notes));
+            String summary;
+            if (preview) {
+                String unscored = resumeMatchService.unscoredPreview(CandidateRadar.currentId(), null);
+                String counts = unscored != null ? unscored : "AI 达标 " + totalRunScannedMatches + " 个";
+                summary = outcome + "：" + counts + "（" + String.join("；", notes) + "）。仅预览，未发送。"
+                        + (unscored == null ? "未评分岗位不计入达标数。" : "");
+            } else {
+                summary = String.format("%s：本轮操作 %d 个岗位，今日已用额度 %d/%d（%s）。请在原平台核实投递结果。",
+                        outcome, totalRunDelivered, afterToday, dailyLimit, String.join("；", notes));
+            }
             saveLastRun(startedAt, summary);
             if (statusListener != null) statusListener.accept(summary);
             log.info("[调度队列] {}", summary);

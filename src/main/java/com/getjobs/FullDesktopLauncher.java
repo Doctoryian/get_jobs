@@ -54,6 +54,7 @@ import java.awt.GraphicsEnvironment;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.GridLayout;
+import java.awt.HeadlessException;
 import java.awt.Insets;
 import java.awt.RadialGradientPaint;
 import java.awt.Rectangle;
@@ -63,6 +64,7 @@ import java.awt.SystemTray;
 import java.awt.Toolkit;
 import java.awt.TrayIcon;
 import java.awt.Window;
+import java.awt.datatransfer.Clipboard;
 import java.awt.datatransfer.StringSelection;
 import java.awt.event.KeyEvent;
 import java.awt.event.MouseAdapter;
@@ -107,6 +109,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static com.getjobs.DesktopTone.*;
 
@@ -490,21 +493,55 @@ public final class FullDesktopLauncher {
         return shortcuts;
     }
 
+    static String copyAccessCode(String code, Supplier<Clipboard> clipboard) {
+        try {
+            clipboard.get().setContents(new StringSelection(code), null);
+            return "已复制本机访问码，请在浏览器解锁框按 Ctrl+V。";
+        } catch (HeadlessException unavailable) {
+            return "访问码复制失败：当前会话没有桌面剪贴板。请切换到本机桌面后点「复制访问码」重试。";
+        } catch (IllegalStateException busy) {
+            return "访问码复制失败：剪贴板暂时被占用。请稍后点「复制访问码」重试。";
+        } catch (RuntimeException unavailable) {
+            return "访问码复制失败：请检查剪贴板权限，再点「复制访问码」重试。";
+        }
+    }
+
+    record PlatformAction(String label, String effect) {}
+
+    static PlatformAction platformAction(String key) {
+        return switch (key) {
+            case "boss" -> new PlatformAction("自动沟通", "可能发起或继续沟通，并按设置发送消息或图片。沟通不等于简历送达。");
+            case "liepin" -> new PlatformAction("自动沟通", "可能点击「聊一聊」发起沟通。沟通不等于简历送达。");
+            case "51job", "zhilian" -> new PlatformAction("自动申请", "可能提交职位申请。是否受理请到原平台核实。");
+            default -> throw new IllegalArgumentException("未知招聘平台");
+        };
+    }
+
     record PlatformAvailability(boolean preview, boolean deliver, String caption, String explanation) {}
 
     static PlatformAvailability platformAvailability(Map<String, Object> schedule, Map<String, Object> risk, boolean boss) {
         boolean preview = schedule.get("previewBlockedReason") == null && !Boolean.TRUE.equals(risk.get("activeAlert"));
         int slots = schedule.get("deliverySlots") instanceof Number n ? n.intValue() : 0;
         String reason = schedule.get("deliveryBlockedReason") instanceof String text ? text : null;
+        if (reason == null && schedule.get("aiConfigError") instanceof String issue) reason = issue;
+        boolean manual = Boolean.TRUE.equals(schedule.get("noAiKey"));
         if (boss) {
             var available = bossAvailability(risk);
+            if (manual && reason == null && preview && available.deliver()) {
+                return new PlatformAvailability(available.preview(), false, "无 AI · 核对候选",
+                        available.preview() ? ResumeMatchService.MANUAL_REVIEW_REQUIRED
+                                : available.explanation() + "；请到候选岗位本人核对");
+            }
             if (reason == null && slots > 0 && preview) return available;
             return new PlatformAvailability(preview && available.preview(), false, available.caption(),
                     reason != null ? reason : available.explanation());
         }
+        if (manual && preview && reason == null) {
+            return new PlatformAvailability(true, false, "无 AI · 核对候选", ResumeMatchService.MANUAL_REVIEW_REQUIRED);
+        }
         boolean deliver = preview && reason == null && slots > 0;
-        return new PlatformAvailability(preview, deliver, "共享投递余量 " + slots,
-                deliver ? "预览不发消息；投递前请核对已保存的条件" : reason != null ? reason : "请先核实当前额度和人工接管状态");
+        return new PlatformAvailability(preview, deliver, "共享对外操作余量 " + slots,
+                deliver ? "预览不联系招聘方；沟通或申请前请核对已保存的条件" : reason != null ? reason : "请先核实当前额度和人工接管状态");
     }
 
     static PlatformAvailability bossAvailability(Map<String, Object> risk) {
@@ -520,11 +557,11 @@ public final class FullDesktopLauncher {
             return new PlatformAvailability(false, false, "详情额度待核实", reason);
         }
         if (!preview && cards > 0) return new PlatformAvailability(false, deliver, caption,
-                "预览与投递共用详情额度，已预留 " + reserve + " 次复核；可在候选岗位调整");
-        if (deliver) return new PlatformAvailability(true, true, caption, "预览不发消息；自动投递会按已保存的条件发起沟通");
+                "预览与沟通共用详情额度，已预留 " + reserve + " 次复核；可在候选岗位调整");
+        if (deliver) return new PlatformAvailability(true, true, caption, "预览不发消息；自动沟通会按已保存的条件联系招聘方");
         long cardTime = ((Number) risk.get("cardRetryAt")).longValue();
         long deliveryTime = ((Number) risk.get("deliveryRetryAt")).longValue();
-        String message = cards == 0 ? "详情额度已用完" : "投递额度已用完，仍可预览";
+        String message = cards == 0 ? "详情额度已用完" : "沟通额度已用完，仍可预览";
         var format = java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm:ss")
                 .withZone(java.time.ZoneId.systemDefault());
         if (cards == 0 && cardTime > 0) message += " · 预计 " + format.format(java.time.Instant.ofEpochMilli(cardTime)) + " 可看详情";
@@ -1692,7 +1729,7 @@ public final class FullDesktopLauncher {
             header.add(health, BorderLayout.EAST);
             main.add(header, BorderLayout.NORTH);
 
-            // One workbench entry; the other actions live with the task they affect.
+            // Service status is shared; opening either mode does not start a platform task.
             JPanel overview = stack();
             progressBanner = new RoundedCard(ACCENT_BG, ACCENT_LINE, 20) {
                 @Override protected void paintComponent(Graphics g) {
@@ -1731,7 +1768,7 @@ public final class FullDesktopLauncher {
             progressBanner.setLayout(new BorderLayout(0, 13));
             progressBanner.setBorder(new EmptyBorder(20, 23, 20, 22));
             JPanel lead = stack();
-            lead.add(label("我的求职工作台", 21, true, INK));
+            lead.add(label("本机服务与任务状态", 21, true, INK));
             lead.add(Box.createVerticalStrut(8));
             progressTextLabel = label("正在启动本机服务和简历数据库…", 13, false, ACCENT_INK);
             progressTextLabel.setIcon(DesktopGlyph.SCAN);
@@ -1744,18 +1781,29 @@ public final class FullDesktopLauncher {
             progressBar.setIndeterminate(true);
             progressBar.setColors(ACCENT_LINE, ACCENT);
             progressBanner.add(progressBar, BorderLayout.CENTER);
+            append(overview, progressBanner, 12);
+
             JPanel launch = actions();
             openMainBtn = new FlatButton("启动中…", ButtonStyle.PRIMARY, 10);
             openMainBtn.setEnabled(false);
+            openMainBtn.setToolTipText("在浏览器中打开「今天」，不会启动平台任务");
             openMainBtn.addActionListener(e -> openRoute("/#today", true));
             copyBtn = new FlatButton("复制访问码", ButtonStyle.GHOST, DesktopGlyph.COPY);
-            copyBtn.setToolTipText("打开工作台时会自动复制。需要重新解锁时，复制后按 Ctrl+V。");
-            copyBtn.addActionListener(e -> copyToClipboard(accessCode, "已复制本机访问码，在浏览器解锁框按 Ctrl+V 即可。"));
+            copyBtn.setToolTipText("打开工作台时会尝试复制。复制失败可点此重试，成功后在浏览器按 Ctrl+V。");
+            copyBtn.addActionListener(e -> setFeedback(copyToClipboard()));
             launch.add(openMainBtn);
             launch.add(Box.createHorizontalStrut(10));
             launch.add(copyBtn);
-            progressBanner.add(launch, BorderLayout.SOUTH);
-            append(overview, progressBanner, 16);
+            var modes = new JPanel(new GridLayout(1, 2, 12, 0));
+            modes.setOpaque(false);
+            modes.add(modeCard("整理与跟进（手动）", "整理岗位和简历，由你在原渠道联系。", launch));
+            var platformEntry = new FlatButton("查看平台与任务", ButtonStyle.SECONDARY, 10);
+            platformEntry.setToolTipText("仅进入平台控制页，不会启动抓岗、沟通或申请");
+            platformEntry.addActionListener(e -> showSection(Section.PLATFORMS));
+            var platformActions = actions();
+            platformActions.add(platformEntry);
+            modes.add(modeCard("平台任务（自动化）", "预览不联系；自动沟通或申请会对外操作。", platformActions));
+            append(overview, modes, 14);
 
             resumeMetricValue = new JLabel("加载中…");
             scheduleMetricValue = new JLabel("加载中…");
@@ -1763,7 +1811,7 @@ public final class FullDesktopLauncher {
             var metrics = card(new GridLayout(1, 3, 14, 0));
             metrics.add(metricBlock("使用的简历", resumeMetricValue, DesktopGlyph.FILE));
             metrics.add(metricBlock("定时计划", scheduleMetricValue, DesktopGlyph.CALENDAR));
-            metrics.add(metricBlock("投递 · 近1小时 / 今日", quotaMetricValue, quotaRing));
+            metrics.add(metricBlock("对外操作 · 近1小时 / 今日", quotaMetricValue, quotaRing));
             append(overview, metrics, 22);
 
             bossCard = new PlatformCard("BOSS 直聘", "boss", "/boss");
@@ -1830,7 +1878,7 @@ public final class FullDesktopLauncher {
             scanAllHeaderBtn.addActionListener(e -> startAllPlatformsScan());
             shortcuts = workspaceShortcuts(path -> openRoute(path, false));
             var queue = card(new BorderLayout(0, 14));
-            queue.add(setting("跨平台预览", "依次查看已登录平台的岗位并评分，不联系招聘方。", scanAllHeaderBtn), BorderLayout.NORTH);
+            queue.add(setting("跨平台预览", "抓取已登录平台的岗位供核对，不联系招聘方。", scanAllHeaderBtn), BorderLayout.NORTH);
             JPanel results = actions();
             for (var shortcut : shortcuts) {
                 results.add(Box.createHorizontalStrut(8));
@@ -1997,7 +2045,7 @@ public final class FullDesktopLauncher {
             styleScrollBar(bodyScroll.getVerticalScrollBar());
             bodyScroll.getVerticalScrollBar().setUnitIncrement(32);
             main.add(bodyScroll, BorderLayout.CENTER);
-            feedbackLabel = label("个人资料保存在本机。需要解锁时，在浏览器中按 Ctrl+V 粘贴访问码。", 12, false, MUTED);
+            feedbackLabel = label("需要解锁时，点「复制访问码」，提示成功后在浏览器中按 Ctrl+V。", 12, false, MUTED);
             feedbackLabel.setIcon(DesktopGlyph.SHIELD);
             feedbackLabel.setIconTextGap(7);
             feedbackLabel.setBorder(new EmptyBorder(8, 29, 17, 22));
@@ -2130,6 +2178,15 @@ public final class FullDesktopLauncher {
             panel.setLayout(layout);
             panel.setBorder(new EmptyBorder(18, 21, 18, 21));
             panel.setAlignmentX(0f);
+            return panel;
+        }
+
+        private static JPanel modeCard(String title, String description, JPanel controls) {
+            var panel = card(new BorderLayout(0, 7));
+            panel.setBorder(new EmptyBorder(12, 14, 12, 14));
+            panel.add(label(title, 15, true, INK), BorderLayout.NORTH);
+            panel.add(label(description, 12, false, MUTED), BorderLayout.CENTER);
+            panel.add(controls, BorderLayout.SOUTH);
             return panel;
         }
 
@@ -2621,6 +2678,7 @@ public final class FullDesktopLauncher {
             private final String key;
             private final String title;
             private final String route;
+            private final PlatformAction automatic;
             private final StatusPill statusPill;
             private final FlatButton selector;
             private final JLabel overviewStatus = label("等待启动", 12, false, MUTED);
@@ -2639,6 +2697,7 @@ public final class FullDesktopLauncher {
                 this.key = key;
                 this.title = title;
                 this.route = route;
+                this.automatic = platformAction(key);
                 selector = new FlatButton(title, ButtonStyle.PLATFORM);
                 selector.setIcon(DesktopGlyph.platform(key));
                 selector.addActionListener(e -> selectPlatform(this));
@@ -2672,14 +2731,14 @@ public final class FullDesktopLauncher {
 
                 scanBtn = new FlatButton("抓岗预览", ButtonStyle.SECONDARY, 8);
                 scanBtn.setEnabled(false);
-                scanBtn.setToolTipText("仅抓取 " + title + " 岗位并 AI 评分（不投递），完成后在候选总池勾选投递");
+                scanBtn.setToolTipText("抓取 " + title + " 岗位供本人核对，不发消息、不提交申请");
                 scanBtn.addActionListener(e -> startPlatform(key, title, true));
                 actions.add(scanBtn);
                 actions.add(Box.createHorizontalStrut(8));
 
-                selectBtn = new FlatButton("勾选投递 ↗", ButtonStyle.SECONDARY, 8);
+                selectBtn = new FlatButton("核对候选 ↗", ButtonStyle.SECONDARY, 8);
                 selectBtn.setEnabled(false);
-                selectBtn.setToolTipText("打开该平台候选列表，核对后手动勾选；打开列表不会投递");
+                selectBtn.setToolTipText("打开候选列表，逐岗核对后再勾选；打开列表不会联系招聘方");
                 selectBtn.addActionListener(e -> openRoute("/candidates?platform=" + key, true));
                 actions.add(selectBtn);
                 actions.add(Box.createHorizontalStrut(8));
@@ -2691,7 +2750,7 @@ public final class FullDesktopLauncher {
                 actions.add(actionBtn);
 
                 add(top, BorderLayout.NORTH);
-                add(label("预览只评分。勾选投递需先核对岗位，自动投递会按保存的条件联系招聘方。", 12, false, MUTED));
+                add(label("预览不联系招聘方；" + automatic.label() + "会重新找岗，不限于勾选岗位。", 12, false, MUTED));
                 add(actions, BorderLayout.SOUTH);
             }
 
@@ -2757,7 +2816,7 @@ public final class FullDesktopLauncher {
                 if (running || !loggedIn) return;
                 if (!state.preview()) scanBtn.setEnabled(false);
                 if (!state.deliver()) actionBtn.setEnabled(false);
-                scanBtn.setToolTipText(state.preview() ? "只查看岗位并评分，不发送消息" : state.explanation());
+                scanBtn.setToolTipText(state.preview() ? "只抓岗供核对，不发消息、不提交申请" : state.explanation());
                 if (!state.deliver()) actionBtn.setToolTipText(state.explanation());
             }
 
@@ -2806,10 +2865,10 @@ public final class FullDesktopLauncher {
                         actionBtn.setToolTipText("另一平台或队列正在使用受控浏览器，请先点击「停止」再切换");
                         scanBtn.setEnabled(false);
                     } else {
-                        actionBtn.setText("自动投递");
+                        actionBtn.setText(automatic.label());
                         actionBtn.setButtonStyle(ButtonStyle.TINT);
                         actionBtn.setEnabled(true);
-                        actionBtn.setToolTipText("按已保存的筛选条件和投递设置运行，会向招聘方发起操作");
+                        actionBtn.setToolTipText("按已保存的条件重新找岗。" + automatic.effect());
                         scanBtn.setEnabled(true);
                     }
                 } else {
@@ -2831,13 +2890,13 @@ public final class FullDesktopLauncher {
                 if (running) {
                     stopPlatform(key, title);
                 } else if (loggedIn) {
-                    DialogResult answer = FlatDialog.show(frame, "在" + title + "启动自动投递？",
-                            "将按这个平台已保存的条件重新找岗，可能向招聘方发送消息或申请，不限于勾选的岗位。\n\n"
-                                    + "只想查看匹配结果，请取消后用「抓岗预览」。",
-                            true, null, new String[]{"取消", "确认启动自动投递"},
+                    DialogResult answer = FlatDialog.show(frame, "在" + title + "启动" + automatic.label() + "？",
+                            "将按已保存的条件重新找岗，不限于勾选的岗位。" + automatic.effect() + "\n\n"
+                                    + "请先核对平台登录账号。只想看岗位，请取消后用「抓岗预览」。",
+                            true, null, new String[]{"取消", "确认启动" + automatic.label()},
                             new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.PRIMARY});
                     if (answer.buttonIndex() == 1 && !shuttingDownUi && loggedIn && !running
-                            && !anyRunningNow && actionBtn.isEnabled() && actionBtn.getText().equals("自动投递")) {
+                            && !anyRunningNow && actionBtn.isEnabled() && actionBtn.getText().equals(automatic.label())) {
                         startPlatform(key, title, false);
                     }
                 } else {
@@ -2936,12 +2995,16 @@ public final class FullDesktopLauncher {
 
                 Map<String, Object> sched = schedSvc.getStatusMap();
                 boolean enabled = Boolean.TRUE.equals(sched.get("enabled"));
+                boolean invalidAi = sched.get("aiConfigError") != null;
+                boolean manualOnly = (invalidAi || Boolean.TRUE.equals(sched.get("noAiKey"))) && "deliver".equals(sched.get("mode"));
                 String timesText = String.valueOf(sched.getOrDefault("timesText", "09:30"));
-                String modeStr = "deliver".equals(sched.get("mode")) ? "自动投递" : "仅预览";
+                String modeStr = "deliver".equals(sched.get("mode")) ? "自动沟通或申请" : "仅预览";
                 int todayCount = (sched.get("todayDeliveredCount") instanceof Number n) ? n.intValue() : 0;
                 int dailyLimit = (sched.get("dailyLimit") instanceof Number n) ? n.intValue() : 15;
                 int pendingHigh = (prof.get("pendingHighScoreCount") instanceof Number n) ? n.intValue() : 0;
                 String schedText = sched.get("scheduleError") != null ? "配置待核实"
+                        : invalidAi && manualOnly ? "AI 配置异常 · 自动任务不执行"
+                        : manualOnly ? (enabled ? "规则已开 · 无 AI 不执行" : "无 AI · 可设定时预览")
                         : enabled ? (timesText + " · " + modeStr) : "未开启 · " + modeStr;
 
                 AccountRiskService riskSvc = ctx.getBean(AccountRiskService.class);
@@ -2999,13 +3062,13 @@ public final class FullDesktopLauncher {
                     scheduleMetricValue.setText(schedText);
                     scheduleDetail.setText(schedText);
                     scheduleDetail.setToolTipText(schedText);
-                    (enabled ? SUCCESS_INK : MUTED).foreground(scheduleMetricValue);
+                    (enabled && !manualOnly ? SUCCESS_INK : MUTED).foreground(scheduleMetricValue);
                     scheduleMetricValue.setToolTipText(schedText);
                     quotaMetricValue.setText(quotaText);
                     quotaRing.updateQuota(todayCount, dailyLimit, healthLevel);
                     quotaRing.setVisible(knownQuota);
-                    quotaRing.setToolTipText(knownQuota ? "今日配额：" + todayCount + " / " + dailyLimit
-                            + " · 本小时：" + hourlyCount + " / " + hourlyLimit : "额度暂不可用");
+                    quotaRing.setToolTipText(knownQuota ? "今日对外操作：" + todayCount + " / " + dailyLimit
+                            + " · 近1小时：" + hourlyCount + " / " + hourlyLimit + "；含待核实占位，不代表简历送达" : "额度暂不可用");
                     ("alert".equals(healthLevel) ? DANGER_INK
                             : ("caution".equals(healthLevel) ? WARNING_INK : SUCCESS_INK)).foreground(quotaMetricValue);
                     quotaMetricValue.setToolTipText(String.valueOf(risk.getOrDefault("healthSummary", "")));
@@ -3013,7 +3076,9 @@ public final class FullDesktopLauncher {
 
                     toggleScheduleBtn.setText(savingSchedule ? "保存中…" : enabled ? "暂停定时" : "开启定时");
                     toggleScheduleBtn.setButtonStyle(enabled ? ButtonStyle.SECONDARY : ButtonStyle.TINT);
-                    toggleScheduleBtn.setEnabled(!savingSchedule && sched.get("scheduleRevision") != null);
+                    toggleScheduleBtn.setEnabled(!savingSchedule && sched.get("scheduleRevision") != null && (enabled || !manualOnly));
+                    toggleScheduleBtn.setToolTipText(invalidAi && manualOnly ? String.valueOf(sched.get("aiConfigError"))
+                            : manualOnly ? "可到网页设置定时预览；原自动规则开启时，接入 AI 后会在后续时段恢复。" : null);
 
                     scoreValuePill.setText(minScore + " 分");
                     paceRecoveryBtn.setButtonStyle("recovery".equals(pace) ? ButtonStyle.PILL_ACTIVE : ButtonStyle.PILL_IDLE);
@@ -3053,7 +3118,7 @@ public final class FullDesktopLauncher {
                                 "浏览器引擎预热提醒：" + initErr + "（点击平台操作时会自动重试）",
                                 false, 0);
                     } else {
-                        String readyMsg = pendingHigh > 0 ? "有 " + pendingHigh + " 个达标候选，打开「候选岗位」核对后勾选投递。"
+                        String readyMsg = pendingHigh > 0 ? "有 " + pendingHigh + " 个达标候选，打开「候选岗位」逐项核对后再决定是否联系。"
                                 : anyLoggedIn ? "前往「平台与任务」预览岗位，不会发出消息。" : "在「平台与任务」登录招聘平台，再预览匹配岗位。";
                         if (!shared.deliver()) {
                             setBannerState(Banner.WARNING, shared.explanation(), false, 0);
@@ -3156,7 +3221,7 @@ public final class FullDesktopLauncher {
                 boolean started = ctx.getBean(ScheduledDeliveryService.class).startQueueRun(
                         "scan", List.of("boss", "liepin", "51job", "zhilian"), null, 20,
                         "桌面一键全平台抓岗", msg -> SwingUtilities.invokeLater(() -> setFeedback(msg)));
-                setFeedback(started ? "全平台抓岗已受理。只预览，不发起沟通或投递。" : "已有任务正在运行，本次未启动。");
+                setFeedback(started ? "全平台抓岗已受理。只预览，不发起沟通或申请。" : "已有任务正在运行，本次未启动。");
                 if (started) enableStopAll();
             } catch (RuntimeException failure) {
                 setFeedback("全平台预览未启动，请检查人工接管提醒和本机服务。");
@@ -3187,6 +3252,7 @@ public final class FullDesktopLauncher {
             try {
                 JobPlatformService worker = platformService(ctx, key);
                 String block = worker.startBlock(preview);
+                if (block == null && !preview) block = ctx.getBean(ResumeMatchService.class).automaticStartBlock();
                 if (block != null) {
                     setFeedback("未启动：" + block);
                     return;
@@ -3197,7 +3263,8 @@ public final class FullDesktopLauncher {
                     return;
                 }
                 enableStopAll();
-                setFeedback(label + (preview ? "抓岗预览已受理，不发送消息。" : "自动投递已受理，结果请在原平台核实。"));
+                setFeedback(label + (preview ? "抓岗预览已受理，不发消息、不提交申请。"
+                        : platformAction(key).label() + "任务已受理，结果请在原平台核实。"));
             } catch (RuntimeException failure) {
                 setFeedback(label + "未能确认受理结果，请先核实当前任务，勿重复提交。");
             } finally {
@@ -3252,11 +3319,11 @@ public final class FullDesktopLauncher {
                 var platforms = (List<?>) saved.get("platforms");
                 String labels = String.join("、", platforms.stream().map(Object::toString)
                         .map(ResumeMatchService::platformLabel).toList());
-                var answer = FlatDialog.show(frame, "开启定时自动投递？",
-                        "将按已保存的筛选条件向招聘方发消息或申请，不限于已勾选的岗位。\n\n"
+                var answer = FlatDialog.show(frame, "开启定时沟通或申请？",
+                        "将按已保存的条件重新找岗，不限于已勾选的岗位。BOSS、猎聘可能发起沟通，前程无忧、智联可能提交申请。沟通不等于简历送达。\n\n"
                                 + labels + " · " + (Boolean.TRUE.equals(saved.get("weekdaysOnly")) ? "周一至周五" : "每天")
                                 + " " + saved.get("timesText") + " · 共享每日上限 " + saved.get("dailyLimit") + " 个岗位。",
-                        true, null, new String[]{"取消", "确认开启自动投递"},
+                        true, null, new String[]{"取消", "确认开启定时沟通或申请"},
                         new ButtonStyle[]{ButtonStyle.SECONDARY, ButtonStyle.PRIMARY});
                 if (answer.buttonIndex() != 1 || shuttingDownUi) return;
             }
@@ -3270,6 +3337,8 @@ public final class FullDesktopLauncher {
                             enable && "deliver".equals(saved.get("mode")));
                     if (!Boolean.valueOf(enable).equals(result.get("enabled"))) throw new IllegalStateException("状态不一致");
                     feedback = enable ? "定时规则已开启，运行时仍会核对额度和待核实记录。" : "已暂停定时任务。";
+                } catch (ScheduledDeliveryService.Rejected rejected) {
+                    feedback = rejected.getMessage();
                 } catch (org.springframework.dao.OptimisticLockingFailureException stale) {
                     feedback = "规则已变化，本次未切换。请重新核对时间、平台和模式。";
                 } catch (RuntimeException failure) {
@@ -3374,7 +3443,7 @@ public final class FullDesktopLauncher {
             };
             String tip = switch (tone) {
                 case "alert" -> APP_TITLE + "（需人工接管验证）";
-                case "running" -> APP_TITLE + "（抓岗/投递运行中）";
+                case "running" -> APP_TITLE + "（平台任务运行中）";
                 default -> APP_TITLE + "（风控健康 · 就绪）";
             };
             trayIcon.setImage(DesktopIcon.scaled(16, dot));
@@ -3619,13 +3688,10 @@ public final class FullDesktopLauncher {
             lastOpenRouteMs.set(now);
 
             URI target = homeUrl.resolve(routePath.startsWith("/") ? routePath : "/" + routePath);
-            setFeedback("正在打开 " + target + (autoCopyAccessCode ? "（已自动复制访问码，若弹解锁框按 Ctrl+V 即可）" : ""));
+            setFeedback("正在打开 " + target);
             actionExecutor.execute(() -> {
-                if (autoCopyAccessCode) {
-                    try {
-                        Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(accessCode), null);
-                    } catch (Exception ignored) {}
-                }
+                String copyResult = autoCopyAccessCode ? copyToClipboard() : "";
+                if (autoCopyAccessCode) SwingUtilities.invokeLater(() -> setFeedback(copyResult));
                 try {
                     if (Desktop.isDesktopSupported()) {
                         Desktop.getDesktop().browse(target);
@@ -3633,7 +3699,7 @@ public final class FullDesktopLauncher {
                         new ProcessBuilder("cmd", "/c", "start", "", target.toString()).start();
                     }
                 } catch (Exception e) {
-                    SwingUtilities.invokeLater(() -> setFeedback("无法自动打开浏览器，请手动访问：" + target));
+                    SwingUtilities.invokeLater(() -> setFeedback(copyResult + "无法打开浏览器，请手动访问：" + target));
                 }
             });
         }
@@ -3679,13 +3745,8 @@ public final class FullDesktopLauncher {
             });
         }
 
-        private void copyToClipboard(String text, String tip) {
-            try {
-                Toolkit.getDefaultToolkit().getSystemClipboard().setContents(new StringSelection(text), null);
-                setFeedback(tip);
-            } catch (Exception e) {
-                setFeedback("复制失败，请检查剪贴板权限。");
-            }
+        private String copyToClipboard() {
+            return copyAccessCode(accessCode, () -> Toolkit.getDefaultToolkit().getSystemClipboard());
         }
     }
 }

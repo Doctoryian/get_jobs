@@ -181,10 +181,54 @@ class JobRelevanceFilterTest {
         assertTrue(risky.redFlagTags().contains("试用期打折"));
     }
 
+    private static AppConfigStore settings(Map<String, String> values) {
+        return new AppConfigStore() {
+            @Override public String getConfigValue(String key) { return values.get(key); }
+            @Override public boolean updateConfig(String key, String value) { values.put(key, value); return true; }
+        };
+    }
+
+    @Test
+    void noProviderSkipsEvenCachedScoringAndNeverMakesAnAutomaticMatch() {
+        var cfg = new HashMap<String, String>();
+        var calls = new AtomicInteger();
+        var ai = new AiService(settings(cfg), null) {
+            @Override public String sendRequest(String content) {
+                calls.incrementAndGet();
+                return "{\"score\":92}";
+            }
+        };
+        try {
+            var noResume = JobRelevanceFilter.evaluateAiScore(ai, null, "合成", "分析师", "", "SQL", "", 70);
+            assertEquals("NO_AI", noResume.decision());
+            assertFalse(noResume.matched());
+            assertNull(noResume.greeting());
+            assertEquals(0, calls.get());
+            cfg.put("API_KEY", "synthetic");
+            assertTrue(JobRelevanceFilter.evaluateAiScore(ai, "简历", "合成", "分析师", "", "SQL", "", 70).matched());
+            cfg.put("AI_PROVIDER", "deepseek"); // 新服务商没填密钥，不可沿用旧设置或缓存。
+            var manual = JobRelevanceFilter.evaluateAiScore(ai, "简历", "合成", "分析师", "", "SQL", "", 70);
+            assertEquals("NO_AI", manual.decision());
+            assertFalse(manual.matched());
+            assertEquals(0, manual.score());
+            assertEquals(1, calls.get());
+            cfg.put("AI_PROVIDER", "retired-provider");
+            var invalid = JobRelevanceFilter.evaluateAiScore(ai, "简历", "合成", "分析师", "", "SQL", "", 70);
+            assertEquals("SCORE_FAILED", invalid.decision(), "未知服务商不能走无 AI 清单，也不能复用上个服务商的评分");
+            assertFalse(invalid.matched());
+            cfg.put("AI_PROVIDER", "deepseek");
+            cfg.put("AI_DEEPSEEK_API_KEY", "****");
+            assertEquals("SCORE_FAILED", JobRelevanceFilter.evaluateAiScore(ai, "简历", "合成", "分析师", "", "SQL", "", 70).decision());
+            assertEquals(1, calls.get(), "配置异常不得调用模型");
+        } finally {
+            ai.closeHttpClient();
+        }
+    }
+
     @Test
     void aReplyFromBeforeProviderSwitchCannotRepopulateTheCurrentScoreCache() {
         AtomicInteger calls = new AtomicInteger();
-        var ai = new AiService(null, null) {
+        var ai = new AiService(settings(Map.of("API_KEY", "synthetic")), null) {
             @Override public String sendRequest(String content) {
                 if (calls.incrementAndGet() == 1) {
                     clearScoreCache(); // 模拟用户在前一服务商回复到达之前切换配置。
@@ -208,13 +252,9 @@ class JobRelevanceFilterTest {
     @Test
     void aiScoringUses24hCacheAndRespectsFailClosedSetting() {
         Map<String, String> cfg = new HashMap<>();
-        AppConfigStore store = new AppConfigStore() {
-            @Override public String getConfigValue(String key) { return cfg.get(key); }
-            @Override public boolean updateConfig(String key, String value) { cfg.put(key, value); return true; }
-            @Override public Map<String, String> getAiConfigs() { return Map.of(); }
-            @Override public String getActiveAiProvider() { return "deepseek"; }
-            @Override public Map<String, String> readScopedAiConfig(String providerKey) { return Map.of(); }
-        };
+        cfg.put("AI_PROVIDER", "deepseek");
+        cfg.put("AI_DEEPSEEK_API_KEY", "synthetic");
+        AppConfigStore store = settings(cfg);
         AtomicInteger calls = new AtomicInteger(0);
         AiService cachingAi = new AiService(store, null) {
             @Override
@@ -270,7 +310,7 @@ class JobRelevanceFilterTest {
     @Test
     void invalidReplyIsNotCachedAndMissingDataDoesNotConsumeTokens() {
         AtomicInteger calls = new AtomicInteger();
-        var ai = new AiService(null, null) {
+        var ai = new AiService(settings(Map.of("API_KEY", "synthetic")), null) {
             @Override public String sendRequest(String content) {
                 return calls.incrementAndGet() == 1 ? "{}" : "{\"score\":88}";
             }

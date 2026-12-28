@@ -58,7 +58,7 @@ class WorkerServiceLifecycleAuditTest {
             for (var action : List.of("auto", "scan", "selected")) {
                 var response = switch (action) {
                     case "scan" -> api.scanBossCandidates(null);
-                    case "selected" -> api.deliverSelectedBoss(Map.of("candidateIds", List.of(23L),
+                    case "selected" -> api.deliverSelectedBoss(Map.of("sameAccount", true, "candidateIds", List.of(23L),
                             "expectedGreetings", Map.of("23", "已审核"), "expectedReviews", Map.of("23", "a".repeat(64))));
                     default -> api.startBoss(confirmed);
                 };
@@ -120,17 +120,51 @@ class WorkerServiceLifecycleAuditTest {
     }
 
     @Test
+    void platformStatusDistinguishesAcceptedStopFromExitAndTheNextRun() {
+        var browser = mock(PlaywrightManager.class);
+        var gate = new JobStartGate();
+        var pending = new ArrayList<Runnable>();
+        try (var async = mockStatic(CompletableFuture.class)) {
+            async.when(() -> CompletableFuture.runAsync(any(Runnable.class))).thenAnswer(call -> {
+                pending.add(call.getArgument(0));
+                return new CompletableFuture<Void>();
+            });
+            for (var worker : platforms(browser, mock(ConfigService.class), mock(ResumeMatchService.class),
+                    mock(NotificationService.class), gate)) {
+                for (int run = 0; run < 2; run++) {
+                    assertTrue(worker.startAsync(true, 1, null, message -> assertEquals("warning", message.getType())));
+                    assertEquals(false, worker.getStatus().get("isStopping"));
+                    worker.stopDelivery();
+                    var stopping = worker.getStatus();
+                    assertEquals(true, stopping.get("isRunning"));
+                    assertEquals(true, stopping.get("isStopping"));
+                    pending.removeFirst().run();
+                    var exited = worker.getStatus();
+                    assertEquals(false, exited.get("isRunning"));
+                    assertEquals(false, exited.get("isStopping"));
+                }
+            }
+        }
+        verify(browser, never()).ensureReady();
+    }
+
+    private List<JobPlatformService> platforms(PlaywrightManager browser, ConfigService cfg, ResumeMatchService pool,
+                                               NotificationService notify, JobStartGate gate) {
+        return List.of(
+                new BossJobService(browser, cfg, notify, pool, null, gate),
+                new Job51JobService(browser, null, cfg, pool, notify, gate),
+                new LiepinJobService(browser, cfg, pool, notify, null, gate),
+                new ZhilianJobService(browser, null, cfg, pool, notify, gate));
+    }
+
+    @Test
     void allPlatformsReleaseCancelledRunsWithoutBrowserOrNotificationSideEffects() {
         var browser = mock(PlaywrightManager.class);
         var cfg = mock(ConfigService.class);
         var pool = mock(ResumeMatchService.class);
         var notify = mock(NotificationService.class);
         var gate = new JobStartGate();
-        List<JobPlatformService> workers = List.of(
-                new BossJobService(browser, cfg, notify, pool, null, gate),
-                new Job51JobService(browser, null, cfg, pool, notify, gate),
-                new LiepinJobService(browser, cfg, pool, notify, null, gate),
-                new ZhilianJobService(browser, null, cfg, pool, notify, gate));
+        var workers = platforms(browser, cfg, pool, notify, gate);
         for (var worker : workers) {
             var progress = new ArrayList<JobProgressMessage>();
             assertEquals(0, worker.executeSelectedDelivery(List.of(new JobMatchCandidateEntity()), progress::add, () -> true));
@@ -170,6 +204,38 @@ class WorkerServiceLifecycleAuditTest {
         verify(platform, never()).deliverCandidates(anyList());
         verify(browser).resumeLiepinMonitoring();
         verifyNoInteractions(pool);
+    }
+
+    @Test
+    void previewUsesTheBrowserRoundAndDoesNotReuseItWhenNextLoginFails() {
+        var pm = readyManager("liepin", mock(Page.class));
+        var cfg = mock(ConfigService.class);
+        when(cfg.getLiepinConfig()).thenReturn(new LiepinConfig());
+        var pool = mock(ResumeMatchService.class);
+        when(pool.beginRound()).thenReturn(987L);
+        when(pool.unscoredPreview(987L, "liepin")).thenReturn("本轮观察 5 岗，待本人核对 2 岗");
+        when(pool.unscoredPreview(null, "liepin")).thenReturn("本轮观察和待核对数量暂不可用");
+        var notify = mock(NotificationService.class);
+        var svc = new LiepinJobService(pm, cfg, pool, notify, providerOf(mock(Liepin.class)), new JobStartGate());
+        var progress = new ArrayList<JobProgressMessage>();
+        assertEquals(0, svc.executeScan(10, progress::add));
+        String first = svc.getStatus().get("lastSummary").toString();
+        assertTrue(first.contains("本轮观察 5 岗，待本人核对 2 岗"));
+        assertFalse(first.contains("AI 达标"));
+        assertTrue(first.contains("未发送"));
+        assertNull(com.getjobs.application.service.CandidateRadar.currentId());
+        when(pm.isLoggedIn("liepin")).thenReturn(false);
+        assertEquals(0, svc.executeScan(10, progress::add));
+        String next = svc.getStatus().get("lastSummary").toString();
+        assertTrue(next.contains("请先登录") && next.contains("暂不可用"));
+        assertFalse(next.contains("本轮观察 5 岗"));
+        verifyNoInteractions(notify);
+        var report = new com.getjobs.worker.boss.Boss.RunReport("scan", 1, 5, 3, 1, 0, 0, 0, Map.of(), "详情额度用尽")
+                .withPreview("本轮观察 4 岗，待本人核对 3 岗");
+        for (String text : List.of(report.brief(), report.summary())) {
+            assertTrue(text.contains("待本人核对 3 岗") && text.contains("详情额度用尽"));
+            assertFalse(text.contains("AI 达标") || text.contains("可处理 0"));
+        }
     }
 
     @Test

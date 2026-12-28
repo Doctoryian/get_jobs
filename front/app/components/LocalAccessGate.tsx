@@ -94,7 +94,7 @@ function GuardedTool({ children, target }: { children: ReactNode; target: Target
   if (stage === 'authorized') return children
 
   return <div className={forHistory || forDesktop ? 'ws-stack' : 'space-y-6'}>
-    {forDesktop ? <p className="ws-muted">在 Get Job 桌面窗口点「复制访问码」，粘贴后即可管理这台电脑的应用设置。</p>
+    {forDesktop ? <p className="ws-muted">解锁后即可管理这台电脑的应用设置。</p>
       : forHistory ? <p className="ws-muted">解锁后才能查看本机保存的记录，不会登录招聘平台。</p>
       : <PageHeader icon={<LockKeyhole aria-hidden="true" />} title="本地授权"
       workspaceSection={forResume || jobId ? '个人求职 / 简历材料' : forPreview ? '个人求职 / 本机试跑' : undefined}
@@ -122,8 +122,12 @@ function GuardedTool({ children, target }: { children: ReactNode; target: Target
           <div className="space-y-2">
             <Label htmlFor="local-access-code">本地访问码</Label>
             <Input id="local-access-code" type="password" autoComplete="new-password" required
+              aria-describedby="local-access-help"
               minLength={32} maxLength={128} value={code} disabled={busy}
               onChange={(event) => setCode(event.target.value)} />
+            <p id="local-access-help" className="text-sm text-muted-foreground">
+              在 Get Job 桌面窗口点「复制访问码」，提示成功后按 Ctrl+V 粘贴。复制失败时，检查剪贴板权限后再点一次，也可以手动输入本机访问码。不要把访问码发给他人。
+            </p>
           </div>
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           <Button type="submit" disabled={busy}>{busy ? '正在授权…' : '解锁此浏览器'}</Button>

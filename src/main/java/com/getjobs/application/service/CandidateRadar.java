@@ -56,7 +56,7 @@ public final class CandidateRadar {
         else CURRENT.set(previous);
     }
 
-    static Long currentId() {
+    public static Long currentId() {
         return CURRENT.get() == null ? null : CURRENT.get().id();
     }
 

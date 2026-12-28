@@ -29,13 +29,14 @@ class ScheduledDeliveryServiceTest {
         final ResumeMatchService pool = mock(ResumeMatchService.class);
         final PlaywrightManager browser = mock(PlaywrightManager.class);
         final BossJobService boss = mock(BossJobService.class);
+        final LiepinJobService liepin = mock(LiepinJobService.class);
         final JobStartGate gate = new JobStartGate();
         final ConfigService config = mock(ConfigService.class);
         final ScheduledDeliveryService scheduler = new ScheduledDeliveryService(config, pool,
-                null, null, browser, boss, mock(LiepinJobService.class), mock(Job51JobService.class),
+                null, null, browser, boss, liepin, mock(Job51JobService.class),
                 mock(ZhilianJobService.class), gate);
         final ResumeMatchController controller = new ResumeMatchController(pool, scheduler);
-        final Map<String, Object> request = Map.of("candidateIds", List.of(1L), "expectedGreetings", Map.of("1", "原稿"),
+        final Map<String, Object> request = Map.of("sameAccount", true, "candidateIds", List.of(1L), "expectedGreetings", Map.of("1", "原稿"),
                 "expectedReviews", Map.of("1", "a".repeat(64)));
 
         QueueFixture() {
@@ -93,12 +94,12 @@ class ScheduledDeliveryServiceTest {
     void staleMaterialOrIncompleteSelectionMustNeverStartAWorker() {
         var f = new QueueFixture();
         try (var async = mockStatic(CompletableFuture.class)) {
-            var reply = f.controller.deliverSelectedAcrossPlatforms(Map.of("candidateIds", List.of(1L),
+            var reply = f.controller.deliverSelectedAcrossPlatforms(Map.of("sameAccount", true, "candidateIds", List.of(1L),
                     "expectedGreetings", Map.of("1", "原稿"), "expectedReviews", Map.of("1", "f".repeat(64))));
             assertEquals(409, reply.getStatusCode().value());
             assertFalse(f.scheduler.isQueueRunning());
             when(f.pool.findCandidatesByIds(List.of(1L, 2L))).thenReturn(List.of(QueueFixture.job(1, "原稿")));
-            var partial = f.controller.deliverSelectedAcrossPlatforms(Map.of("candidateIds", List.of(1L, 2L),
+            var partial = f.controller.deliverSelectedAcrossPlatforms(Map.of("sameAccount", true, "candidateIds", List.of(1L, 2L),
                     "expectedGreetings", Map.of("1", "原稿", "2", "原稿"),
                     "expectedReviews", Map.of("1", "a".repeat(64), "2", "a".repeat(64))));
             assertEquals(409, partial.getStatusCode().value());
@@ -126,6 +127,42 @@ class ScheduledDeliveryServiceTest {
     }
 
     @Test
+    void everySelectedPlatformMustBeLoggedInBeforeAdmissionAndAgainAtHandoff() {
+        var f = new QueueFixture();
+        var next = QueueFixture.job(2, "");
+        next.setPlatform("liepin");
+        next.setJobUrl("https://www.liepin.com/job/12.shtml");
+        var rows = List.of(QueueFixture.job(1, "原稿"), next);
+        when(f.pool.findCandidatesByIds(List.of(1L, 2L))).thenReturn(rows);
+        var request = Map.<String, Object>of("sameAccount", true, "candidateIds", List.of(1L, 2L),
+                "expectedGreetings", Map.of("1", "原稿", "2", ""),
+                "expectedReviews", Map.of("1", "a".repeat(64), "2", "a".repeat(64)));
+        var queued = new ArrayDeque<Runnable>();
+        try (var async = mockStatic(CompletableFuture.class)) {
+            async.when(() -> CompletableFuture.runAsync(any(Runnable.class))).thenAnswer(call -> {
+                queued.add(call.getArgument(0));
+                return new CompletableFuture<Void>();
+            });
+            var rejected = f.controller.deliverSelectedAcrossPlatforms(request);
+            assertEquals(400, rejected.getStatusCode().value());
+            assertTrue(rejected.getBody().get("message").toString().contains("猎聘未登录"));
+            verify(f.pool, never()).beginSelection(anyList());
+            assertTrue(queued.isEmpty());
+            assertFalse(f.gate.busy());
+            when(f.browser.isLoggedIn("liepin")).thenReturn(true, false);
+            assertEquals(200, f.controller.deliverSelectedAcrossPlatforms(request).getStatusCode().value());
+            verify(f.pool).beginSelection(rows);
+            queued.remove().run();
+            verify(f.boss, never()).executeSelectedDelivery(anyList(), any(), any());
+            verify(f.liepin, never()).executeSelectedDelivery(anyList(), any(), any());
+            verify(f.pool, never()).reserveDelivery(anyString(), anyList());
+            verify(f.config).batchUpdateConfigs(argThat(changes ->
+                    changes.get(ScheduledDeliveryService.KEY_LAST_SUMMARY).contains("猎聘未登录")));
+            assertFalse(f.gate.busy());
+        }
+    }
+
+    @Test
     void lastTextClickDoesNotResumeTheQueueAfterAnAttachmentStop() {
         var f = new QueueFixture();
         var next = QueueFixture.job(2, "");
@@ -146,7 +183,7 @@ class ScheduledDeliveryServiceTest {
             f.scheduler.startSelectedBatchDelivery(DeliverySelection.parse(Map.of("candidateIds", List.of(1L, 2L),
                     "expectedGreetings", Map.of("1", "原稿", "2", ""),
                     "expectedReviews", Map.of("1", "a".repeat(64), "2", "a".repeat(64)))), messages::add);
-            verify(f.browser, never()).isLoggedIn("liepin");
+            verify(f.liepin, never()).executeSelectedDelivery(anyList(), any(), any());
             assertTrue(messages.getLast().contains("已停止") && messages.getLast().contains("未上传图片"));
             assertFalse(f.scheduler.isQueueRunning());
         }
@@ -211,8 +248,8 @@ class ScheduledDeliveryServiceTest {
         var f = new QueueFixture();
         var single = new BossController(f.boss, f.browser, null, f.pool);
         try (var async = mockStatic(CompletableFuture.class)) {
-            assertEquals(409, single.deliverSelectedBoss(Map.of("candidateIds", List.of(1L))).getStatusCode().value());
-            assertEquals(409, single.deliverSelectedBoss(Map.of("candidateIds", List.of(1L),
+            assertEquals(409, single.deliverSelectedBoss(Map.of("sameAccount", true, "candidateIds", List.of(1L))).getStatusCode().value());
+            assertEquals(409, single.deliverSelectedBoss(Map.of("sameAccount", true, "candidateIds", List.of(1L),
                     "expectedGreetings", Map.of("1", "旧稿"), "expectedReviews", Map.of("1", "a".repeat(64))))
                     .getStatusCode().value());
             when(f.boss.startBlock(false)).thenReturn("详情额度已用完");
@@ -261,7 +298,8 @@ class ScheduledDeliveryServiceTest {
             assertTrue(f.scheduler.isQueueRunning());
             f.scheduler.stopQueueAndWorkers();
             pending.remove().run();
-            verifyNoInteractions(f.browser);
+            verify(f.browser).isLoggedIn("boss"); // 仅受理前的登录预检；停止后不再读取或交接。
+            verifyNoMoreInteractions(f.browser);
             verify(f.boss, never()).executeSelectedDelivery(anyList(), any(), any());
             verify(f.boss, never()).executeDeliveryWithOptions(anyBoolean(), any(), any(), any(), any());
             assertTrue(f.controller.deliverSelectedAcrossPlatforms(f.request).getStatusCode().is2xxSuccessful());
@@ -290,7 +328,8 @@ class ScheduledDeliveryServiceTest {
             assertFalse(f.scheduler.isQueueRunning());
             assertTrue(f.scan());
             assertFalse(f.scheduler.isQueueRunning());
-            assertEquals(200, f.controller.deliverSelectedAcrossPlatforms(f.request).getStatusCode().value());
+            assertEquals(400, f.controller.deliverSelectedAcrossPlatforms(f.request).getStatusCode().value());
+            verify(f.pool, never()).beginSelection(anyList());
             verify(f.browser, times(2)).isLoggedIn("boss");
             verify(f.boss, never()).executeDeliveryWithOptions(anyBoolean(), any(), any(), any(), any());
             verify(f.boss, never()).executeSelectedDelivery(anyList(), any(), any());
@@ -359,18 +398,18 @@ class ScheduledDeliveryServiceTest {
                 QueueFixture.job(1, "原稿"), QueueFixture.job(2, "新稿")));
         try (var async = mockStatic(CompletableFuture.class)) {
             var conflict = f.controller.deliverSelectedAcrossPlatforms(Map.of(
-                    "candidateIds", ids, "expectedGreetings", Map.of("1", "原稿", "2", "旧稿"),
+                    "sameAccount", true, "candidateIds", ids, "expectedGreetings", Map.of("1", "原稿", "2", "旧稿"),
                     "expectedReviews", Map.of("1", "a".repeat(64), "2", "a".repeat(64))));
             assertEquals(409, conflict.getStatusCode().value());
             assertEquals(false, conflict.getBody().get("success"));
             assertFalse(f.scheduler.isQueueRunning());
             for (var invalid : List.of(Map.of(), Map.of("1", "原稿"), Map.of("1", "原稿", "2", 123),
                     Map.of("1", "原稿", "2", "新稿", "3", "未选择"))) {
-                var response = f.controller.deliverSelectedAcrossPlatforms(Map.of("candidateIds", ids, "expectedGreetings", invalid,
+                var response = f.controller.deliverSelectedAcrossPlatforms(Map.of("sameAccount", true, "candidateIds", ids, "expectedGreetings", invalid,
                         "expectedReviews", Map.of("1", "a".repeat(64), "2", "a".repeat(64))));
                 assertEquals(400, response.getStatusCode().value());
             }
-            assertEquals(400, f.controller.deliverSelectedAcrossPlatforms(Map.of("candidateIds", ids)).getStatusCode().value());
+            assertEquals(400, f.controller.deliverSelectedAcrossPlatforms(Map.of("sameAccount", true, "candidateIds", ids)).getStatusCode().value());
             assertFalse(f.scheduler.isQueueRunning());
             async.verifyNoInteractions();
         }

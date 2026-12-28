@@ -52,6 +52,25 @@ function Counts({ title, items, ready }: { title: string; items: Count[]; ready:
   </section>
 }
 
+function WorkModes() {
+  return <section aria-label="求职操作模式" className={DESKTOP_WORKSPACE ? 'ws-stack' : 'ws-today-grid'}>
+    <div className="ws-panel ws-stack">
+      <h2><Radar size={18} aria-hidden="true" />整理与跟进（手动）</h2>
+      <p className="ws-muted">在本机整理岗位、简历和进度，不会联系招聘方。由你在原渠道沟通或申请，再回来登记结果。</p>
+      <div className="ws-actions">
+        <Button type="button" variant="outline" onClick={() => selectWorkspaceView('radar')}>整理本机岗位<ArrowRight aria-hidden="true" /></Button>
+      </div>
+    </div>
+    {!DESKTOP_WORKSPACE && <div className="ws-panel ws-stack">
+      <h2><BriefcaseBusiness size={18} aria-hidden="true" />平台任务（自动化）</h2>
+      <p className="ws-muted">抓岗预览不发消息、不申请。启动对外任务后，BOSS、猎聘可能发起沟通，前程无忧、智联可能提交申请。沟通不等于简历送达。</p>
+      <div className="ws-actions">
+        <Button asChild variant="outline"><Link href="/candidates" prefetch={false}>去候选总池核对<ArrowRight aria-hidden="true" /></Link></Button>
+      </div>
+    </div>}
+  </section>
+}
+
 export function TodayOverview({ desk, open, openFollowUp, openGuide, preferences }: {
   desk: Desk; open: (id: string) => void; openFollowUp?: (id: string) => void; openGuide?: () => void; preferences: () => void
 }) {
@@ -123,8 +142,10 @@ export function TodayOverview({ desk, open, openFollowUp, openGuide, preferences
   }[next]
 
   const compact = followUps.length > 0 || interviewCount > 0 || !!handoff
-  const journey = !desk.demo && !DESKTOP_WORKSPACE &&
-    <SearchJourney desk={desk} preferences={preferences} compact={compact} />
+  const journey = !desk.demo && <>
+    {!DESKTOP_WORKSPACE && <SearchJourney desk={desk} preferences={preferences} compact={compact} />}
+    <WorkModes />
+  </>
 
   return <div className="ws-stack">
     {!compact && journey}
@@ -254,7 +275,7 @@ export function ChannelDirectory({ demo }: { demo: boolean }) {
     </section>
     <section className="ws-panel ws-stack">
       <div className="ws-heading">
-        <div><h2><BriefcaseBusiness size={19} aria-hidden="true" />本机岗位渠道</h2><p>可从岗位雷达导入已有的本机历史；投递由本人在原渠道完成。桌面版不包含平台自动登录或自动投递任务。</p></div>
+        <div><h2><BriefcaseBusiness size={19} aria-hidden="true" />本机岗位渠道</h2><p>当前是便携版，只整理岗位、简历和进度，不会联系招聘方。可从岗位雷达导入本机历史。抓岗和申请需另用全功能安装版。</p></div>
       </div>
       <div>
         <Button type="button" variant="outline" onClick={() => selectWorkspaceView('radar')}><Radar aria-hidden="true" />去岗位雷达</Button>

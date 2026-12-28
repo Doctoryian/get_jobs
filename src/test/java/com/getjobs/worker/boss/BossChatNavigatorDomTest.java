@@ -436,9 +436,10 @@ class BossChatNavigatorDomTest {
                     pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()),
                             times(scenario.contains("first-late") ? 1 : 0));
                 }
-                verify(pool).reserveDelivery("boss", List.of(row));
+                // 原页已有会话时应在预留前隔离，不能先占额度再撤销；新开后才出现的草稿仍保留占位。
+                verify(pool, times(existing ? 0 : 1)).reserveDelivery("boss", List.of(row));
                 verify(pool, never()).reserveRepeatChat(anyList());
-                verify(pool, times(existing ? 1 : 0)).cancelBeforeClick(any());
+                verify(pool, never()).cancelBeforeClick(any());
                 verify(pool, never()).markCandidateAction(row);
                 verify(pool, never()).noteSelectedSignal(any(), any());
                 verify(pool, never()).finishDelivery(any());
@@ -449,7 +450,9 @@ class BossChatNavigatorDomTest {
                         "text-first-late-plain", "first-late-plain-image", "text-first-late-pulse-plain",
                         "first-late-pulse-image").contains(scenario);
                 verify(pool, times(isolated ? 1 : 0)).deferDelivery("hold", Reason.ENTRY_UNVERIFIED, row);
-                assertEquals(!isolated, worker.report("deliver", null).stopReason() != null);
+                var report = worker.report("deliver", null);
+                assertEquals(!existing && !isolated, report.stopReason() != null);
+                if (existing) assertEquals(1, report.reasons().get("沟通入口或原有会话未就绪，未点击"));
                 return;
             }
             if (scenario.endsWith("last-sample")) assertEquals(5, samples.get());
@@ -1044,7 +1047,11 @@ class BossChatNavigatorDomTest {
         assertEquals(1, batch.worker().report("selected", null).imageConfirmed());
     }
 
-    @Test void selectedBatchDefersAnUnconfirmedOwnMessageAndContinuesTheNext() {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"visible", "same-turn", "wrapper", "notice",
+            "detached-progress", "nested-notice", "cleared-notice", "class-pulse", "class-on-input",
+            "class-detached", "class-removed-on-input"})
+    void selectedBatchDefersAnUnconfirmedOwnMessageAndContinuesTheNext(String scenario) {
         var pool = mock(ResumeMatchService.class);
         var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
         var rows = batch.rows();
@@ -1065,8 +1072,39 @@ class BossChatNavigatorDomTest {
                     function enter() {
                       console.log('entry:'+id);
                       if (id === 1) {
-                        document.body.insertAdjacentHTML('beforeend','<li class="message-item item-myself">平台发送状态不明</li>');
-                        return;
+                        const scenario = '%s';
+                        const own = '<li class="message-item item-myself">平台发送状态不明</li>';
+                        if (scenario.startsWith('class-')) {
+                          document.body.insertAdjacentHTML('beforeend', '<textarea class="input-area"></textarea>'
+                            + '<div class="chat-record"><span></span></div><button class="btn-send" onclick="send()">发送</button>');
+                          const pulse = () => {
+                            const icon = document.querySelector('.chat-record span');
+                            icon.classList.add('sending');
+                            if (scenario !== 'class-removed-on-input') icon.classList.remove('sending');
+                            if (scenario === 'class-detached' || scenario === 'class-removed-on-input') icon.remove();
+                          };
+                          if (scenario.endsWith('on-input')) document.querySelector('textarea').oninput = pulse;
+                          else pulse();
+                          return;
+                        } else if (scenario === 'detached-progress') {
+                          document.body.insertAdjacentHTML('beforeend', '<div class="chat-record"></div>');
+                          const record = document.body.lastElementChild;
+                          record.insertAdjacentHTML('beforeend','<span class="sending">发送中</span>');
+                          record.lastElementChild.remove();
+                          record.remove();
+                        } else if (scenario === 'cleared-notice') {
+                          document.body.insertAdjacentHTML('beforeend', '<strong>等待中</strong>');
+                          const label = document.body.lastElementChild.firstChild;
+                          label.data = '已向 BOSS 发送消息';
+                          label.data = '继续浏览';
+                        } else {
+                          document.body.insertAdjacentHTML('beforeend', scenario === 'wrapper'
+                            ? '<ul class="chat-record">'+own+'</ul>' : scenario === 'notice'
+                            ? '<strong>已向 BOSS 发送消息</strong>' : scenario === 'nested-notice'
+                            ? '<div><strong>已向 BOSS 发送消息</strong><span>知道了</span></div>' : own);
+                          if (scenario === 'visible') return;
+                          document.body.lastElementChild.remove();
+                        }
                       }
                       document.body.insertAdjacentHTML('beforeend','<textarea class="input-area"></textarea>'
                         + '<div class="chat-record"></div><button class="btn-send" onclick="send()">发送</button>');
@@ -1078,7 +1116,7 @@ class BossChatNavigatorDomTest {
                       console.log('text:'+input.value);
                     }
                     </script>
-                    """.formatted(id.get())));
+                    """.formatted(id.get(), scenario)));
         });
         try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
             pacer.when(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()))
@@ -1093,10 +1131,21 @@ class BossChatNavigatorDomTest {
         assertNull(batch.worker().report("selected", null).stopReason());
     }
 
-    @Test void selectedBatchContinuesWhenAJobHasNoUsableChatEntryBeforeSending() throws Exception {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"missing", "extra-label", "existing-input", "missing-page", "no-ai"})
+    void selectedBatchContinuesWhenAJobHasNoUsableChatEntryBeforeSending(String scenario) throws Exception {
         var pool = mock(ResumeMatchService.class);
         var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
         var rows = batch.rows();
+        if ("no-ai".equals(scenario)) {
+            rows.forEach(row -> {
+                row.setDecision("NO_AI");
+                row.setScore(0);
+            });
+            when(pool.isManualReviewCandidate(any())).thenCallRealMethod();
+            when(pool.findCandidatesByIds(List.of(1L, 2L))).thenReturn(List.of());
+            when(pool.findCandidatesByIds(List.of(1L, 2L), true)).thenReturn(rows);
+        }
         rows.getLast().setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview(
                 "f".repeat(64), "个人问候2", null, null, 0, null, null));
         var settlementChecks = new java.util.concurrent.atomic.AtomicInteger();
@@ -1110,7 +1159,12 @@ class BossChatNavigatorDomTest {
             var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
                     .map(JobMatchCandidateEntity::getId).findFirst();
             if (id.isEmpty()) { route.abort(); return; }
-            String body = id.get() == 1L ? "<div class='job-sec-text'>岗位职责说明</div>" : """
+            String body = id.get() == 1L ? switch (scenario) {
+                case "extra-label" -> "<a class='btn-startchat' onclick='console.log(1)'>立即沟通（在线）</a>";
+                case "existing-input" -> "<a class='btn-startchat' onclick='console.log(1)'>立即沟通</a>"
+                        + "<textarea class='input-area'></textarea>";
+                default -> "<div class='job-sec-text'>岗位职责说明</div>";
+            } : """
                     <a class="btn-startchat" onclick="enter()">立即沟通</a>
                     <script>
                     function enter() {
@@ -1127,6 +1181,7 @@ class BossChatNavigatorDomTest {
                     </script>
                     """;
             route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
+                    .setStatus(id.get() == 1L && "missing-page".equals(scenario) ? 404 : 200)
                     .setBody("<html><body>" + body + "</body></html>"));
         });
         try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
@@ -1140,6 +1195,199 @@ class BossChatNavigatorDomTest {
         verify(pool).deferBeforeAttempt(rows.getFirst());
         assertEquals(2, settlementChecks.get(), "先识别本岗未结算，再确认隔离后已结算");
         assertNull(batch.worker().report("selected", null).stopReason());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"LIMIT,额度,false", "RESTRICTED,验证,false", "UNKNOWN,平台反馈,false", "READ_FAILURE,状态无法核实,false",
+            "LIMIT,额度,true", "RESTRICTED,验证,true", "UNKNOWN,平台反馈,true"})
+    void selectedEntryKeepsFirstPreflightRiskEvenIfNextReadIsClear(String kind, String expected, boolean afterReserve) {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
+        var row = batch.rows().getFirst();
+        var armed = new AtomicBoolean();
+        var observed = new AtomicBoolean();
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        context.route("**/*", route -> route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
+                .setBody("<a class='btn-startchat' onclick='console.log(1)'>立即沟通</a>")));
+        // Inject the warning once, on either side of the reservation boundary.
+        var hold = new ResumeMatchService.DeliveryReservation("hold1", java.util.Map.of());
+        when(pool.reserveDelivery("boss", List.of(row))).thenAnswer(call -> {
+            armed.set(true);
+            return hold;
+        });
+        when(pool.isSelectionCurrent(row)).thenAnswer(call -> {
+            if (!afterReserve && context.pages().size() > 1) armed.set(true);
+            return true;
+        });
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class);
+             var feedback = mockStatic(PlatformFeedback.class, call -> {
+                 if ("inspect".equals(call.getMethod().getName()) && armed.get() && observed.compareAndSet(false, true)) {
+                     if ("READ_FAILURE".equals(kind)) throw new PlaywrightException("private-fixture");
+                     return PlatformFeedback.Signal.valueOf(kind);
+                 }
+                 return call.callRealMethod();
+             })) {
+            assertEquals(0, batch.worker().deliverCandidates(batch.rows()));
+        }
+        assertTrue(observed.get());
+        var stop = batch.worker().report("selected", null).stopReason();
+        assertTrue(stop != null && stop.contains(expected) && !stop.contains("private-fixture"), stop);
+        assertTrue(events.isEmpty(), events.toString());
+        verify(pool, times(afterReserve ? 1 : 0)).reserveDelivery(any(), any());
+        verify(pool, times(afterReserve ? 1 : 0)).cancelBeforeClick(hold);
+        verify(pool, never()).deferBeforeAttempt(any());
+        verify(pool, never()).skipSelected(any(), any());
+        verify(pool, never()).checkSelectedItem(batch.rows().getLast());
+    }
+
+    @Test void selectedEntryDisappearingAfterReservationDoesNotConsumeQuota() {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
+        var row = batch.rows().getFirst();
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        context.route("**/*", route -> route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
+                .setBody("<a class='btn-startchat' onclick='console.log(1)'>立即沟通</a>")));
+        var hold = new ResumeMatchService.DeliveryReservation("hold1", java.util.Map.of());
+        var reserved = new AtomicBoolean();
+        when(pool.reserveDelivery("boss", List.of(row))).thenAnswer(call -> { reserved.set(true); return hold; });
+        when(pool.isSelectionCurrent(row)).thenAnswer(call -> {
+            if (reserved.getAndSet(false)) context.pages().getLast().locator("a").evaluate("el => el.remove()");
+            return true;
+        });
+        try (var waits = mockStatic(PlaywrightUtil.class)) {
+            assertEquals(0, batch.worker().deliverCandidates(batch.rows()));
+        }
+        assertTrue(events.isEmpty(), events.toString());
+        verify(pool).cancelBeforeClick(hold);
+        verify(pool, never()).deferDelivery(any(), any(), any());
+        verify(pool, never()).finishDelivery(any());
+        verify(pool, never()).checkSelectedItem(batch.rows().getLast());
+        assertTrue(batch.worker().report("selected", null).stopReason().contains("未点击"));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(ints = {404, 503})
+    void unavailableErrorPageCannotBeTreatedAsAnIsolatedMissingJob(int status) {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
+        context.setOffline(true);
+        context.route("**/*", route -> route.fulfill(new Route.FulfillOptions().setStatus(status).setBody("Denied")));
+        try (var waits = mockStatic(PlaywrightUtil.class); var feedback = mockStatic(PlatformFeedback.class)) {
+            feedback.when(() -> PlatformFeedback.inspect(any(Page.class), eq("boss")))
+                    .thenThrow(new PlaywrightException("private-fixture"));
+            assertEquals(0, batch.worker().deliverCandidates(batch.rows()));
+            feedback.verify(() -> PlatformFeedback.inspect(any(Page.class), eq("boss")));
+        }
+        var stop = batch.worker().report("selected", null).stopReason();
+        assertTrue(stop != null && stop.contains("状态无法核实") && !stop.contains("private-fixture"), stop);
+        verify(pool, never()).reserveDelivery(any(), any());
+        verify(pool, never()).deferBeforeAttempt(any());
+        verify(pool, never()).checkSelectedItem(batch.rows().getLast());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"401,登录", "403,访问受限", "429,请求频率", "404-验证,验证", "404-未知,平台反馈",
+            "503,503", "503-验证,验证", "限额,额度", "验证,验证", "跨文档,观察中断",
+            "代发后失败,冲突", "代发后状态闪现,冲突", "代发后顶层失败,冲突", "代发后嵌套失败,冲突", "代发后撤回节点,冲突",
+            "两个弹层,弹层", "更换文档,观察中断", "消失的限额,额度", "消失的验证,验证",
+            "瞬时限额,额度", "瞬时验证,验证", "瞬时未知,弹层", "先未知再限额,额度"})
+    void selectedBatchReportsSpecificGateWithoutLeakingContent(String kind, String expected) {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
+        int status = Character.isDigit(kind.charAt(0)) ? Integer.parseInt(kind.substring(0, 3)) : 200;
+        String errorPage = kind.endsWith("-验证") ? "<div role='alert'>请验证身份</div>"
+                : kind.endsWith("-未知") ? "<div role='alert'>private-fixture</div>" : "Denied";
+        if (kind.startsWith("代发后")) batch.rows().getFirst().setDeliveryReview(
+                new JobMatchCandidateEntity.DeliveryReview("f".repeat(64), "个人问候1", null, null, 0, null, null));
+        context.setOffline(true);
+        context.route("**/*", route -> route.fulfill(new Route.FulfillOptions().setStatus(status)
+                .setContentType("text/html; charset=utf-8").setBody(status != 200 ? errorPage : """
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                    <script>function enter() {
+                      const kind = '%s';
+                      if (kind === '跨文档') { location.href = '/web/geek/chat'; return; }
+                      if (kind.startsWith('代发后')) {
+                        document.body.insertAdjacentHTML('beforeend','<div role="status">已向BOSS发送消息</div>'
+                          + '<div class="chat-record"><span></span></div>');
+                        setTimeout(() => {
+                          const record = document.querySelector('.chat-record');
+                          if (kind === '代发后顶层失败' || kind === '代发后嵌套失败') {
+                            const failure = '<li class="message-item item-myself send-fail">失败</li>';
+                            document.body.insertAdjacentHTML('beforeend', kind === '代发后顶层失败'
+                              ? failure : '<div><ul>' + failure + '</ul></div>');
+                            document.body.lastElementChild.remove();
+                          } else if (kind === '代发后失败') {
+                            record.insertAdjacentHTML('beforeend','<i class="item-myself send-fail">失败</i>');
+                            record.lastElementChild.remove();
+                          } else {
+                            record.firstChild.className = 'send-error';
+                            record.firstChild.className = '';
+                            if (kind === '代发后撤回节点') record.firstChild.remove();
+                          }
+                        }, 80);
+                        return;
+                      }
+                      if (kind === '更换文档') {
+                        document.documentElement.replaceWith(document.documentElement.cloneNode(true));
+                        return;
+                      }
+                      const text = kind.endsWith('限额') ? '今日沟通次数已达上限'
+                        : kind.endsWith('验证') ? '请完成安全验证' : kind;
+                      if (kind.startsWith('先未知')) {
+                        document.body.insertAdjacentHTML('beforeend','<div role="alert">未知提示</div>');
+                        document.body.lastElementChild.remove();
+                      }
+                      document.body.insertAdjacentHTML('beforeend', '<div role="alert">private-fixture'+text+'</div>');
+                      if (kind.startsWith('消失')) queueMicrotask(() => document.body.lastElementChild.remove());
+                      if (kind.startsWith('瞬时') || kind.startsWith('先未知')) document.body.lastElementChild.remove();
+                      if (kind === '两个弹层') document.body.insertAdjacentHTML('beforeend','<div role="status">未知</div>');
+                    }</script>
+                    """.formatted(kind))));
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            assertEquals(0, batch.worker().deliverCandidates(batch.rows()));
+        }
+        var stop = batch.worker().report("selected", null).stopReason();
+        assertTrue(stop != null && stop.contains(expected), stop);
+        assertFalse(stop.contains("private-fixture") || stop.contains("或观察已中断"), stop);
+        verify(pool, times(status == 200 ? 1 : 0)).reserveDelivery(any(), any());
+        verify(pool, never()).noteSelectedSignal(any(), any());
+        verify(pool, never()).markCandidateAction(any());
+        verify(pool, never()).checkSelectedItem(batch.rows().getLast());
+        verify(pool, never()).cancelBeforeClick(any());
+        verify(pool, never()).finishDelivery(any());
+        verify(pool, never()).deferDelivery(any(), any(), any());
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings = {"<div role=\"status\">留在此页</div>",
+            "<div role=\"status\">已发送</div>", "<div role=\"status\">发送成功</div>",
+            "<div class=\"greet-boss-dialog\"><div class=\"greet-boss-header\"><h3>已向BOSS发送消息</h3></div>发送失败</div>",
+            "<div class=\"message-item\"><div role=\"status\">已向BOSS发送消息</div></div>"})
+    void disappearingWeakNoticeIsNotProofOfPlatformGreeting(String notice) {
+        var pool = mock(ResumeMatchService.class);
+        var batch = selectedBatch(pool, mock(BossResumeImageService.class), 1);
+        context.setOffline(true);
+        context.route("**/*", route -> route.fulfill(new Route.FulfillOptions()
+                .setContentType("text/html; charset=utf-8").setBody("""
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                    <script>function enter() {
+                      document.body.insertAdjacentHTML('beforeend', '%s');
+                      queueMicrotask(() => document.body.lastElementChild.remove());
+                    }</script>
+                    """.formatted(notice))));
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
+            assertEquals(0, batch.worker().deliverCandidates(batch.rows()));
+            pacer.verify(() -> HumanBehaviorPacer.typeGreetingNaturally(any(), any(), anyString(), any()), never());
+        }
+        verify(pool).reserveDelivery("boss", batch.rows());
+        verify(pool, never()).noteSelectedSignal(any(), any());
+        verify(pool, never()).markCandidateAction(any());
+        verify(pool, never()).cancelBeforeClick(any());
+        verify(pool, never()).finishDelivery(any());
     }
 
     @Test void selectedBatchWithoutImageDefersAnUnconfirmedTextAndContinuesTheNext() {
@@ -1189,7 +1437,9 @@ class BossChatNavigatorDomTest {
         assertNull(batch.worker().report("selected", null).stopReason());
     }
 
-    @Test void unboundPlatformReceiptsAreKeptForReviewAndNeverCauseBlindImagesOrRepeatedText() {
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
+    void unboundPlatformReceiptsAreKeptForReviewAndNeverCauseBlindImagesOrRepeatedText(boolean transientToast) {
         var pool = mock(ResumeMatchService.class);
         var batch = selectedBatch(pool, mock(BossResumeImageService.class), 2);
         var worker = batch.worker();
@@ -1219,8 +1469,10 @@ class BossChatNavigatorDomTest {
                     <script>function enter() {
                       console.log(location.pathname);
                       document.body.insertAdjacentHTML('beforeend', %s);
+                      if (%b && document.querySelector('[role=status]'))
+                        queueMicrotask(() => document.querySelector('[role=status]').remove());
                     }</script>
-                    """.formatted(quote(receipt))));
+                    """.formatted(quote(receipt), transientToast)));
         });
         try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class)) {
             assertEquals(0, worker.deliverCandidates(rows), "未核实附件不报完整操作");

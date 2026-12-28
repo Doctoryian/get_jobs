@@ -148,7 +148,7 @@ def local_route(context, origin, calls, blocked):
             elif view.path == "/ai-config" and parts.path == "/api/ai/stats" and not parts.query:
                 route.fulfill(json={"success": True, "data": {"totalRequests": 37}})
             elif platform in platform_options and parts.path == f"/api/{platform}/status" and not parts.query:
-                route.fulfill(json={"running": False, "status": "stopped"})
+                route.fulfill(json={"isRunning": False, "status": "stopped"})
             elif (platform in platform_options and parts.path == "/api/match/candidates"
                   and parts.query == f"platform={platform}&size=25&review=true&decision=PENDING"):
                 route.fulfill(json={"success": True, "items": [], "total": 0, "minScore": 70})
@@ -179,6 +179,11 @@ def workspace_journey(browser, origin, pictures):
     expect(button(page, "切到招聘视角")).to_have_count(0)
     expect(page).to_have_title("Get Job · 个人求职工作台")
     journey = page.get_by_role("region", name="求职流程")
+    modes = page.get_by_role("region", name="求职操作模式")
+    expect(modes).to_contain_text("整理与跟进（手动）")
+    expect(modes).to_contain_text("平台任务（自动化）")
+    expect(modes.get_by_role("link", name="去候选总池核对")).to_have_attribute("href", "/candidates")
+    expect(journey).to_contain_text("AI 匹配（可选）")
     expect(journey.get_by_role("link", name="导入本机简历")).to_have_attribute("href", "/resume-import")
     expect(journey.get_by_role("link", name="打开 AI 求职助理")).to_have_attribute("href", "/assistant")
     expect(journey.get_by_role("link", name="核对候选与投递")).to_have_attribute("href", "/candidates")
@@ -726,12 +731,17 @@ def legacy_city_keyboard(page):
     last_city = button(dropdown, "合成候选城市 12")
     last_city.click()
     expect(trigger).to_have_text("合成候选城市 12")
+    # Reopen a new panel, not an exiting portal with the mouse's previous scroll position.
+    expect(dropdown).to_have_count(0)
     trigger.press("Enter")
     expect(last_city).to_be_focused()
     assert dropdown.evaluate("""panel => {
-      const choice = panel.querySelector('button[aria-pressed="true"]').getBoundingClientRect();
+      const selected = panel.querySelector('button[aria-pressed="true"]');
+      const choice = selected.getBoundingClientRect();
       const top = panel.getBoundingClientRect().top + panel.clientTop;
-      return choice.top >= top - 1 && choice.bottom <= top + panel.clientHeight + 1;
+      return choice.top >= top - 1 && choice.bottom <= top + panel.clientHeight + 1
+        && selected.offsetTop >= panel.scrollTop - 1
+        && selected.offsetTop + selected.offsetHeight <= panel.scrollTop + panel.clientHeight + 1;
     }"""), "keyboard focused selection is clipped inside the legacy dropdown-panel"
     elsewhere = button(page, "手动输入")
     elsewhere.focus()
@@ -779,8 +789,10 @@ def legacy_routes(browser, origin):
                     assert heading.evaluate("item => getComputedStyle(item).fontSize") == size, path
                 if path == "/boss":
                     expect(page.locator("[aria-label='BOSS 可用额度']")).to_contain_text("详情剩余 33 次")
-                    expect(button(page, "抓岗预览（不投递）")).to_be_disabled()
-                    expect(button(page, "按规则重新找岗并投递")).to_be_disabled()
+                    expect(button(page, "抓岗预览（AI 可选，不投递）")).to_be_disabled()
+                    expect(button(page, "按规则重新找岗并发起沟通")).to_be_disabled()
+                if path in ("/boss", "/liepin", "/51job", "/zhilian"):
+                    expect(page.get_by_text("暂时无法读取任务进度", exact=False)).to_have_count(0)
                 if path == "/env-config":
                     switch = page.get_by_role("switch", name="企业微信发送开关")
                     expect(switch).to_have_attribute("aria-checked", "false")
@@ -1052,6 +1064,9 @@ def authorization(browser, origin, pictures):
     button(page, "重新检查").click()
     access = page.get_by_label("本地访问码")
     expect(access).to_have_attribute("type", "password")
+    expect(access).to_have_attribute("aria-describedby", "local-access-help")
+    expect(page.locator("#local-access-help")).to_contain_text("复制访问码")
+    expect(page.locator("#local-access-help")).to_contain_text("复制失败")
     if pictures:
         page.screenshot(path=pictures / "local-access.png", animations="disabled")
     access.fill("wrong-synthetic-code-" * 2)
@@ -1169,6 +1184,9 @@ def service_settings(browser, origin, portable=False, pictures=None):
     page.goto(origin + "/ai-config?from=materials")
     key = page.get_by_label("API Key", exact=True)
     expect(key).to_have_value("")
+    privacy = page.get_by_role("note").filter(has_text="本机隐私")
+    expect(privacy).to_contain_text("明文保存在本机数据库")
+    expect(privacy).to_contain_text("删除便携版程序目录不会清除" if portable else "卸载不会清除")
     expect(page.get_by_text("08:01:30", exact=False)).to_be_visible()
     expect(button(page, "保存生成策略")).to_have_count(1)
     if portable:
@@ -3185,6 +3203,9 @@ def packaged_navigation(browser, origin):
         }))
         page.goto(origin)
         expect(page.get_by_role("tab")).to_have_text(PORTABLE_TABS)
+        modes = page.get_by_role("region", name="求职操作模式")
+        expect(modes).to_contain_text("整理与跟进（手动）")
+        expect(modes).not_to_contain_text("平台任务（自动化）")
         expect_navigation(page.get_by_role("navigation", name="应用导航", exact=True), PORTABLE_TABS, {})
         unsupported = page.locator(",".join(f'a[href^="{path}"]' for path in (
             "/boss", "/liepin", "/51job", "/zhilian", "/candidates", "/assistant", "/env-config"
@@ -3193,6 +3214,7 @@ def packaged_navigation(browser, origin):
         expect(page.get_by_role("heading", name="渠道与通知", level=1, exact=True)).to_be_visible()
         expect(page.get_by_role("link", name="AI 与通知", exact=True)).to_have_attribute("href", "/ai-config?from=channels")
         expect(unsupported).to_have_count(0, timeout=3000)
+        expect(page.get_by_text("抓岗和申请需另用全功能安装版", exact=False)).to_be_visible()
         button(page, "去岗位雷达").click()
         expect(button(page, "导入本机记录")).to_be_enabled()
         tab(page, "简历材料")

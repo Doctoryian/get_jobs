@@ -18,6 +18,8 @@ import org.apache.ibatis.transaction.jdbc.JdbcTransactionFactory;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mybatis.spring.SqlSessionTemplate;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
@@ -92,6 +94,140 @@ class CandidatePoolTest {
         job.setRedFlagTags("");
         job.setJdSummary("数据建模与 SQL 分析");
         return job;
+    }
+
+    @Test
+    void manualModeLetsNoAiRowsBeReviewedButNeverShowsThemAsAiMatched() throws Exception {
+        var row = job("liepin", "深圳", "https://www.liepin.com/job/99001.shtml");
+        row.setDecision("NO_AI");
+        row.setScore(0);
+        row.setMatchedEvidence("");
+        row.setRiskReason("未接入 AI，请人工核对");
+        var saved = service.recordCandidate(row);
+
+        int number = 99002;
+        for (String decision : List.of("MATCH", "SKIP_AI", "SCORE_FAILED", "NEEDS_REVIEW", "MISSING_INFO", "SKIP_BLACKLIST")) {
+            var other = job("liepin", "苏州", "https://www.liepin.com/job/" + number++ + ".shtml");
+            other.setDecision(decision);
+            long id = service.recordCandidate(other).getId();
+            assertTrue(service.findCandidatesByIds(List.of(id), true).isEmpty(), decision);
+        }
+        http.perform(get("/api/match/candidates?platform=liepin&manual=true&review=true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].decision").value("NO_AI"))
+                .andExpect(jsonPath("$.items[0].score").value(0))
+                .andExpect(jsonPath("$.items[0].deliveryReview.revision").isNotEmpty());
+        var manual = service.findCandidatesByIds(List.of(saved.getId()), true);
+        assertEquals(1, manual.size());
+        assertTrue(service.isManualReviewCandidate(manual.getFirst()));
+        assertNotNull(manual.getFirst().getDeliveryReview());
+        assertTrue(service.findCandidatesByIds(List.of(saved.getId())).isEmpty());
+
+        http.perform(post("/api/match/deliver-selected").contentType("application/json")
+                        .content("{\"candidateIds\":[1],\"expectedGreetings\":{\"1\":\"\"},\"expectedReviews\":{\"1\":\"" + "a".repeat(64) + "\"}}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false));
+    }
+
+    @Test
+    void manualListAndFinalCheckBothExcludeInactiveAndPreviouslyAttemptedJobs() throws Exception {
+        for (String kind : List.of("archived", "excluded", "closed", "stale", "pending", "done")) {
+            var row = job("boss", "杭州", "https://www.zhipin.com/job_detail/" + kind + ".html");
+            row.setDecision("NO_AI");
+            row.setScore(0);
+            row.setGreetingDraft("手写问候");
+            long id = service.recordCandidate(row).getId();
+            var selected = service.findCandidatesByIds(List.of(id), true).getFirst();
+            assertTrue(service.isSelectionCurrent(selected), kind);
+            switch (kind) {
+                case "archived" -> service.saveCare(id, Map.of("revision", 0, "archived", true, "commuteMinutes", 10, "answers", Map.of()));
+                case "excluded" -> service.setExclusion(id, Map.of("revision", 0, "excluded", true));
+                case "closed" -> {
+                    var closed = new BossJobDataEntity();
+                    closed.setEncryptId(kind);
+                    closed.setRecruitmentStatus("已关闭");
+                    observations.insert(closed);
+                }
+                case "done" -> assertTrue(service.markCandidateAction(row));
+                case "pending", "stale" -> {
+                    var fact = mapper.lastObservation(id);
+                    boolean pending = kind.equals("pending");
+                    var time = java.time.LocalDateTime.now().minusDays(pending ? 0 : 31);
+                    mapper.saveObservation(new JobMatchCandidateEntity.RadarFact(id, fact.roundId(), "REPEAT",
+                            time.toString(), null, null, null, null, null, null, pending));
+                }
+                default -> fail(kind);
+            }
+            assertFalse(service.isSelectionCurrent(selected), kind);
+            assertTrue(service.findCandidatesByIds(List.of(id), true).isEmpty(), kind);
+            http.perform(get("/api/match/candidates?manual=true&review=true"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+        }
+    }
+
+    @Test
+    void reviewedRowsStayInHistoryButNotInManualOrOrdinaryPagesAndTotals() throws Exception {
+        var settings = (ConfigService) ReflectionTestUtils.getField(service, "configService");
+        var ids = new java.util.ArrayList<Long>();
+        for (int i = 0; i < 4; i++) {
+            var row = job("liepin", "深圳", "https://www.liepin.com/job/876" + i + ".shtml");
+            if (i % 2 == 0) {
+                row.setDecision("NO_AI");
+                row.setScore(0);
+            }
+            ids.add(service.recordCandidate(row).getId());
+        }
+        when(settings.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED")).thenReturn(ids.subList(2, 4).toString());
+        for (String filter : List.of("manual=true", "decision=PENDING", "lane=READY")) {
+            http.perform(get("/api/match/candidates?size=1&page=2&review=true&" + filter))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+                    .andExpect(jsonPath("$.page").value(1))
+                    .andExpect(jsonPath("$.items[0].id").value(ids.get(filter.startsWith("manual") ? 0 : 1).intValue()))
+                    .andExpect(jsonPath("$.items[0].retryReview").doesNotExist());
+        }
+        for (long id : ids.subList(2, 4)) {
+            http.perform(get("/api/match/candidates?lane=ALL&review=true&candidateId=" + id))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+                    .andExpect(jsonPath("$.items[0].retryReview").isNotEmpty())
+                    .andExpect(jsonPath("$.items[0].confirmedRetry").doesNotExist())
+                    .andExpect(jsonPath("$.items[0].deliveryReview.revision").isNotEmpty());
+        }
+        http.perform(get("/api/match/candidates?lane=VERIFY&review=true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(3));
+        assertEquals(1, service.countPendingMatchedCandidates(),
+                "已核实的岗位不能继续占用首页待投数量");
+        var beforeObservation = (Map<?, ?>) service.getAnalytics("all").get("totals");
+        assertEquals(1, beforeObservation.get("matchPending"),
+                "分析页待投数量与候选池保护集保持一致");
+        var fact = mapper.lastObservation(ids.get(1));
+        mapper.saveObservation(new JobMatchCandidateEntity.RadarFact(ids.get(1), fact.roundId(), "REPEAT",
+                fact.observedAt(), null, null, null, null, null, null, true));
+        assertTrue(service.findCandidatesByIds(List.of(ids.get(1))).isEmpty());
+        http.perform(get("/api/match/candidates?decision=PENDING&review=true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+        // 新一轮重见不代表之前的动作消失。核对列表、历史材料和统计必须看全部轮次。
+        service.recordCandidate(job("liepin", "深圳", "https://www.liepin.com/job/8761.shtml"));
+        assertFalse(mapper.lastObservation(ids.get(1)).actionPending());
+        for (int i = 0; i < 22; i++) service.beginRound();
+        assertTrue(service.findCandidatesByIds(List.of(ids.get(1))).isEmpty(), "轮次裁剪后仍须拦截定向入口");
+        http.perform(get("/api/match/candidates?lane=READY&review=true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+        http.perform(get("/api/match/candidates?lane=ALL&review=true&candidateId=" + ids.get(1)))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+                .andExpect(jsonPath("$.items[0].deliveryReview.revision").doesNotExist())
+                .andExpect(jsonPath("$.items[0].deliveryReview.blockedReason").isNotEmpty())
+                .andExpect(jsonPath("$.items[0].retryReview").doesNotExist());
+        assertEquals(0, service.countPendingMatchedCandidates());
+        var afterObservation = (Map<?, ?>) service.getAnalytics("all").get("totals");
+        assertEquals(0, afterObservation.get("matchPending"),
+                "分析页不得把在途观察岗位重新计入待投");
+        assertEquals(2, afterObservation.get("matched"), "历史评分和命中统计必须保留");
+        assertEquals(88L, afterObservation.get("avgMatchScore"));
+        when(settings.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED")).thenReturn("broken");
+        var damagedTotals = (Map<?, ?>) service.getAnalytics("all").get("totals");
+        assertEquals(0, damagedTotals.get("matchPending"),
+                "防重记录损坏时分析页必须保守为不可投，而不是伪报可投");
     }
 
     @Test
@@ -742,6 +878,50 @@ class CandidatePoolTest {
     }
 
     @Test
+    void noAiPreviewCountsOnlyObservedRowsFromThisRoundAndSeparatesManualWork() {
+        var settings = (ConfigService) ReflectionTestUtils.getField(service, "configService");
+        var earlier = job("liepin", "广州", "https://www.liepin.com/job/701.shtml");
+        earlier.setDecision("NO_AI");
+        earlier.setScore(0);
+        service.recordCandidate(earlier);
+        assertTrue(service.unscoredPreview(null, null).contains("暂不可用"), "缺少本轮编号时不复用上一轮");
+        CandidateRadar.run(service, () -> {
+            var id = CandidateRadar.currentId();
+            assertEquals("本轮观察 0 岗，待本人核对 0 岗", service.unscoredPreview(id, null));
+            for (int i = 0; i < 5; i++) {
+                var next = job("liepin", "苏州", "https://www.liepin.com/job/82" + i + ".shtml");
+                next.setDecision(i == 4 ? "SCORE_FAILED" : "NO_AI");
+                next.setScore(0);
+                var saved = service.recordCandidate(next);
+                switch (i) {
+                    case 0 -> service.recordCandidate(next);
+                    case 1 -> service.saveCare(saved.getId(), Map.of("revision", 0, "archived", true,
+                            "commuteMinutes", 10, "answers", Map.of()));
+                    case 2 -> when(settings.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED")).thenReturn("[" + saved.getId() + "]");
+                    case 3 -> assertTrue(service.markCandidateAction(saved));
+                    default -> assertEquals("SCORE_FAILED", saved.getDecision());
+                }
+            }
+            var other = job("zhilian", "深圳", "https://www.zhaopin.com/jobdetail/583.htm");
+            other.setDecision("NO_AI");
+            other.setScore(0);
+            service.recordCandidate(other);
+            assertTrue(service.markCandidateAction(earlier), "纯操作不算本轮观察");
+            assertEquals("本轮观察 5 岗，待本人核对 1 岗", service.unscoredPreview(id, "liepin"));
+            assertEquals("本轮观察 1 岗，待本人核对 1 岗", service.unscoredPreview(id, "zhilian"));
+            assertEquals("本轮观察 6 岗，待本人核对 2 岗", service.unscoredPreview(id, null));
+            assertTrue(service.unscoredPreview(id + 1, null).contains("暂不可用"));
+            when(settings.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED")).thenReturn("broken");
+            assertTrue(service.unscoredPreview(id, null).contains("暂不可用"));
+            var ai = mock(AiService.class);
+            when(ai.scoringKey()).thenReturn(AiService.ScoringKey.PRESENT, AiService.ScoringKey.INVALID);
+            var withKey = withAi(ai);
+            assertNull(withKey.unscoredPreview(id, null));
+            assertTrue(withKey.unscoredPreview(id, null).contains("配置异常"));
+        });
+    }
+
+    @Test
     void observationsAreGroupedAcrossBrowserThreadsAndEmptyRunsNeverRepeatOldResults() throws Exception {
         var data = job("liepin", "广州", "https://www.liepin.com/job/505.shtml");
         try (var executor = java.util.concurrent.Executors.newSingleThreadExecutor()) {
@@ -770,9 +950,15 @@ class CandidatePoolTest {
         service.recordCandidate(job("liepin", "广州", "https://www.liepin.com/job/508.shtml"));
         http.perform(get("/api/match/candidates?radar=REPOST")).andExpect(jsonPath("$.total").value(1))
                 .andExpect(jsonPath("$.items[0].radar.repostOf").value(data.getId()));
+        var action = mapper.lastObservation(data.getId());
+        mapper.saveObservation(new JobMatchCandidateEntity.RadarFact(data.getId(), action.roundId(), "REPEAT",
+                action.observedAt(), null, null, null, null, null, null, true));
+        service.beginRound();
+        service.recordCandidate(data);
         for (int i = 0; i < 22; i++) service.beginRound();
         assertEquals(20, mapper.recentRounds().size());
         assertNotNull(mapper.lastObservation(data.getId()));
+        assertTrue(mapper.hasAction(data.getId()), "超过 20 轮后仍保留待核实动作证据");
         http.perform(get("/api/match/candidates?roundId=1&radar=ROUND")).andExpect(status().isConflict())
                 .andExpect(jsonPath("$.success").value(false)).andExpect(jsonPath("$.items").doesNotExist());
         http.perform(get("/api/match/candidates?roundId=0")).andExpect(status().isBadRequest());
@@ -985,8 +1171,9 @@ class CandidatePoolTest {
                 .path("deliveryReview").path("revision").asText();
     }
 
-    @Test
-    void fiveHttpEntrypointsRequireFreshCompleteReviewsBeforeStartingAnyWorker() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void fiveHttpEntrypointsRequireFreshCompleteReviewsBeforeStartingAnyWorker(boolean manual) throws Exception {
         var settings = (ConfigService) ReflectionTestUtils.getField(service, "configService");
         var queue = new java.util.concurrent.atomic.AtomicReference<String>();
         when(settings.getConfigValue(SelectedDeliveryQueue.KEY)).thenAnswer(inv -> queue.get());
@@ -1024,19 +1211,35 @@ class CandidatePoolTest {
             for (String platform : List.of("boss", "liepin", "51job", "zhilian", "match")) {
                 String target = platform.equals("match") ? "boss" : platform;
                 var row = job(target, "苏州", urls.get(target));
+                if (manual) {
+                    row.setDecision("NO_AI");
+                    row.setScore(0);
+                }
                 row.setGreetingDraft("已核对");
                 var recorded = service.recordCandidate(row);
                 long id = recorded.getId();
                 String key = Long.toString(id);
                 String path = "/api/" + platform + "/deliver-selected";
-                var data = http.perform(get("/api/match/candidates?review=true&candidateId=" + id))
+                var data = http.perform(get("/api/match/candidates?review=true&candidateId=" + id + "&manual=" + manual))
                         .andExpect(status().isOk()).andReturn().getResponse();
                 var item = json.readTree(data.getContentAsByteArray()).path("items").get(0);
                 String revision = item.path("deliveryReview").path("revision").asText();
                 assertTrue(revision.matches("[a-f0-9]{64}"));
-                var body = Map.of("candidateIds", List.of(id), "expectedGreetings", Map.of(key, item.path("greetingDraft").asText()),
+                var body = Map.<String, Object>of("candidateIds", List.of(id), "sameAccount", true, "manual", manual,
+                        "expectedGreetings", Map.of(key, item.path("greetingDraft").asText()),
                         "expectedReviews", Map.of(key, revision));
                 var serialized = json.writeValueAsBytes(body);
+                var invalid = new java.util.HashMap<>(body);
+                invalid.remove("sameAccount");
+                http.perform(post(path).contentType("application/json").content(json.writeValueAsBytes(invalid)))
+                        .andExpect(status().isBadRequest());
+                invalid.put("sameAccount", "true");
+                http.perform(post(path).contentType("application/json").content(json.writeValueAsBytes(invalid)))
+                        .andExpect(status().isBadRequest());
+                invalid.put("sameAccount", true);
+                invalid.put("manual", !manual);
+                http.perform(post(path).contentType("application/json").content(json.writeValueAsBytes(invalid)))
+                        .andExpect(status().isConflict());
                 http.perform(post(path).contentType("application/json").content("{\"candidateIds\":[" + id + "]}"))
                         .andExpect(status().is4xxClientError());
                 if (!target.equals("boss")) {
@@ -1050,6 +1253,14 @@ class CandidatePoolTest {
                 assertEquals(0, mapper.selectById(id).getDelivered());
                 row.setJdSummary("数据建模与 SQL 分析");
                 service.recordCandidate(row);
+                when(settings.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED")).thenReturn("[" + id + "]");
+                http.perform(post(path).contentType("application/json").content(serialized)).andExpect(status().isConflict());
+                var staleRetry = new java.util.HashMap<>(body);
+                staleRetry.put("confirmedRetry", "0".repeat(64));
+                http.perform(post(path).contentType("application/json").content(json.writeValueAsBytes(staleRetry)))
+                        .andExpect(status().isConflict());
+                assertFalse(scheduler.isQueueRunning());
+                when(settings.getConfigValue("DELIVERY_AUTOMATIC_REVIEWED")).thenReturn(null);
                 http.perform(post(path).contentType("application/json").content(serialized))
                         .andExpect(status().isOk()).andExpect(jsonPath("$.success").value(true));
             }
@@ -1125,6 +1336,25 @@ class CandidatePoolTest {
         auto.setGreetingDraft(null); // 平台代发，留痕不能冒用预览稿；数据库原稿仍属于用户。
         assertTrue(pool.markCandidateAction(auto));
         assertTrue(pool.isAttachmentCurrent(auto));
+        var noAi = job("boss", "深圳", "https://www.zhipin.com/job_detail/manual_greet.html");
+        noAi.setDecision("NO_AI");
+        noAi.setScore(0);
+        long manualId = pool.recordCandidate(noAi).getId();
+        var manual = pool.findCandidatesByIds(List.of(manualId), true).getFirst();
+        var manualReview = manual.getDeliveryReview();
+        assertEquals("平台默认问候", manualReview.message());
+        assertArrayEquals(original, pool.reviewedImage(manualId, manualReview.revision()).bytes());
+        assertTrue(pool.isSelectionCurrent(manual));
+        var updated = pool.updateCandidateGreeting(manualId, "本人按岗位写的问候", "");
+        assertEquals("本人按岗位写的问候", updated.getDeliveryReview().message());
+        assertFalse(pool.isSelectionCurrent(manual), "编辑话术后旧核对单立即失效");
+        pool.recordCandidate(noAi);
+        manual = pool.findCandidatesByIds(List.of(manualId), true).getFirst();
+        assertEquals(updated.getDeliveryReview(), manual.getDeliveryReview(), "再次预览不能覆盖手写问候");
+        assertTrue(pool.isSelectionCurrent(manual));
+        assertTrue(pool.markCandidateAction(manual));
+        assertFalse(pool.isSelectionCurrent(manual));
+        assertTrue(pool.isAttachmentCurrent(manual));
         assertEquals("未发出的专属稿", mapper.selectById(autoId).getGreetingDraft());
         assertNotEquals("未发出的专属稿", mapper.selectById(autoId).getDeliveryTrace().greetingDraft());
         config.setSendImgResume(false);
@@ -1179,6 +1409,30 @@ class CandidatePoolTest {
             service.recordCandidate(original);
             assertEquals(1, service.findCandidatesByIds(List.of(id)).size());
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void oneDedupPreferenceReadPerReviewAndFreshReadsOnNextRequest(boolean manual) {
+        var settings = mock(ConfigService.class);
+        var pool = new ResumeMatchService(mapper, settings, null, null, null, null, null, new ObjectMapper());
+        var ids = new java.util.ArrayList<Long>();
+        for (int i = 1; i <= 8; i++) {
+            var row = job("liepin", "深圳", "https://www.liepin.com/job/9200" + i + ".shtml");
+            if (manual) {
+                row.setDecision("NO_AI");
+                row.setScore(0);
+            }
+            ids.add(pool.recordCandidate(row).getId());
+        }
+        when(settings.getConfigValue(ResumeMatchService.KEY_CROSS_PLATFORM_DEDUP)).thenReturn("false", "true");
+        var other = pool.recordCandidate(job("boss", "深圳", "https://www.zhipin.com/job_detail/dedup.html"));
+        pool.markDeliveredById(other.getId());
+        clearInvocations(settings);
+        assertEquals(8, pool.findCandidatesByIds(ids, manual).size());
+        verify(settings).getConfigValue(ResumeMatchService.KEY_CROSS_PLATFORM_DEDUP);
+        assertTrue(pool.findCandidatesByIds(ids, manual).isEmpty());
+        verify(settings, times(2)).getConfigValue(ResumeMatchService.KEY_CROSS_PLATFORM_DEDUP);
     }
 
     @Test
@@ -1912,6 +2166,7 @@ class CandidatePoolTest {
         var config = mock(ConfigService.class);
         when(config.getConfigValue(ResumeMatchService.KEY_RESUME_VERSION_ID)).thenReturn("v1");
         var ai = mock(AiService.class);
+        when(ai.scoringKey()).thenReturn(AiService.ScoringKey.PRESENT);
         when(ai.sendRequest(anyString())).thenReturn(
                 "{\"score\":90,\"matchedEvidence\":\"项目\",\"riskReason\":\"无\"}",
                 "{\"greetingDraft\":\"合成草稿\",\"missingSkills\":\"SQL\",\"interviewTips\":\"准备项目\"}");

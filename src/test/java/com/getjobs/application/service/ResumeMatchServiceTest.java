@@ -4,11 +4,40 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.getjobs.worker.common.DeliverySafetyGuard;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class ResumeMatchServiceTest {
+
+    @Test
+    void manualSelectionIsExplicitAndNoAiRowsAreNotTreatedAsAiMatches() {
+        String revision = "a".repeat(64);
+        Map<String, Object> body = new HashMap<>();
+        body.put("manual", true);
+        body.put("candidateIds", List.of(7L));
+        body.put("expectedGreetings", Map.of("7", ""));
+        body.put("expectedReviews", Map.of("7", revision));
+        assertDoesNotThrow(() -> DeliverySelection.parse(body));
+
+        var service = new ResumeMatchService(null, null, null, null, null, null, null, new ObjectMapper());
+        var noAi = new com.getjobs.application.entity.JobMatchCandidateEntity();
+        noAi.setDelivered(0);
+        noAi.setDecision("NO_AI");
+        assertTrue(service.isManualReviewCandidate(noAi));
+        for (String state : List.of("SKIP_AI", "MATCH", "SKIP_CLOSED", "SCORE_FAILED", "MISSING_INFO", "NEEDS_REVIEW")) {
+            noAi.setDecision(state);
+            assertFalse(service.isManualReviewCandidate(noAi), state);
+        }
+        for (Object invalid : List.of("true", "false", 1, 0)) {
+            body.put("manual", invalid);
+            assertThrows(IllegalArgumentException.class, () -> DeliverySelection.parse(body));
+        }
+        body.put("manual", null);
+        assertThrows(IllegalArgumentException.class, () -> DeliverySelection.parse(body));
+    }
 
     @Test
     void pacePresetsApplyExpectedDelaysAndCaps() {

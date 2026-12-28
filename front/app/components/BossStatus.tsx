@@ -1,10 +1,11 @@
 import { Clock3, ExternalLink, ShieldAlert } from 'lucide-react'
-import { type DeliveryStatus } from '@/lib/delivery-status'
+import { beforeDeliveryAttempt, type DeliveryStatus } from '@/lib/delivery-status'
 import { isClosedCandidate, type CandidateItem } from '@/lib/candidate-pool'
 
 export type BossQuota = {
   remainingCardClicks?: number; remainingDeliveries?: number
   cardRetryAt?: number; deliveryRetryAt?: number; activeAlert?: boolean
+  healthLevel?: string; healthSummary?: string
   cardQuotaError?: string
   maxCardsPerKeyword?: number; maxCardClicksPerRun?: number; maxDeliveriesPerRun?: number
 }
@@ -12,7 +13,7 @@ export type BossQuota = {
 export type BossReport = {
   mode: 'scan' | 'selected' | 'auto'; finishedAt: number
   inspected: number; details: number; filtered: number; eligible: number; initiated: number
-  imageConfirmed: number; reasons: Record<string, number>; stopReason?: string
+  imageConfirmed: number; reasons: Record<string, number>; stopReason?: string; unscoredPreview?: string | null
 }
 
 function timestamp(time: number) {
@@ -30,25 +31,34 @@ export function bossBlock(quota: BossQuota | null | undefined, preview = false, 
   const cards = quota?.remainingCardClicks === 0
   const messages = !preview && quota?.remainingDeliveries === 0
   if (!cards && !messages) return ''
-  const time = Math.max(cards ? quota?.cardRetryAt || 0 : 0, messages ? quota?.deliveryRetryAt || 0 : 0)
-  const reason = cards && messages ? '详情和投递额度已用完' : cards ? '详情额度已用完' : '投递额度已用完'
+  // 结果待核实或本机记录异常也会使可操作数归零。只有实际触及日/小时限额才有恢复时间。
+  const deliveryLimit = messages && !!quota.deliveryRetryAt && quota.deliveryRetryAt > 0
+  if (!cards && !deliveryLimit) {
+    return quota?.healthLevel === 'caution' && quota.healthSummary
+      ? quota.healthSummary : '沟通暂不可用，请核对任务状态和额度明细'
+  }
+  const time = Math.max(cards ? quota?.cardRetryAt || 0 : 0, deliveryLimit ? quota.deliveryRetryAt || 0 : 0)
+  const reason = cards && deliveryLimit ? '详情和对外操作额度已用完' : cards ? '详情额度已用完' : '对外操作额度已用完'
   return time ? `${reason}，预计 ${timestamp(time)} 可重试` : reason
 }
 
 export function OperationUsage({ status }: { status?: DeliveryStatus | null }) {
   const usage = status?.actionUsage
   if (!status) return null
+  const held = (status.busy || status.running ? 0 : status.pendingDelivery?.candidateIds.length ?? 0) +
+    (status.selectedBatch?.items.filter(item => item.state === 'DEFERRED' && !beforeDeliveryAttempt(item)).length ?? 0)
   return <details className="min-w-0 text-xs leading-5">
-    <summary className="cursor-pointer font-medium">今日额度已用 {status.todayDeliveredCount ?? '—'}/{status.dailyLimit}
+    <summary className="cursor-pointer font-medium">今日对外操作已用 {status.todayDeliveredCount ?? '—'}/{status.dailyLimit}
+      {held > 0 && ` · 待核实保留 ${held} 次`}
       {' · '}本轮可操作 {status.deliverySlots} 个岗位 · 额度明细</summary>
     <div className="mt-1.5 space-y-1 rounded-lg border bg-card/85 p-3 text-foreground">
       <p>四平台共用本机操作上限。每岗一次，BOSS 文字和同次附图不重复扣；预览不占操作额度。</p>
       {usage ? <p className="font-medium">BOSS 首聊 {usage.bossFirst} · 再次沟通 {usage.bossRepeat} · 猎聘沟通 {usage.liepinChat} · 申请职位 {usage.application}
-        {usage.unclassified > 0 && ' · 未分类 ' + usage.unclassified}</p>
+        {usage.unclassified > 0 && ` · 未分类 ${usage.unclassified}`}</p>
         : <p>这份记录暂无操作分项。</p>}
       {status.hourlyRemaining != null && status.perRunLimit != null &&
         <p>近一小时剩余 {status.hourlyRemaining} 次 · 每轮上限 {status.perRunLimit} 次 · 同时受每日余额限制。</p>}
-      <p>计数包含待核实占位，不表示简历送达。招聘平台自身的限制以原站为准。</p>
+      <p>已发起但结果待核实的操作保留额度，不重复加计。沟通不等于申请，点击不代表简历送达。平台自身限制以原站为准。</p>
     </div>
   </details>
 }
@@ -69,13 +79,14 @@ export function BossCapacity({ quota, reserve = 0 }: { quota?: BossQuota | null;
 
 export function BossLastRun({ report }: { report?: BossReport | null }) {
   if (!report) return null
-  const labels = { scan: '仅预览 · 未发送', selected: '勾选投递', auto: '自动投递' }
+  const labels = { scan: '仅预览 · 未发送', selected: '勾选沟通', auto: '按规则沟通' }
   const reasons = Object.entries(report.reasons ?? {})
   return <div className="space-y-1 border-t pt-3 text-xs leading-5 [overflow-wrap:anywhere]">
     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
       <strong>上次 BOSS 任务 · {labels[report.mode]}</strong>
       <span className="text-muted-foreground">{timestamp(report.finishedAt)}</span>
-      <span>检查 {report.inspected} · 详情 {report.details} · 过滤 {report.filtered} · 可处理 {report.eligible}</span>
+      <span>检查 {report.inspected} · 详情 {report.details} · 过滤 {report.filtered} · {report.mode === 'scan'
+        ? report.unscoredPreview || `AI 达标 ${report.eligible}` : `可处理 ${report.eligible}`}</span>
       {report.mode !== 'scan' && <strong>发起沟通 {report.initiated} · 图片确认 {report.imageConfirmed}</strong>}
     </div>
     {report.stopReason && <p className="font-medium text-amber-800 dark:text-amber-300">{report.stopReason}</p>}

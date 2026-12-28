@@ -7,7 +7,9 @@ import com.getjobs.worker.dto.JobProgressMessage;
 import com.getjobs.worker.manager.PlaywrightManager;
 import lombok.extern.slf4j.Slf4j;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
@@ -22,6 +24,7 @@ public abstract class ManagedJobService implements JobPlatformService {
     private final String platform;
     private volatile JobStartGate.Run current;
     private volatile long runningSince;
+    private volatile Long observationRound;
 
     protected ManagedJobService(String platform, PlaywrightManager browser, ResumeMatchService pool, JobStartGate gate) {
         this.platform = platform;
@@ -41,6 +44,18 @@ public abstract class ManagedJobService implements JobPlatformService {
         if (run != null) run.stop();
     }
 
+    @Override
+    public Map<String, Object> getStatus() {
+        // 同一个执行席位的快照。收到停止信号后仍占用席位，直到执行线程退出。
+        var run = current;
+        Map<String, Object> status = new HashMap<>();
+        status.put("platform", platform);
+        status.put("isRunning", run != null);
+        status.put("isStopping", run != null && run.stopped());
+        status.put("isLoggedIn", playwrightManager.isLoggedIn(platform));
+        return status;
+    }
+
     public String startBlock(boolean scanOnly) {
         return scanOnly ? resumeMatchService.takeoverBlock() : resumeMatchService.deliveryBlock(1);
     }
@@ -50,6 +65,7 @@ public abstract class ManagedJobService implements JobPlatformService {
             if (current != null) return null;
             var run = gate.acquire(cancelled);
             if (run == null) return null;
+            observationRound = null;
             runningSince = System.currentTimeMillis();
             current = run;
             return run;
@@ -133,7 +149,15 @@ public abstract class ManagedJobService implements JobPlatformService {
 
     protected int onBrowser(JobStartGate.Run run, Callable<Integer> work) {
         return playwrightManager.callOnPlaywright(new PlaywrightManager.JobTask<>(
-                CandidateRadar.capture(resumeMatchService, run, work), run::stop));
+                CandidateRadar.capture(resumeMatchService, run, () -> {
+                    // 浏览器线程结束会还原上下文。把本席位的确切轮次留给 finally，绝不查询“最近一轮”。
+                    observationRound = CandidateRadar.currentId();
+                    return work.call();
+                }), run::stop));
+    }
+
+    protected String unscoredPreview() {
+        return resumeMatchService.unscoredPreview(observationRound, platform);
     }
 
     protected abstract int runReserved(JobStartGate.Run run, boolean scan, Integer limit, Integer cap,
