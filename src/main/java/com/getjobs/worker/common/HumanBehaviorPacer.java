@@ -189,25 +189,15 @@ public final class HumanBehaviorPacer {
         input.click();
         if (!interruptibleSleepMillis(sampleHumanDelayMillis(280L, 650L), shouldStop)) return;
 
-        boolean isTextareaOrInput = false;
-        try {
-            Object tagObj = input.evaluate("el => (el.tagName || '').toLowerCase()");
-            if (tagObj instanceof String tag && ("textarea".equals(tag) || "input".equals(tag))) {
-                isTextareaOrInput = true;
-            }
-        } catch (Exception ignored) {}
-
-        // 将打招呼语拆成自然小片段（每段 2-5 字），兼顾真实击键节奏与中文字符零丢失
-        List<String> chunks = splitIntoNaturalChunks(text);
-        if (isTextareaOrInput) {
+        Object tag = input.evaluate("el => (el.tagName || '').toLowerCase()");
+        if ("textarea".equals(tag) || "input".equals(tag)) {
+            // 聊天框常把 Enter 当成发送。多行稿只填入完整文本，不能逐键打出 CR/LF。
+            boolean multiline = text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0;
+            List<String> chunks = multiline ? List.of() : splitIntoNaturalChunks(text);
             for (String chunk : chunks) {
                 if (shouldStop != null && shouldStop.getAsBoolean()) return;
-                try {
-                    long charDelay = sampleHumanDelayMillis(35L, 85L);
-                    input.pressSequentially(chunk, new Locator.PressSequentiallyOptions().setDelay((double) charDelay));
-                } catch (Exception ignored) {
-                    break;
-                }
+                long charDelay = sampleHumanDelayMillis(35L, 85L);
+                input.pressSequentially(chunk, new Locator.PressSequentiallyOptions().setDelay((double) charDelay));
                 long pause = endsWithPunctuation(chunk)
                         ? sampleHumanDelayMillis(160L, 360L)
                         : sampleHumanDelayMillis(55L, 150L);
@@ -217,26 +207,14 @@ public final class HumanBehaviorPacer {
             if (shouldStop != null && shouldStop.getAsBoolean()) return;
             input.fill(text);
         } else {
-            // contenteditable 节点分段追加并派发真实 input 事件
+            // 编辑器失效时中断当前动作，不能改向重新挂载的另一个输入框重填整段话。
             StringBuilder acc = new StringBuilder();
-            try {
-                input.evaluate("el => { el.innerText = ''; el.dispatchEvent(new Event('input', {bubbles: true})); }");
-            } catch (Exception ignored) {}
-            for (String chunk : chunks) {
+            input.evaluate("el => { el.innerText = ''; el.dispatchEvent(new Event('input', {bubbles: true})); }");
+            for (String chunk : splitIntoNaturalChunks(text)) {
                 if (shouldStop != null && shouldStop.getAsBoolean()) return;
                 acc.append(chunk);
-                String snapshot = acc.toString();
-                try {
-                    input.evaluate(
-                            "(el, val) => { el.innerText = val; el.dispatchEvent(new Event('input', {bubbles: true})); }",
-                            snapshot
-                    );
-                } catch (Exception e) {
-                    try {
-                        input.evaluate("(el, val) => { el.innerText = val; el.dispatchEvent(new Event('input', {bubbles: true})); }", text);
-                    } catch (Exception ignore2) {}
-                    break;
-                }
+                input.evaluate("(el, val) => { el.innerText = val; el.dispatchEvent(new Event('input', {bubbles: true})); }",
+                        acc.toString());
                 long pause = endsWithPunctuation(chunk)
                         ? sampleHumanDelayMillis(220L, 460L)
                         : sampleHumanDelayMillis(85L, 210L);

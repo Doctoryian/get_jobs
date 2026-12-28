@@ -14,6 +14,7 @@ import com.getjobs.application.service.ResumeMatchService;
 import com.getjobs.worker.utils.Job;
 import com.getjobs.worker.utils.JobUtils;
 import com.getjobs.worker.utils.PlaywrightUtil;
+import com.microsoft.playwright.ElementHandle;
 import com.microsoft.playwright.JSHandle;
 import com.microsoft.playwright.Locator;
 import com.microsoft.playwright.Page;
@@ -1817,6 +1818,8 @@ public class Boss {
         if (isStopRequested()) return null;
         Locator send = target.locator("div.send-message, button[type='send'].btn-send, button.btn-send");
         if (selected) {
+            // 和输入框一样只认当前可见控件；不能让隐藏的旧模板挡住唯一的发送按钮。
+            send = send.filter(new Locator.FilterOptions().setVisible(true));
             for (int i = 0; i < 30; i++) {
                 int count = send.count();
                 if (count > 1) {
@@ -1835,6 +1838,8 @@ public class Boss {
             if (selected && navigator.canDeferCurrentReview(target)) throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
             return null;
         }
+        // 固定此时唯一的发送控件，避免复核材料期间定位器改指另一会话。
+        var buttons = selected ? send.elementHandles() : List.<ElementHandle>of();
         Object actual = input.evaluate("el => typeof el.value === 'string' ? el.value : el.innerText");
         if (!(actual instanceof String text) || !message.replace("\r\n", "\n").equals(text.replace("\r\n", "\n"))
                 || (candidate.getDeliveryReview() != null && !resumeMatchService.isSelectionCurrent(candidate))
@@ -1844,8 +1849,15 @@ public class Boss {
             note("发送前岗位、输入内容或材料已变化，未点击文字发送");
             return null;
         }
+        if (selected && (buttons.size() != 1 || !Boolean.TRUE.equals(send.evaluateAll("""
+                (visible, args) => visible.length === 1 && visible[0] === args.button && args.chat.owns(args.button)
+                """, Map.of("button", buttons.getFirst(), "chat", thread))))) {
+            safetyGuard.tripForHumanTakeover("boss", "发送按钮已变化或不属于当前会话，未点击文字发送，请核实", null);
+            return null;
+        }
         if (navigator.pauseForOutgoing(target, repeat) || selected && !navigator.feedbackIntact(target, true)) return null;
-        send.click();
+        if (selected) buttons.getFirst().click();
+        else send.click();
         if (candidate.getSelectedBatchId() != null) resumeMatchService.noteSelectedSignal(candidate, Reason.TEXT);
         if (!Integer.valueOf(1).equals(candidate.getDelivered())) candidate.setGreetingDraft(message);
         return current;
@@ -1872,7 +1884,8 @@ public class Boss {
         if (target.thread() == null) return false;
         Object state = chat.input().evaluate("""
                 (el, chat) => {
-                  if (!chat || chat.input !== el || chat.record() !== chat.root) return 'switched';
+                  if (!chat || chat.input !== el || chat.record() !== chat.root
+                      || !chat.owns(el) || !chat.owns(chat.root)) return 'switched';
                   const mine = chat.mine();
                   return mine.length === chat.previous.size && mine.every(node => chat.previous.has(node))
                     ? 'same' : 'changed';
@@ -1891,8 +1904,6 @@ public class Boss {
         if (!requested || suppressed) {
             if (suppressed) note("当前节奏暂不发图片简历");
             if (selected && !target.platformGreetingSent() && !observedOwnText(target)) {
-                if (target.selectedNavigator().canDeferCurrentReview(target.page()))
-                    throw new DeliveryAttempt.ForReview(Reason.TEXT_UNVERIFIED);
                 safetyGuard.tripForHumanTakeover("boss", "文字已点击，聊天记录未获确认，额度已保留，请在原平台核实", null);
             }
             return;
@@ -1928,18 +1939,24 @@ public class Boss {
         JSHandle thread = captureChatThread(conversation.input(), conversation.greeting());
         if (!Boolean.TRUE.equals(thread.evaluate("""
                 chat => {
-                  if (!chat || chat.mine().length !== 1) return false;
-                  const only = chat.mine()[0];
-                  const content = only.querySelector('.message-content');
-                  if (!content || content.querySelector('img, video, [class*="image"], [class*="picture"]')
-                      || content.innerText.trim() !== chat.message) return false;
+                  if (!chat || chat.previous.size !== 1) return false;
+                  chat.greeting = chat.previous.values().next().value;
                   chat.previous.clear();
-                  chat.greeting = only;
                   return true;
                 }
                 """))) return null;
         var target = new ChatTarget(conversation.page(), conversation.page().url(), thread, navigator, true, conversation.declined());
-        return chatStillActive(target, !conversation.declined()) && "ready".equals(attachmentState(target)) ? target : null;
+        // 平台问候可能先挂载发送占位，再补正文。等待期间只核对最初那条本人消息，不重新进入聊天。
+        for (int i = 0; i <= 20; i++) {
+            if (!chatStillActive(target, !conversation.declined())) return null;
+            String state = attachmentState(target);
+            if ("ready".equals(state)) return target;
+            if (!"sending".equals(state)) return null;
+            if (i < 20) target.page().waitForTimeout(100);
+        }
+        if (chatStillActive(target) && PlatformFeedback.inspect(target.page(), "boss") == PlatformFeedback.Signal.CLEAR)
+            throw new DeliveryAttempt.ForReview(Reason.PLATFORM_NO_IMAGE);
+        return null;
     }
 
     /** 无图也需确认同一会话内本次文字已稳定出现；这不是对方已收件的证明。 */
@@ -1952,6 +1969,11 @@ public class Boss {
             if (!chatStillActive(target) || PlatformFeedback.inspect(target.page(), "boss") != PlatformFeedback.Signal.CLEAR)
                 return false;
             String state = attachmentState(target);
+            if ("failed".equals(state) || "empty-reset".equals(state)) {
+                if (chatStillActive(target) && target.selectedNavigator().canDeferCurrentReview(target.page()))
+                    throw new DeliveryAttempt.ForReview(Reason.TEXT_UNVERIFIED);
+                return false;
+            }
             if ("lost".equals(state) || "image".equals(state)) return false;
             if (seen && "ready".equals(state)) return chatStillActive(target);
             seen = "ready".equals(state);
@@ -2089,41 +2111,57 @@ public class Boss {
                   };
                   const root = record();
                   if (!root) return null;
+                  const panel = input.closest('.chat-window');
+                  const owns = node => node?.isConnected && node.closest('.chat-window') === panel;
                   const mine = () => Array.from(root.querySelectorAll('li.message-item.item-myself'));
-                  return { input, message, record, root, mine, previous: new Set(mine()) };
+                  return { input, message, record, root, owns, mine, previous: new Set(mine()) };
                 }
                 """, message);
     }
 
     /** 先看见本次发出的文字，再确认紧随其后的本人图片；不能按历史图片总数的变化猜测。 */
     private static String attachmentState(ChatTarget target) {
-        return (String) target.thread().evaluate("""
-                chat => {
-                  if (!chat || !chat.input.isConnected || chat.record() !== chat.root) return 'lost';
+        return (String) target.page().locator(BossChatNavigator.INPUT).evaluateAll("""
+                (inputs, chat) => {
+                  if (!chat || inputs.length !== 1 || inputs[0] !== chat.input) return 'lost';
+                  const record = chat.record();
+                  if (!chat.owns(chat.input) || !chat.owns(record)) return 'lost';
+                  // 同一输入框下空列表重绘没有回执。只允许纯文字任务单岗核实，绝不凭它补图。
+                  if (record !== chat.root) return record && !chat.greeting && !chat.previous.size
+                    && !chat.root.hasChildNodes() && !record.hasChildNodes() ? 'empty-reset' : 'lost';
                   const messages = chat.mine();
-                  const last = messages.at(-1);
-                  if (!last || chat.previous.has(last)) return chat.greeting ? 'lost' : 'waiting';
+                  // 不能只认最后一条：若同时出现两条新本人消息，就不能把其中任意一条当作本次问候。
+                  const offset = chat.previous.size;
+                  if (messages.length < offset || messages.slice(0, offset).some(el => !chat.previous.has(el))
+                      || messages.length > offset + 2) return 'lost';
+                  if (messages.length === offset) return chat.greeting ? 'lost' : 'waiting';
+                  if (!chat.greeting && messages.length !== offset + 1) return 'lost';
+                  if (!chat.greeting) chat.greeting = messages[offset];
+                  const greeting = chat.greeting;
+                  if (messages[offset] !== greeting) return 'lost';
                   const failed = el => el.matches('[class*="fail"], [class*="error"]')
                     || el.querySelector('[class*="upload-fail"], [class*="upload-error"], [class*="send-fail"], [class*="send-error"], [class*="message-fail"]')
                     || /上传失败|发送失败|重新发送|点击重试/.test(el.textContent);
                   const sending = el => /uploading|sending|upload-progress|send-progress/i.test(
                     [el, ...el.querySelectorAll('*')].map(node => node.className).join(' '))
                     || /上传中|发送中/.test(el.textContent);
-                  if (!chat.greeting) chat.greeting = last;
-                  const greeting = chat.greeting;
-                  const text = greeting.querySelector('.message-content')?.innerText;
-                  if (!chat.root.contains(greeting) || failed(greeting)
-                      || text?.trim() !== chat.message.replaceAll('\\r\\n', '\\n').trim()) return 'lost';
-                  if (sending(greeting)) return 'sending';
+                  const last = messages.at(-1);
+                  const content = greeting.querySelector('.message-content');
+                  if (content?.querySelector('img, video, [class*="image"], [class*="picture"]')) return 'lost';
+                  const text = content?.innerText.trim();
+                  const expected = chat.message.replaceAll('\\r\\n', '\\n').trim();
+                  if (failed(greeting)) return last === greeting && text === expected ? 'failed' : 'lost';
+                  if (last === greeting && !chat.picture && sending(greeting) && (!text || text === expected)) return 'sending';
+                  if (text !== expected || sending(greeting)) return 'lost';
                   if (last === greeting) return chat.picture ? 'lost' : 'ready';
-                  if (messages.at(-2) !== greeting || failed(last)) return 'lost';
-                  const picture = last.querySelector('.message-content');
-                  if (!picture?.querySelector('img, [class*="image-content"], [class*="message-image"], [class*="message-img"], [class*="picture"], [style*="background-image"]')) return 'lost';
-                  if (chat.picture && chat.picture !== last) return 'lost';
+                  if (failed(last) || (chat.picture && chat.picture !== last)) return 'lost';
                   chat.picture = last;
-                  return sending(last) ? 'sending' : 'image';
+                  const picture = last.querySelector('.message-content');
+                  const media = picture?.querySelector('img, [class*="image-content"], [class*="message-image"], [class*="message-img"], [class*="picture"], [style*="background-image"]');
+                  if (sending(last) && (media || !picture?.innerText.trim())) return 'sending';
+                  return media ? 'image' : 'lost';
                 }
-                """);
+                """, target.thread());
     }
 
     private boolean chatStillActive(ChatTarget target) {
@@ -2143,7 +2181,7 @@ public class Boss {
             var inputs = target.page().locator(IMAGE_UPLOAD);
             for (int second = 0; second < 2; second++) {
                 String state = attachmentState(target);
-                if ("lost".equals(state) || inputs.count() > 1) return false;
+                if (!List.of("waiting", "sending", "ready").contains(state) || inputs.count() > 1) return false;
                 if ("ready".equals(state) && inputs.count() == 1) break;
                 PlaywrightUtil.sleep(1);
                 if (!chatStillActive(target)) return false;
@@ -2171,7 +2209,7 @@ public class Boss {
             if (id == null || bossService.isPostingClosed(id) || closedStatus(target.page()) != null
                     || checkDetailPageRiskAndTrip(target.page()) || inputs.count() != 1
                     || candidate.getSelectedBatchId() != null && PlatformFeedback.inspect(target.page(), "boss") != PlatformFeedback.Signal.CLEAR
-                    || !Boolean.TRUE.equals(upload.evaluate("el => el.isConnected && !el.disabled"))
+                    || !Boolean.TRUE.equals(upload.evaluate("(el, chat) => chat.owns(el) && !el.disabled", target.thread()))
                     || !"ready".equals(attachmentState(target)) || !chatStillActive(target)) return false;
             upload.setInputFiles(new FilePayload(image.name(), image.contentType(), image.bytes()));
             return waitForImageMessageSent(target, candidate.getSelectedBatchId() != null);
@@ -2189,7 +2227,7 @@ public class Boss {
             if (!chatStillActive(target)) return false;
             if (selected && PlatformFeedback.inspect(target.page(), "boss") != PlatformFeedback.Signal.CLEAR) return false;
             String state = attachmentState(target);
-            if ("lost".equals(state)) return false;
+            if ("lost".equals(state) || "failed".equals(state)) return false;
             // 连续三次读到同一会话的新图片，避免把刚插入的临时消息当成完成。
             stableSeconds = "image".equals(state) ? stableSeconds + 1 : 0;
             if (stableSeconds >= 3) return chatStillActive(target);

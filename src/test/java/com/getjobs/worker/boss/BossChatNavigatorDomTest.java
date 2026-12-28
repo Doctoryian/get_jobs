@@ -970,6 +970,142 @@ class BossChatNavigatorDomTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"multiline,complete", "hidden-button,complete", "late-text,complete", "late-image,complete",
+            "two-buttons,defer", "nested-refusal,refused", "nested-risk,stop", "independent-layers,stop",
+            "wrong-job,stop", "two-jobs,stop", "competing-text,stop-text", "switched-record,stop-text",
+            "switched-input,stop-text", "switched-empty,stop-text", "multiline-lf,complete",
+            "other-panel-send,stop", "other-panel-upload,stop-text", "same-panel,complete", "rich-text,complete",
+            "replaced-placeholder,stop-text", "failed-placeholder,stop-text", "early-picture,stop-text"})
+    void selectedBatchWaitsOnlyForTheBoundActionAndContinuesSafeJobs(String scenario, String outcome) throws Exception {
+        var pool = mock(ResumeMatchService.class);
+        var images = mock(BossResumeImageService.class);
+        when(images.snapshot()).thenReturn(java.util.Optional.of(new BossResumeImageService.ImageSnapshot(
+                "resume.png", "image/png", new byte[]{1, 2, 3}, "a".repeat(64))));
+        var batch = selectedBatch(pool, images, 2);
+        var rows = batch.rows();
+        var first = rows.getFirst();
+        var message = switch (scenario) {
+            case "multiline" -> "您好，\r\n这是第二行";
+            case "multiline-lf", "rich-text" -> "您好，\n这是第二行";
+            default -> "个人问候1";
+        };
+        boolean textOnly = "switched-record".equals(scenario) || "switched-empty".equals(scenario);
+        first.setDeliveryReview(new JobMatchCandidateEntity.DeliveryReview("f".repeat(64), message, null,
+                textOnly ? null : "resume.png", textOnly ? 0 : 3, textOnly ? null : "a".repeat(64), null));
+        when(pool.selectionSettled(anyList())).thenReturn(true);
+        var events = new ArrayList<String>();
+        context.setOffline(true);
+        context.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        context.route("**/*", route -> {
+            var row = rows.stream().filter(r -> r.getJobUrl().equals(route.request().url())).findFirst();
+            if (row.isEmpty()) { route.abort(); return; }
+            route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
+                    <a class="btn-startchat" onclick="enter()">立即沟通</a>
+                    <script>
+                    const id = %d, mode = id === 1 ? '%s' : 'normal';
+                    const show = html => document.body.insertAdjacentHTML('beforeend', html);
+                    function enter() {
+                      console.log('entry:'+id);
+                      if (mode.startsWith('nested-') || mode === 'independent-layers') {
+                        const msg = '工作经历与该岗位不符，无法发起沟通';
+                        const inner = '<div class="dialog-content">'+msg+'</div>';
+                        if (mode === 'independent-layers') show(inner+inner);
+                        else show('<div class="dialog-wrap"><div class="dialog-container">'+inner
+                          + (mode === 'nested-risk' ? '<span>请完成安全验证</span>' : '')+'</div></div>');
+                        return;
+                      }
+                      const link = '<div class="chat-header"><a href="/job_detail/test1.html">本岗</a></div>';
+                      if (mode === 'wrong-job') show(link.replace('test1','other'));
+                      if (mode === 'two-jobs') show(link+link);
+                      if (mode.endsWith('-button') || mode === 'two-buttons')
+                        show('<button class="btn-send" '+(mode === 'two-buttons' ? '' : 'hidden')+' onclick="console.log(0)">旧按钮</button>');
+                      show('<textarea class="input-area"></textarea><ul class="chat-record"></ul>'
+                        + '<button class="btn-send" onclick="greet()">发送</button>'
+                        + '<div aria-label="发送图片"><input type="file" hidden onchange="upload()"></div>');
+                      if (mode.includes('panel')) {
+                        show('<section class="chat-window"></section><section class="chat-window"></section>');
+                        const [here, other] = document.querySelectorAll('.chat-window');
+                        here.append(document.querySelector('textarea'), document.querySelector('.chat-record'));
+                        (mode === 'other-panel-send' ? other : here).append(document.querySelector('.btn-send'));
+                        (mode === 'other-panel-upload' ? other : here).append(document.querySelector('[aria-label="发送图片"]'));
+                      }
+                      if (mode === 'rich-text') document.querySelector('textarea').outerHTML =
+                        '<div id="chat-input" class="chat-input" style="min-height:24px" contenteditable="true"></div>';
+                      document.querySelector('textarea, #chat-input').onkeydown = e => {
+                        if (e.key === 'Enter') { e.preventDefault(); console.log('early-enter'); greet(); }
+                      };
+                    }
+                    function add(text) {
+                      const li = document.createElement('li');
+                      li.className = 'message-item item-myself';
+                      li.innerHTML = '<div class="message-content" style="white-space:pre-wrap"></div>';
+                      li.firstChild.textContent = text;
+                      document.querySelector('.chat-record').append(li);
+                      return li;
+                    }
+                    function greet() {
+                      const input = document.querySelector('textarea, #chat-input');
+                      const text = input.value ?? input.innerText;
+                      console.log('text:'+text);
+                      if (mode === 'competing-text') add('另一条本人消息');
+                      if (mode.endsWith('-placeholder') || mode === 'late-text') {
+                        const li = add('');
+                        li.classList.add('sending');
+                        window.paint = () => {
+                          if (mode === 'replaced-placeholder') { li.remove(); add(text); return; }
+                          li.classList.remove('sending');
+                          if (mode === 'failed-placeholder') li.classList.add('send-fail');
+                          li.firstChild.textContent = text;
+                        };
+                        return;
+                      }
+                      if (mode === 'switched-input' || mode === 'switched-empty') {
+                        document.querySelector('textarea').hidden = true;
+                        show('<textarea class="input-area"></textarea>');
+                      }
+                      if (mode !== 'switched-empty') add(text);
+                      if (mode === 'early-picture') add('').firstChild.innerHTML = '<img>';
+                      const list = document.querySelector('.chat-record');
+                      if (mode === 'switched-record' || mode === 'switched-empty') list.replaceWith(list.cloneNode(true));
+                    }
+                    function upload() {
+                      console.log('image:'+id);
+                      const li = add('');
+                      if (mode === 'late-image') {
+                        li.classList.add('uploading');
+                        window.paint = () => { li.classList.remove('uploading'); li.firstChild.innerHTML = '<img>'; };
+                      } else li.firstChild.innerHTML = '<img>';
+                    }
+                    </script>
+                    """.formatted(row.get().getId(), scenario)));
+        });
+        // 保留真实输入和发送事件。仅去掉休息时间，在下一次轮询前填充同一节点，不依赖机器速度。
+        try (var waits = mockStatic(PlaywrightUtil.class); var pacer = mockStatic(HumanBehaviorPacer.class, CALLS_REAL_METHODS)) {
+            pacer.when(() -> HumanBehaviorPacer.sampleHumanDelayMillis(anyLong(), anyLong())).thenReturn(0L);
+            waits.when(() -> PlaywrightUtil.sleep(1)).thenAnswer(call -> {
+                for (Page tab : context.pages()) if (tab != page)
+                    tab.evaluate("() => { window.paint?.(); delete window.paint; }");
+                return null;
+            });
+            batch.worker().deliverCandidates(rows);
+        }
+        var report = batch.worker().report("selected", null);
+        var expected = new ArrayList<>(List.of("entry:1"));
+        boolean complete = "complete".equals(outcome);
+        if (complete || "stop-text".equals(outcome)) expected.add("text:" + message.replace("\r\n", "\n"));
+        if (complete) expected.add("image:1");
+        if (!outcome.startsWith("stop")) expected.addAll(List.of("entry:2", "text:个人问候2", "image:2"));
+        assertEquals(expected, events, report.toString());
+        assertEquals(outcome.startsWith("stop"), report.stopReason() != null, report.toString());
+        assertEquals(complete ? 2 : outcome.startsWith("stop") ? 0 : 1, report.imageConfirmed());
+        verify(pool, times(complete ? 1 : 0)).finishDelivery("hold1");
+        verify(pool, times("defer".equals(outcome) ? 1 : 0)).deferDelivery("hold1", Reason.ENTRY_UNVERIFIED, first);
+        verify(pool, times("refused".equals(outcome) ? 1 : 0)).finishRefused("hold1", Reason.EXPERIENCE);
+        verify(pool, times(outcome.startsWith("stop") ? 0 : 1)).finishDelivery("hold2");
+        verify(pool, never()).cancelBeforeClick(any());
+    }
+
+    @ParameterizedTest
     @org.junit.jupiter.params.provider.ValueSource(booleans = {false, true})
     void selectedBatchKeepsMovingUntilAnAccountGateAndSendsOnlyTheConfirmedMaterials(boolean flashAfterText) throws Exception {
         var pool = mock(ResumeMatchService.class);
@@ -1500,7 +1636,8 @@ class BossChatNavigatorDomTest {
     @CsvSource({"verified,true,true", "wrong-job,false,false", "two-threads,false,false", "different-text,false,false",
             "risk,false,false", "changed-material,false,false", "existing-image,false,false",
             "no-image-echo,true,false", "disabled,false,true", "declined,false,true", "declined-then-gone,false,true",
-            "no-view,false,false",
+            "no-view,false,false", "late-greeting,true,true", "pending-greeting,true,true",
+            "replaced-greeting,false,false", "late-risk,false,false",
             "lost-inline-job,false,false", "wrong-before-input,false,false", "duplicate-before-input,false,false",
             "plain-challenge,false,false", "plain-limit,false,false", "plain-login,false,false",
             "wrong-url-first,false,false", "flash-before-image,false,false", "flash-after-image,true,false"})
@@ -1551,6 +1688,17 @@ class BossChatNavigatorDomTest {
                         + '<button class="btn-send" onclick="console.log(1)">发送</button>'
                         + '<div aria-label="发送图片"><input type="file" onchange="upload()"></div>';
                       add(scenario === 'different-text' ? '旧消息' : '平台问候');
+                      if (['late-greeting', 'pending-greeting', 'replaced-greeting', 'late-risk'].includes(scenario)) {
+                        const li = document.querySelector('.item-myself');
+                        li.classList.add('sending');
+                        if (scenario !== 'pending-greeting') li.firstChild.textContent = '';
+                        setTimeout(() => {
+                          if (scenario === 'late-risk') flash();
+                          li.firstChild.textContent = '平台问候';
+                          li.classList.remove('sending');
+                          if (scenario === 'replaced-greeting') li.replaceWith(li.cloneNode(true));
+                        }, 750);
+                      }
                       if (scenario === 'two-threads') mount.insertAdjacentHTML('beforeend','<div class="chat-record"></div>');
                       if (scenario === 'risk') mount.insertAdjacentHTML('beforeend','<div role="alert">请完成安全验证</div>');
                       if (scenario === 'plain-challenge') mount.insertAdjacentHTML('beforeend','<div>请完成安全验证</div>');

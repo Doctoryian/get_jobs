@@ -4,14 +4,14 @@
 
 ## Windows x64 全功能安装版
 
-[下载 v2.8.6 并核对 SHA-256](https://github.com/Doctoryian/get_jobs/releases/tag/v2.8.6)。
-只需下载 `GetJob-2.8.6-full-windows-x64.msi`，不要用空白模板覆盖已有数据库。
+[下载 v2.8.7 并核对 SHA-256](https://github.com/Doctoryian/get_jobs/releases/tag/v2.8.7)。
+只需下载 `GetJob-2.8.7-full-windows-x64.msi`，不要用空白模板覆盖已有数据库。
 升级前导出工作台 JSON，退出托盘程序后备份 `%APPDATA%\GetJob`。
 如果曾把自己的文件放在安装目录（默认 `%LOCALAPPDATA%\GetJob`），请在升级前移出：
 升级时会运行旧版卸载程序，v2.5.2 会清理整个安装目录。
 旧版如没有「关于与更新」，请从上方链接手动升级。便携版有独立的更新渠道和资料位置。
 
-### v2.8.6 全功能版
+### v2.8.7 全功能版
 
 > 升级后，在「关于与更新」核对版本号。未配置 AI 时，可从「无 AI · 本人核对」筛选并整批确认岗位。升级不会自动续投或重试旧岗位；已点击但结果不明的岗位需先回原平台核实。
 

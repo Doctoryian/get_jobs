@@ -137,7 +137,6 @@ final class BossChatNavigator implements AutoCloseable {
                 try {
                     if (selected != null && !feedbackIntact(candidate, false)) return null;
                     if (selected != null && !currentJobLinkMatches(candidate, true)) {
-                        if (canDeferCurrentReview(candidate)) throw new DeliveryAttempt.ForReview(Reason.ENTRY_UNVERIFIED);
                         guard.tripForHumanTakeover("boss", "沟通页面已切换岗位或职位链接不唯一，额度已保留，请在原平台核实", null);
                         return null;
                     }
@@ -348,7 +347,16 @@ final class BossChatNavigator implements AutoCloseable {
                     }
                     return fallback;
                   };
-                  // 页面上的当前弹层仍交给 PlatformFeedback 分类。未经核实就消失、被替换或改写的弹层不能当作无反馈。
+                  // 只合并同一面板的纯布局外壳。独立提示、额外正文、语义角色和并列子层仍是冲突。
+                  const dialogParts = ['dialog-wrap', 'dialog-container', 'dialog-content'];
+                  const singlePanel = layers => layers.every((node, i) => {
+                    const parent = layers[i - 1];
+                    return node.tagName === 'DIV' && !node.hasAttribute('role') && dialogParts.includes(node.className)
+                      && (!parent || (dialogParts.indexOf(parent.className) < dialogParts.indexOf(node.className)
+                        && parent.childElementCount === 1 && node.parentElement === parent
+                        && parent.innerText.trim() === node.innerText.trim()));
+                  });
+                  // 页面上的当前弹层仍交给 PlatformFeedback 逐层分类。未经核实就消失、被替换或改写的弹层不能当作无反馈。
                   const inspectChanges = changes => {
                     if (!prompts.length || flag.interrupted) return;
                     // 只在本次观察期间保留标题变化，交给原有 Java 规则区分验证页和正常职位标题。
@@ -371,7 +379,7 @@ final class BossChatNavigator implements AutoCloseable {
                     const retainedGreeting = flag.selectedBatch && flag.platformGreeting && previous === flag.greetingNode
                       && !!previous && explicitGreeting(previous.matches('.greet-boss-dialog')
                         ? previous.querySelector('.greet-boss-header h3')?.innerText ?? '' : previous.innerText);
-                    if (prompt || layers.length > 1
+                    if (prompt || layers.length > 1 && !singlePanel(layers)
                         || (previous && previous !== layers[0] && previous !== flag.accepted && !retainedGreeting)
                         || (previous && !retainedGreeting
                           && changes.some(c => previous.contains(c.target) && c.type !== 'attributes'))) {
