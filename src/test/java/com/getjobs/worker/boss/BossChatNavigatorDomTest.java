@@ -53,6 +53,42 @@ class BossChatNavigatorDomTest {
     @BeforeEach void setup() { context = browser.newContext(); page = context.newPage(); }
     @AfterEach void cleanup() { context.close(); }
 
+    // 安装包驱动不会向 Playwright 转发 console.log。离线 Chromium 直接读取模拟页的原始事件，
+    // 不改写页面行为；每个事件仍按原顺序记一次，包含导航前的动作和隐藏按钮误点的数字标记。
+    private static void recordPageActions(Page tab, List<String> events) {
+        var session = tab.context().newCDPSession(tab);
+        session.on("Runtime.consoleAPICalled", event -> {
+            if (!"log".equals(event.get("type").getAsString())) return;
+            var args = event.getAsJsonArray("args");
+            assertEquals(1, args.size(), "模拟动作必须只有一个标记");
+            events.add(args.get(0).getAsJsonObject().get("value").getAsString());
+        });
+        session.send("Runtime.enable");
+    }
+
+    private void recordBatchActions(List<String> events) {
+        context.pages().forEach(tab -> recordPageActions(tab, events));
+        context.onPage(tab -> recordPageActions(tab, events));
+    }
+
+    @Test void actionRecorderObservesNavigationAndNewTabsExactlyOnce() {
+        context.setOffline(true);
+        var events = new ArrayList<String>();
+        recordBatchActions(events);
+        context.route("**/*", route -> route.fulfill(new Route.FulfillOptions()
+                .setContentType("text/html")
+                .setBody("<button onclick=\"console.log('entry');location.href='/next'\">open</button>")));
+        page.navigate("https://fixture.invalid/start");
+        page.locator("button").click();
+        page.waitForURL("**/next");
+        page.evaluate("() => console.log('text')");
+        try (var second = context.newPage()) {
+            second.setContent("<button onclick='console.log(0)'>other</button>");
+            second.locator("button").click();
+        }
+        assertEquals(List.of("entry", "text", "0"), events);
+    }
+
     @ParameterizedTest
     @CsvSource({"ok,1", "write-failed,0", "stop-during-write,0", "excluded,0"})
     void detailQuotaMustBeRecordedBeforeAnAutomaticClick(String scenario, int clicks) {
@@ -70,7 +106,7 @@ class BossChatNavigatorDomTest {
                 route.fulfill(new Route.FulfillOptions().setContentType("application/json").setBody("{\"code\":-1}"));
             } else route.abort();
         });
-        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        recordPageActions(page, events);
         var pool = mock(ResumeMatchService.class);
         var guard = new DeliverySafetyGuard().withExternalCardClickTracker(() -> 0, () -> {
             events.add("reserve");
@@ -327,7 +363,7 @@ class BossChatNavigatorDomTest {
             else route.abort();
         });
         var events = new ArrayList<String>();
-        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        recordPageActions(page, events);
         page.navigate(url);
         var pool = mock(ResumeMatchService.class);
         var service = mock(BossService.class);
@@ -899,7 +935,7 @@ class BossChatNavigatorDomTest {
                     """.formatted("status-limit".equals(scenario) ? "status" : "alert",
                             scenario.endsWith("limit") ? "今日次数已达上限" : "已向BOSS发送消息")));
         });
-        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        recordPageActions(page, events);
         page.navigate(url);
         var pool = mock(ResumeMatchService.class);
         var images = mock(BossResumeImageService.class);
@@ -995,7 +1031,7 @@ class BossChatNavigatorDomTest {
         when(pool.selectionSettled(anyList())).thenReturn(true);
         var events = new ArrayList<String>();
         context.setOffline(true);
-        context.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        recordBatchActions(events);
         context.route("**/*", route -> {
             var row = rows.stream().filter(r -> r.getJobUrl().equals(route.request().url())).findFirst();
             if (row.isEmpty()) { route.abort(); return; }
@@ -1123,7 +1159,7 @@ class BossChatNavigatorDomTest {
         });
         var events = new ArrayList<String>();
         context.setOffline(true);
-        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        recordBatchActions(events);
         context.route("**/*", route -> {
             var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
                     .map(JobMatchCandidateEntity::getId).findFirst();
@@ -1196,7 +1232,7 @@ class BossChatNavigatorDomTest {
         when(pool.selectionSettled(anyList())).thenReturn(true);
         var events = new ArrayList<String>();
         context.setOffline(true);
-        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        recordBatchActions(events);
         context.route("**/*", route -> {
             var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
                     .map(JobMatchCandidateEntity::getId).findFirst();
@@ -1290,7 +1326,7 @@ class BossChatNavigatorDomTest {
                 settlementChecks.incrementAndGet() > 1);
         var events = new ArrayList<String>();
         context.setOffline(true);
-        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        recordBatchActions(events);
         context.route("**/*", route -> {
             var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
                     .map(JobMatchCandidateEntity::getId).findFirst();
@@ -1344,7 +1380,7 @@ class BossChatNavigatorDomTest {
         var observed = new AtomicBoolean();
         var events = new ArrayList<String>();
         context.setOffline(true);
-        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        recordBatchActions(events);
         context.route("**/*", route -> route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
                 .setBody("<a class='btn-startchat' onclick='console.log(1)'>立即沟通</a>")));
         // Inject the warning once, on either side of the reservation boundary.
@@ -1384,7 +1420,7 @@ class BossChatNavigatorDomTest {
         var row = batch.rows().getFirst();
         var events = new ArrayList<String>();
         context.setOffline(true);
-        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        recordBatchActions(events);
         context.route("**/*", route -> route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8")
                 .setBody("<a class='btn-startchat' onclick='console.log(1)'>立即沟通</a>")));
         var hold = new ResumeMatchService.DeliveryReservation("hold1", java.util.Map.of());
@@ -1537,7 +1573,7 @@ class BossChatNavigatorDomTest {
         when(pool.selectionSettled(anyList())).thenReturn(true);
         var events = new ArrayList<String>();
         context.setOffline(true);
-        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        recordBatchActions(events);
         context.route("**/*", route -> {
             var id = rows.stream().filter(row -> row.getJobUrl().equals(route.request().url()))
                     .map(JobMatchCandidateEntity::getId).findFirst();
@@ -1583,7 +1619,7 @@ class BossChatNavigatorDomTest {
         when(pool.selectionSettled(anyList())).thenReturn(true);
         var events = new ArrayList<String>();
         context.setOffline(true);
-        context.onConsoleMessage(message -> { if ("log".equals(message.type())) events.add(message.text()); });
+        recordBatchActions(events);
         context.route("**/*", route -> {
             String url = route.request().url();
             if (rows.stream().noneMatch(row -> row.getJobUrl().equals(url))) {
@@ -1646,7 +1682,7 @@ class BossChatNavigatorDomTest {
         var events = new ArrayList<String>();
         String url = "https://www.zhipin.com/job_detail/fixture.html";
         context.setOffline(true);
-        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        recordPageActions(page, events);
         context.route("**/*", route -> {
             if (!url.equals(route.request().url())) { route.abort(); return; }
             route.fulfill(new Route.FulfillOptions().setContentType("text/html; charset=utf-8").setBody("""
@@ -1789,7 +1825,7 @@ class BossChatNavigatorDomTest {
                 <strong>已向BOSS发送消息</strong>
                 <button id="start" onclick="console.log('entry')">立即沟通</button>
                 """);
-        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        recordPageActions(page, events);
         try (var navigator = new BossChatNavigator(page)) {
             assertNull(navigator.open(page.locator("#start"), false, false, null, 1_500));
         }
@@ -1810,7 +1846,7 @@ class BossChatNavigatorDomTest {
         });
         page.navigate(url);
         var events = new ArrayList<String>();
-        page.onConsoleMessage(msg -> { if ("log".equals(msg.type())) events.add(msg.text()); });
+        recordPageActions(page, events);
         var row = new JobMatchCandidateEntity();
         row.setPlatform("boss");
         row.setJobUrl(url);

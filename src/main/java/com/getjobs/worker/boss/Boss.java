@@ -1581,7 +1581,11 @@ public class Boss {
             // 已产生的弹窗仍归本轮清理；停止或接管后不再发起导航，也不等待页面加载。
             if (chatBlocked()) return false;
             if (existingPopup == null) {
-                Response response = detailPage.navigate(detailUrl, new Page.NavigateOptions().setTimeout(20_000));
+                Response response = detailPage.navigate(detailUrl, new Page.NavigateOptions()
+                        .setTimeout(20_000)
+                        // 职位正文可以先进入 DOM；不把无关的图片/统计资源加载当作投递前置条件。
+                        // 登录、验证、岗位编号和风险提示仍在下方逐项核对。
+                        .setWaitUntil(com.microsoft.playwright.options.WaitUntilState.DOMCONTENTLOADED));
                 if (response != null && !response.ok()) {
                     // 拒绝访问页可能没有正文，不能作为普通的单岗入口缺失继续请求。
                     String block = switch (response.status()) {
@@ -1921,9 +1925,10 @@ public class Boss {
         }
         com.getjobs.worker.common.HumanBehaviorPacer.preImageUploadPause(safetyGuard.getPreset(), this::isStopRequested);
         if (selected && blockedAfterText(target, candidate)) return;
-        if (!sendImageResume(target, candidate)) {
-            note("图片简历未获确认");
-            safetyGuard.tripForHumanTakeover("boss", "文字已点击，图片未获确认，额度已保留，请在原平台核实", null);
+        ImageSendOutcome outcome = sendImageResume(target, candidate);
+        if (outcome != ImageSendOutcome.CONFIRMED) {
+            note(outcome.note);
+            safetyGuard.tripForHumanTakeover("boss", outcome.takeoverMessage, null);
             return;
         }
         if (selected) resumeMatchService.noteSelectedSignal(candidate, target.platformGreetingSent() ? Reason.PLATFORM_IMAGE : Reason.IMAGE);
@@ -2175,49 +2180,73 @@ public class Boss {
                 && target.selectedNavigator().feedbackIntact(target.page(), requireClear));
     }
 
-    private boolean sendImageResume(ChatTarget target, JobMatchCandidateEntity candidate) {
+    private enum ImageSendOutcome {
+        CONFIRMED("", ""),
+        PRECHECK_BLOCKED("图片上传前校验未通过，未上传", "图片尚未上传，岗位、会话、材料或控件无法核实，请在原平台确认"),
+        UPLOAD_UNCONFIRMED("图片上传已尝试，但未确认回执", "图片上传已尝试，结果未确认，额度已保留，请在原平台核实"),
+        UPLOAD_ERROR("图片上传调用异常，未确认结果", "图片上传调用发生异常，额度已保留，请在原平台核实");
+
+        private final String note;
+        private final String takeoverMessage;
+
+        ImageSendOutcome(String note, String takeoverMessage) {
+            this.note = note;
+            this.takeoverMessage = takeoverMessage;
+        }
+    }
+
+    private ImageSendOutcome sendImageResume(ChatTarget target, JobMatchCandidateEntity candidate) {
+        boolean uploadAttempted = false;
         try {
-            if (target.thread() == null || !chatStillActive(target)) return false;
+            if (target.thread() == null || !chatStillActive(target)) return ImageSendOutcome.PRECHECK_BLOCKED;
             var inputs = target.page().locator(IMAGE_UPLOAD);
             for (int second = 0; second < 2; second++) {
                 String state = attachmentState(target);
-                if (!List.of("waiting", "sending", "ready").contains(state) || inputs.count() > 1) return false;
+                if (!List.of("waiting", "sending", "ready").contains(state) || inputs.count() > 1)
+                    return ImageSendOutcome.PRECHECK_BLOCKED;
                 if ("ready".equals(state) && inputs.count() == 1) break;
                 PlaywrightUtil.sleep(1);
-                if (!chatStillActive(target)) return false;
+                if (!chatStillActive(target)) return ImageSendOutcome.PRECHECK_BLOCKED;
             }
             // 固定唯一的实际控件，避免 Locator 在等待或文件读取后自动命中新会话。
             var controls = inputs.elementHandles();
             if (target.selectedNavigator() != null && controls.size() <= 1 && resumeMatchService.isAttachmentCurrent(candidate)) {
                 String state = attachmentState(target);
                 if (PlatformFeedback.inspect(target.page(), "boss") != PlatformFeedback.Signal.CLEAR || !chatStillActive(target))
-                    return false;
+                    return ImageSendOutcome.PRECHECK_BLOCKED;
                 if (!target.platformGreetingSent() && ("waiting".equals(state) || "sending".equals(state)))
                     throw new DeliveryAttempt.ForReview(Reason.TEXT_UNVERIFIED);
                 if (controls.isEmpty() && "ready".equals(state))
                     throw new DeliveryAttempt.ForReview(target.platformGreetingSent() ? Reason.PLATFORM_NO_IMAGE : Reason.IMAGE_UNVERIFIED);
             }
-            if (controls.size() != 1 || !"ready".equals(attachmentState(target))) return false;
+            if (controls.size() != 1 || !"ready".equals(attachmentState(target)))
+                return ImageSendOutcome.PRECHECK_BLOCKED;
             var upload = controls.getFirst();
             var image = bossResumeImageService.snapshot().orElse(null);
             var review = candidate.getDeliveryReview();
             if (image == null || (review != null && (!image.digest().equals(review.imageDigest())
                     || !image.name().equals(review.imageName()) || !resumeMatchService.isAttachmentCurrent(candidate)))) {
-                return false;
+                return ImageSendOutcome.PRECHECK_BLOCKED;
             }
             String id = extractEncryptId(candidate.getJobUrl());
             if (id == null || bossService.isPostingClosed(id) || closedStatus(target.page()) != null
                     || checkDetailPageRiskAndTrip(target.page()) || inputs.count() != 1
                     || candidate.getSelectedBatchId() != null && PlatformFeedback.inspect(target.page(), "boss") != PlatformFeedback.Signal.CLEAR
-                    || !Boolean.TRUE.equals(upload.evaluate("(el, chat) => chat.owns(el) && !el.disabled", target.thread()))
-                    || !"ready".equals(attachmentState(target)) || !chatStillActive(target)) return false;
+                    // JSHandle 参数必须从所属会话句柄发起 evaluate。使用 ElementHandle.evaluate
+                    // 在打包驱动下会把两个同页句柄判成不同上下文，上传尚未开始就抛异常。
+                    || !Boolean.TRUE.equals(target.thread().evaluate("(chat, el) => chat.owns(el) && !el.disabled", upload))
+                    || !"ready".equals(attachmentState(target)) || !chatStillActive(target))
+                return ImageSendOutcome.PRECHECK_BLOCKED;
+            uploadAttempted = true;
+            // 从调用 setInputFiles 起就视为已尝试；驱动可能在返回前已触发 change/上传。
             upload.setInputFiles(new FilePayload(image.name(), image.contentType(), image.bytes()));
-            return waitForImageMessageSent(target, candidate.getSelectedBatchId() != null);
+            return waitForImageMessageSent(target, candidate.getSelectedBatchId() != null)
+                    ? ImageSendOutcome.CONFIRMED : ImageSendOutcome.UPLOAD_UNCONFIRMED;
         } catch (DeliveryAttempt.ForReview isolated) {
             throw isolated;
         } catch (java.io.IOException | RuntimeException error) {
-            log.warn("图片简历未获确认：{}", error.getClass().getSimpleName());
-            return false;
+            log.warn("图片简历{}未获确认：{}", uploadAttempted ? "上传后" : "上传前", error.getClass().getSimpleName());
+            return uploadAttempted ? ImageSendOutcome.UPLOAD_ERROR : ImageSendOutcome.PRECHECK_BLOCKED;
         }
     }
 
